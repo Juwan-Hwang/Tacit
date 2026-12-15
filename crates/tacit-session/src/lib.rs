@@ -15,9 +15,14 @@
 
 mod codec;
 mod loopback;
+pub mod multipath;
+pub mod node;
 
 pub use codec::{decode_payload, encode_payload};
 pub use loopback::LoopbackTransport;
+pub use multipath::{MultiPathTransport, PathKind, PathTracker};
+pub use node::{EventCallback, NodeConfig, NodeStatus, SyncNode};
+pub use tacit_transport_relay::RelayClientConfig;
 
 use std::sync::Arc;
 
@@ -312,7 +317,10 @@ impl SyncSession {
                     peer_id,
                 ) {
                     Ok(()) => {}
-                    Err(tacit_core::CoreError::BlockNotFound { .. }) => {
+                    Err(
+                        tacit_core::CoreError::BlockNotFound { .. }
+                        | tacit_core::CoreError::DocNotFound(_),
+                    ) => {
                         tracing::warn!(
                             peer = %peer_id, doc = %frame.doc_id, block = %bid,
                             "block 不存在，跳过 delta（等待 Meta-Document 同步后自动拉取）"
@@ -503,10 +511,22 @@ impl SyncSession {
                 ) {
                     return Err(e);
                 }
-                tracing::warn!(
-                    peer = %peer_id, doc = %doc_id, error = %e,
-                    "导出 delta/snapshot 失败，忽略该 NeedRanges 请求"
-                );
+                // 本地没有对端询问的文档/block 是常态（网状拓扑中各设备进度不同），
+                // 不是错误。
+                if matches!(
+                    e,
+                    tacit_core::CoreError::BlockNotFound { .. } | tacit_core::CoreError::DocNotFound(_)
+                ) {
+                    tracing::debug!(
+                        peer = %peer_id, doc = %doc_id, error = %e,
+                        "本地没有被请求的数据，忽略该 NeedRanges 请求"
+                    );
+                } else {
+                    tracing::warn!(
+                        peer = %peer_id, doc = %doc_id, error = %e,
+                        "导出 delta/snapshot 失败，忽略该 NeedRanges 请求"
+                    );
+                }
                 return Ok(());
             }
         };

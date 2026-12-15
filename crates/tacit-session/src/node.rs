@@ -1,0 +1,562 @@
+//! SyncNode：把 [`SyncSession`]（引擎 ↔ 传输接线）跑在真实网络上。
+//!
+//! 一个 `SyncNode` 拥有：
+//!
+//! - 一个经设备认证的 [`QuicTransport`]（单 UDP socket，同时监听与拨号）；
+//! - 可选的 [`RelayTransport`]：直连不可达时经 relay 端到端加密回退（见
+//!   [`crate::multipath`]，路径切换对引擎透明）；
+//! - **入站处理线程**：按到达顺序把传输事件交给 `SyncSession::handle_transport_event`
+//!   （引擎调用是同步、可能触达 SQLite 的，因此放在专用阻塞线程而非 async worker 上）；
+//! - **出站循环**：本地变更 / 入站事件 / 定时器唤醒后调用 `drive_outbound`；
+//! - **拨号调度**：对每个已知地址、未连接的受信任 peer 做带抖动的指数退避重连；
+//! - **优雅关闭**：[`SyncNode::shutdown`] 先尽量冲刷出站队列，再关闭 QUIC endpoint
+//!   并等待对端确认，最后把脏 block 落盘。
+//!
+//! 节点只与引擎中 `Trusted` 的设备通信：授权由 [`DefaultSyncEngine::authorize_device_key`]
+//! 完成，比对的是完整 Ed25519 公钥。
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use tacit_core::{CoreError, CoreEvent, CoreResult, NetworkType, PeerId};
+use tacit_crypto::DeviceIdentity;
+use tacit_sync::{DefaultSyncEngine, SyncAction};
+use tacit_transport::{SyncTransport, TransportEvent};
+use tacit_transport_quic::{InboundEvent, PeerAuthorizer, QuicTransport, QuicTransportConfig};
+use tacit_transport_relay::{RelayClientConfig, RelayTransport};
+use tokio::sync::{mpsc, Notify};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::multipath::{MultiPathTransport, PathKind, PathTracker};
+use crate::SyncSession;
+
+/// 事件回调（在节点内部线程上调用，实现必须快速返回）。
+pub type EventCallback = Arc<dyn Fn(CoreEvent) + Send + Sync>;
+
+/// SyncNode 配置。
+#[derive(Debug, Clone)]
+pub struct NodeConfig {
+    /// QUIC 传输配置（含监听地址与 group_id）。
+    pub quic: QuicTransportConfig,
+    /// 出站队列的兜底轮询间隔（事件驱动之外的定时冲刷，也驱动依赖等待重试）。
+    pub tick_interval: Duration,
+    /// 重连退避下限。
+    pub reconnect_min: Duration,
+    /// 重连退避上限。
+    pub reconnect_max: Duration,
+    /// 关闭时冲刷出站队列与等待对端确认的总宽限期。
+    pub shutdown_grace: Duration,
+    /// relay 回退配置（`None` 表示只用直连）。其 `group_id` 会被覆盖为
+    /// `quic.group_id`，保证两条路径属于同一设备群组。
+    pub relay: Option<RelayClientConfig>,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            quic: QuicTransportConfig::default(),
+            tick_interval: Duration::from_millis(200),
+            reconnect_min: Duration::from_millis(250),
+            reconnect_max: Duration::from_secs(30),
+            shutdown_grace: Duration::from_secs(3),
+            relay: None,
+        }
+    }
+}
+
+/// 某个 peer 的拨号状态。
+#[derive(Debug, Clone)]
+struct DialState {
+    addr: SocketAddr,
+    backoff: Duration,
+    next_attempt: Instant,
+    in_flight: bool,
+}
+
+/// 节点运行状态快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeStatus {
+    /// 本地监听地址。
+    pub local_addr: SocketAddr,
+    /// 已建立认证连接的 peer（直连或 relay 任一路径）。
+    pub connected_peers: Vec<PeerId>,
+    /// 经 relay 可达的 peer。
+    pub relay_peers: Vec<PeerId>,
+    /// 是否已注册到 relay（未配置 relay 时为 false）。
+    pub relay_connected: bool,
+    /// 有拨号地址的 peer。
+    pub known_peers: Vec<PeerId>,
+    /// 引擎中待发送的动作数。
+    pub pending_actions: usize,
+}
+
+struct NodeInner {
+    session: SyncSession,
+    transport: QuicTransport,
+    relay: Option<RelayTransport>,
+    multipath: Arc<MultiPathTransport>,
+    paths: PathTracker,
+    dial: Mutex<HashMap<PeerId, DialState>>,
+    wake_outbound: Notify,
+    wake_dialer: Notify,
+    cancel: CancellationToken,
+    on_event: Option<EventCallback>,
+    config: NodeConfig,
+}
+
+/// 运行中的同步节点。
+pub struct SyncNode {
+    inner: Arc<NodeInner>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    inbound_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+struct EngineAuthorizer(Arc<DefaultSyncEngine>);
+
+impl PeerAuthorizer for EngineAuthorizer {
+    fn authorize(&self, ed25519_pubkey: &[u8; 32]) -> Option<PeerId> {
+        self.0.authorize_device_key(ed25519_pubkey)
+    }
+
+    fn is_trusted_peer(&self, peer_id: &PeerId) -> bool {
+        self.0.is_peer_trusted(peer_id)
+    }
+}
+
+impl SyncNode {
+    /// 启动节点：绑定 QUIC 端点、启动入站/出站/拨号任务，并为引擎中已记录
+    /// 地址的受信任 peer 安排连接。
+    ///
+    /// 必须在 multi-thread 或 current-thread tokio runtime 内调用。
+    /// `identity` 必须是 `engine` 本机 PeerId 对应的设备身份。
+    pub async fn start(
+        engine: Arc<DefaultSyncEngine>,
+        identity: Arc<DeviceIdentity>,
+        config: NodeConfig,
+        on_event: Option<EventCallback>,
+    ) -> CoreResult<Self> {
+        if identity.peer_id() != *engine.peer_id() {
+            return Err(CoreError::Config(format!(
+                "设备身份派生的 PeerId {} 与引擎 PeerId {} 不一致",
+                identity.peer_id(),
+                engine.peer_id()
+            )));
+        }
+        if config.reconnect_min.is_zero() || config.reconnect_min > config.reconnect_max {
+            return Err(CoreError::Config("reconnect_min 必须 > 0 且 ≤ reconnect_max".into()));
+        }
+        let authorizer = Arc::new(EngineAuthorizer(engine.clone()));
+        let (transport, events) =
+            QuicTransport::bind(config.quic.clone(), identity.clone(), authorizer.clone()).await?;
+        let (relay, relay_events) = match &config.relay {
+            Some(rc) => {
+                let mut rc = rc.clone();
+                rc.group_id = config.quic.group_id.clone();
+                let (r, rx) = RelayTransport::start(rc, identity, authorizer)?;
+                (Some(r), Some(rx))
+            }
+            None => (None, None),
+        };
+        let multipath = Arc::new(MultiPathTransport::new(transport.clone(), relay.clone()));
+        let session = SyncSession::new(engine.clone(), multipath.clone());
+        let inner = Arc::new(NodeInner {
+            session,
+            transport,
+            relay,
+            multipath,
+            paths: PathTracker::default(),
+            dial: Mutex::new(HashMap::new()),
+            wake_outbound: Notify::new(),
+            wake_dialer: Notify::new(),
+            cancel: CancellationToken::new(),
+            on_event,
+            config,
+        });
+
+        // 引擎里记录过地址的受信任 peer：自动加入拨号表（重启后自动重连）。
+        for peer in engine.trusted_peers()? {
+            if let Some(ep) = &peer.last_endpoint {
+                if let Ok(addr) = format!("{}:{}", bracket_host(&ep.host), ep.port).parse() {
+                    inner.add_dial_target(peer.peer_id.clone(), addr);
+                }
+            }
+        }
+
+        let handle = tokio::runtime::Handle::current();
+        let inbound = {
+            let inner = inner.clone();
+            std::thread::Builder::new()
+                .name("tacit-inbound".into())
+                .spawn(move || inbound_loop(inner, events, relay_events, handle))
+                .map_err(|e| CoreError::Internal(format!("启动入站线程失败: {e}")))?
+        };
+        let tasks = vec![
+            tokio::spawn(outbound_loop(inner.clone())),
+            tokio::spawn(dialer_loop(inner.clone())),
+        ];
+        info!(
+            peer = %engine.peer_id(),
+            addr = ?inner.transport.local_addr().ok(),
+            "SyncNode 已启动"
+        );
+        Ok(Self {
+            inner,
+            tasks: Mutex::new(tasks),
+            inbound_thread: Mutex::new(Some(inbound)),
+        })
+    }
+
+    /// 本地监听地址。
+    pub fn local_addr(&self) -> CoreResult<SocketAddr> {
+        self.inner.transport.local_addr()
+    }
+
+    /// 底层 SyncSession。
+    pub fn session(&self) -> &SyncSession {
+        &self.inner.session
+    }
+
+    /// 底层 QUIC 传输。
+    pub fn transport(&self) -> &QuicTransport {
+        &self.inner.transport
+    }
+
+    /// relay 传输（若已配置）。
+    pub fn relay(&self) -> Option<&RelayTransport> {
+        self.inner.relay.as_ref()
+    }
+
+    /// 为受信任 peer 设置拨号地址，并立即尝试连接（失败则按退避重试）。
+    ///
+    /// peer 必须已在引擎中被标记为 Trusted，否则返回错误。地址会持久化，
+    /// 节点重启后自动重连。
+    pub fn add_peer_address(&self, peer_id: PeerId, addr: SocketAddr) -> CoreResult<()> {
+        let engine = self.inner.session.engine();
+        if !engine
+            .trusted_peers()?
+            .iter()
+            .any(|p| p.peer_id == peer_id)
+        {
+            return Err(CoreError::PeerNotFound(format!(
+                "{peer_id} 不是受信任设备，先完成配对"
+            )));
+        }
+        engine.record_peer_endpoint(
+            &peer_id,
+            tacit_core::Endpoint::new(addr.ip().to_string(), addr.port()),
+        )?;
+        self.inner.add_dial_target(peer_id, addr);
+        Ok(())
+    }
+
+    /// 停止直连拨号某 peer 并断开直连（relay 路径不受影响）。
+    pub fn forget_peer_address(&self, peer_id: &PeerId) {
+        self.inner.dial.lock().remove(peer_id);
+        self.inner.transport.remove_peer_addr(peer_id);
+        self.inner.transport.close_peer(peer_id);
+    }
+
+    /// 停止拨号某 peer 并断开所有路径。
+    pub fn remove_peer(&self, peer_id: &PeerId) {
+        self.inner.dial.lock().remove(peer_id);
+        self.inner.transport.remove_peer_addr(peer_id);
+        self.inner.transport.close_peer(peer_id);
+        if let Some(r) = &self.inner.relay {
+            r.close_peer(peer_id);
+        }
+    }
+
+    /// 通知节点有本地变更待发送（低延迟路径；不调用也会在下个 tick 发送）。
+    pub fn notify_local_change(&self) {
+        self.inner.wake_outbound.notify_one();
+    }
+
+    /// 网络状态变化（例如 Wi-Fi ↔ 蜂窝）：断开旧连接并立即重拨所有 peer。
+    pub async fn notify_network_changed(&self, online: bool, net: NetworkType) -> CoreResult<()> {
+        self.inner.multipath.notify_network_changed(online, net).await?;
+        if online {
+            let now = Instant::now();
+            for st in self.inner.dial.lock().values_mut() {
+                st.backoff = self.inner.config.reconnect_min;
+                st.next_attempt = now;
+            }
+            self.inner.wake_dialer.notify_one();
+        }
+        Ok(())
+    }
+
+    /// 当前状态。
+    pub fn status(&self) -> CoreResult<NodeStatus> {
+        let mut relay_peers = self
+            .inner
+            .relay
+            .as_ref()
+            .map(|r| r.reachable_peers())
+            .unwrap_or_default();
+        relay_peers.sort();
+        let mut connected = self.inner.transport.connected_peers();
+        connected.extend(relay_peers.iter().cloned());
+        connected.sort();
+        connected.dedup();
+        let mut known: Vec<PeerId> = self.inner.dial.lock().keys().cloned().collect();
+        known.sort();
+        Ok(NodeStatus {
+            local_addr: self.inner.transport.local_addr()?,
+            connected_peers: connected,
+            relay_peers,
+            relay_connected: self
+                .inner
+                .relay
+                .as_ref()
+                .is_some_and(|r| r.is_relay_connected()),
+            known_peers: known,
+            pending_actions: self.inner.session.engine().pending_actions(),
+        })
+    }
+
+    /// 是否已与 peer 建立认证连接（直连或 relay）。
+    pub fn is_connected(&self, peer_id: &PeerId) -> bool {
+        self.inner.multipath.is_reachable(peer_id)
+    }
+
+    /// 优雅关闭。幂等。
+    pub async fn shutdown(&self) {
+        if self.inner.cancel.is_cancelled() {
+            return;
+        }
+        let grace = self.inner.config.shutdown_grace;
+        // 1. 尽量把已排队的出站动作发出去（受宽限期一半约束）。
+        let flush = async {
+            for _ in 0..4 {
+                if self.inner.session.engine().pending_actions() == 0 {
+                    break;
+                }
+                if let Err(e) = self.inner.session.drive_outbound().await {
+                    warn!(error = %e, "关闭前冲刷出站队列失败");
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(grace / 2, flush).await;
+        // 2. 停止后台任务。
+        self.inner.cancel.cancel();
+        self.inner.wake_outbound.notify_waiters();
+        self.inner.wake_dialer.notify_waiters();
+        // 3. 关闭 QUIC endpoint 并等待对端确认。
+        self.inner.transport.shutdown(grace / 2).await;
+        if let Some(r) = &self.inner.relay {
+            r.shutdown().await;
+        }
+        let tasks: Vec<_> = self.tasks.lock().drain(..).collect();
+        for t in tasks {
+            let _ = tokio::time::timeout(grace, t).await;
+        }
+        // 4. 入站线程在事件通道关闭（所有发送端随连接任务结束而释放）或取消后退出。
+        let thread = self.inbound_thread.lock().take();
+        if let Some(t) = thread {
+            let _ = tokio::task::spawn_blocking(move || t.join()).await;
+        }
+        // 5. 落盘。
+        if let Err(e) = self.inner.session.engine().doc_store().flush_dirty_blocks() {
+            warn!(error = %e, "关闭时落盘脏 block 失败");
+        }
+        info!("SyncNode 已关闭");
+    }
+}
+
+impl Drop for SyncNode {
+    fn drop(&mut self) {
+        // 未调用 shutdown 就 drop：至少停止后台任务，避免泄漏。
+        self.inner.cancel.cancel();
+        self.inner.wake_outbound.notify_waiters();
+        self.inner.wake_dialer.notify_waiters();
+        for t in self.tasks.lock().drain(..) {
+            t.abort();
+        }
+    }
+}
+
+impl NodeInner {
+    fn add_dial_target(&self, peer_id: PeerId, addr: SocketAddr) {
+        self.transport.set_peer_addr(peer_id.clone(), addr);
+        let mut dial = self.dial.lock();
+        let entry = dial.entry(peer_id).or_insert(DialState {
+            addr,
+            backoff: self.config.reconnect_min,
+            next_attempt: Instant::now(),
+            in_flight: false,
+        });
+        entry.addr = addr;
+        entry.backoff = self.config.reconnect_min;
+        entry.next_attempt = Instant::now();
+        drop(dial);
+        self.wake_dialer.notify_one();
+    }
+
+    fn emit_events(&self) {
+        let events = self.session.drain_events();
+        if let Some(cb) = &self.on_event {
+            for action in events {
+                if let SyncAction::EmitEvent(ev) = action {
+                    cb(ev);
+                }
+            }
+        }
+    }
+}
+
+fn bracket_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+/// 入站处理：专用线程按顺序处理事件，保证同一 peer 的事件不乱序、不并发进入引擎。
+fn inbound_loop(
+    inner: Arc<NodeInner>,
+    mut events: mpsc::Receiver<InboundEvent>,
+    mut relay_events: Option<mpsc::Receiver<TransportEvent>>,
+    rt: tokio::runtime::Handle,
+) {
+    loop {
+        let next = rt.block_on(async {
+            let relay_next = async {
+                match relay_events.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = inner.cancel.cancelled() => None,
+                ev = events.recv() => ev.map(|e| (PathKind::Direct, Some(e), None)),
+                ev = relay_next => Some((PathKind::Relay, None, ev)),
+            }
+        });
+        let Some((path, quic_ev, relay_ev)) = next else { break };
+        // relay 通道关闭（relay 已停止）：不再轮询它。
+        if path == PathKind::Relay && relay_ev.is_none() {
+            relay_events = None;
+            continue;
+        }
+        let raw = match (&quic_ev, relay_ev) {
+            (Some(q), _) => q.event.clone(),
+            (None, Some(r)) => r,
+            (None, None) => continue,
+        };
+        if let TransportEvent::PeerOffline { peer_id } = &raw {
+            if path == PathKind::Direct {
+                // 直连断开：立即安排重连（如果知道地址）。
+                if let Some(st) = inner.dial.lock().get_mut(peer_id) {
+                    st.next_attempt = Instant::now() + st.backoff;
+                }
+                inner.wake_dialer.notify_one();
+            }
+        }
+        if let (PathKind::Direct, TransportEvent::PeerOnline { peer_id }) = (path, &raw) {
+            if let Some(st) = inner.dial.lock().get_mut(peer_id) {
+                st.backoff = inner.config.reconnect_min;
+            }
+        }
+        let Some(event) = inner.paths.on_event(path, raw) else {
+            continue;
+        };
+        let peer_for_log = match &event {
+            TransportEvent::PeerOnline { peer_id }
+            | TransportEvent::PeerOffline { peer_id }
+            | TransportEvent::Data { peer_id, .. }
+            | TransportEvent::Control { peer_id, .. }
+            | TransportEvent::DocSynced { peer_id, .. } => Some(peer_id.clone()),
+            TransportEvent::NetworkChanged { .. } => None,
+        };
+        let res = inner.session.handle_transport_event(event);
+        // 入站缓冲额度在引擎处理完后才释放。
+        drop(quic_ev);
+        if let Err(e) = res {
+            // 只有存储/内部错误会到这里（协议级错误已在 session 内吞掉并记录）。
+            warn!(peer = ?peer_for_log, error = %e, "处理入站事件失败");
+            if let Some(peer) = peer_for_log {
+                inner.transport.close_peer(&peer);
+            }
+        }
+        inner.emit_events();
+        inner.wake_outbound.notify_one();
+    }
+    debug!("入站处理线程退出");
+}
+
+async fn outbound_loop(inner: Arc<NodeInner>) {
+    let mut tick = tokio::time::interval(inner.config.tick_interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = inner.cancel.cancelled() => break,
+            _ = inner.wake_outbound.notified() => {},
+            _ = tick.tick() => {},
+        }
+        inner.emit_events();
+        if let Err(e) = inner.session.drive_outbound().await {
+            warn!(error = %e, "驱动出站队列失败");
+        }
+        inner.emit_events();
+    }
+    debug!("出站循环退出");
+}
+
+/// 退避时间加 ±20% 随机抖动，避免多台设备同时重连形成惊群。
+fn jitter(d: Duration) -> Duration {
+    let pct: u32 = rand::random::<u32>() % 41 + 80; // 80..=120
+    d * pct / 100
+}
+
+async fn dialer_loop(inner: Arc<NodeInner>) {
+    let poll = Duration::from_millis(250);
+    loop {
+        tokio::select! {
+            _ = inner.cancel.cancelled() => break,
+            _ = inner.wake_dialer.notified() => {},
+            _ = tokio::time::sleep(poll) => {},
+        }
+        let now = Instant::now();
+        let due: Vec<(PeerId, SocketAddr)> = {
+            let mut dial = inner.dial.lock();
+            dial.iter_mut()
+                .filter(|(p, st)| {
+                    !st.in_flight && st.next_attempt <= now && !inner.transport.is_connected(p)
+                })
+                .map(|(p, st)| {
+                    st.in_flight = true;
+                    (p.clone(), st.addr)
+                })
+                .collect()
+        };
+        for (peer, addr) in due {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                let res = inner.transport.connect(&peer, addr).await;
+                let mut dial = inner.dial.lock();
+                if let Some(st) = dial.get_mut(&peer) {
+                    st.in_flight = false;
+                    match res {
+                        Ok(()) => {
+                            st.backoff = inner.config.reconnect_min;
+                        }
+                        Err(e) => {
+                            let wait = jitter(st.backoff);
+                            debug!(peer = %peer, %addr, error = %e, retry_in = ?wait, "拨号失败");
+                            st.next_attempt = Instant::now() + wait;
+                            st.backoff = (st.backoff * 2).min(inner.config.reconnect_max);
+                        }
+                    }
+                }
+            });
+        }
+    }
+    debug!("拨号循环退出");
+}

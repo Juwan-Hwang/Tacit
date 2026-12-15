@@ -7,13 +7,13 @@
 //! - UI 线程可通过 `CommandBus` 发送命令，由 `RuntimeSupervisor` 异步消费。
 
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use tacit_core::{
     BlockId, ChangeEnvelope, CoreError, CoreResult, DocId, NetworkType, PeerId, SyncReason,
 };
-use tacit_crypto::{DeviceIdentity, StaticKeypair};
+use tacit_crypto::DeviceIdentity;
 use tacit_store::Store;
 use tacit_sync::{DefaultSyncEngine, DocStore, EngineConfig, SyncEngine};
 use tracing::debug;
@@ -21,18 +21,38 @@ use tracing::debug;
 use crate::command_bus::{Command, CommandBus};
 use crate::doc_executor::DocExecutorRegistry;
 use crate::event_bus::EventBus;
+use crate::identity::KeyStorage;
 use crate::listener::{EventDispatcher, ForeignEventListener, ForeignListenerAdapter};
 use crate::view::{
     DocumentView, DocumentViewWithContent, FfiBlockContent, FfiRequestDeltaAction,
     FfiSendControlAction, FfiSendDataAction, FfiSyncAction, SyncStatus,
 };
 
+/// 设备私钥存放位置（FFI）。
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiKeyStorage {
+    /// 系统钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service）。
+    /// `service` 为钥匙串条目的服务名，例如 `"com.example.app"`。
+    PlatformKeyring { service: String },
+    /// **不安全**：私钥明文保存在数据库中。只有在没有任何安全存储且接受该风险时使用。
+    InsecurePlaintextDatabase,
+    /// 仅进程内存（测试/演示）；只能搭配内存数据库。
+    EphemeralInMemory,
+}
+
 /// Tacit 引擎：FFI 主入口。
 #[derive(uniffi::Object)]
 pub struct TacitEngine {
     doc_store: Arc<DocStore>,
     engine: Arc<DefaultSyncEngine>,
-    dispatcher: EventDispatcher,
+    /// 本机设备身份。仅 [`TacitEngine::open_with_storage`] 打开的引擎拥有身份，
+    /// 也只有它们可以联网（[`TacitEngine::start_network`]）。
+    identity: Option<Arc<DeviceIdentity>>,
+    /// 网络运行时（`start_network` 之后存在）。
+    pub(crate) net: Mutex<Option<crate::network::NetHandle>>,
+    /// 进行中的网络配对（见 [`crate::pairing`]）。
+    pub(crate) pairing: Mutex<Option<crate::pairing::PairingState>>,
+    dispatcher: Arc<EventDispatcher>,
     /// 命令总线：UI 线程发送命令到后台消费循环。
     command_bus: CommandBus,
     /// 事件总线：支持过滤订阅 CoreEvent。
@@ -46,51 +66,78 @@ pub struct TacitEngine {
 }
 
 impl TacitEngine {
-    /// 创建引擎。
-    ///
-    /// `store_path`：SQLite 数据库路径。
-    /// `peer_id`：本设备 PeerId。
-    pub fn new(store_path: &str, peer_id: &str) -> CoreResult<Self> {
-        let store = Store::open(store_path)?;
-        let peer_id = PeerId::new(peer_id);
+    fn from_parts(store: Store, peer_id: PeerId, identity: Option<Arc<DeviceIdentity>>) -> Self {
         let doc_store = Arc::new(DocStore::new(peer_id.clone(), store, 64));
         let engine_config = EngineConfig {
             peer_id,
             ..Default::default()
         };
         let engine = Arc::new(DefaultSyncEngine::new(doc_store.clone(), engine_config));
-        Ok(Self {
+        Self {
             doc_store,
             engine,
-            dispatcher: EventDispatcher::new(),
+            identity,
+            net: Mutex::new(None),
+            pairing: Mutex::new(None),
+            dispatcher: Arc::new(EventDispatcher::new()),
             command_bus: CommandBus::new(),
             event_bus: Arc::new(EventBus::new()),
             doc_executor: Arc::new(DocExecutorRegistry::new()),
             online_peers: Mutex::new(Vec::new()),
             current_net: Mutex::new(NetworkType::Offline),
-        })
+        }
     }
 
-    /// 创建内存引擎（用于测试）。
+    /// 打开（或创建）引擎，并加载/生成设备身份。**推荐的生产入口。**
+    ///
+    /// - `store_path`：SQLite 路径；空字符串表示内存数据库。
+    /// - `key_storage`：设备私钥的存放位置，默认应使用
+    ///   [`KeyStorage::Secure`]（见 [`crate::identity::platform_secret_storage`]）。
+    ///
+    /// 本机 PeerId 由设备公钥派生，保证网络身份与 CRDT actor 一致。
+    pub fn open_with_storage(store_path: &str, key_storage: KeyStorage) -> CoreResult<Self> {
+        let store = if store_path.is_empty() {
+            Store::open_memory()?
+        } else {
+            Store::open(store_path)?
+        };
+        let identity = Arc::new(crate::identity::load_or_create_identity(&store, &key_storage)?);
+        let peer_id = identity.peer_id();
+        Ok(Self::from_parts(store, peer_id, Some(identity)))
+    }
+
+    /// 创建**无设备身份**的引擎（仅本地 CRDT/存储功能，无法联网）。
+    ///
+    /// `peer_id` 必须是十进制 `u64` 字符串（同时用作 Loro actor ID）。
+    /// 生产代码请使用 [`TacitEngine::open_with_storage`]。
+    pub fn new(store_path: &str, peer_id: &str) -> CoreResult<Self> {
+        let store = Store::open(store_path)?;
+        Ok(Self::from_parts(store, PeerId::new(peer_id), None))
+    }
+
+    /// 创建**无设备身份**的内存引擎（用于测试与本地演示）。
     pub fn new_memory(peer_id: &str) -> CoreResult<Self> {
         let store = Store::open_memory()?;
-        let peer_id = PeerId::new(peer_id);
-        let doc_store = Arc::new(DocStore::new(peer_id.clone(), store, 64));
-        let engine_config = EngineConfig {
-            peer_id,
-            ..Default::default()
-        };
-        let engine = Arc::new(DefaultSyncEngine::new(doc_store.clone(), engine_config));
-        Ok(Self {
-            doc_store,
-            engine,
-            dispatcher: EventDispatcher::new(),
-            command_bus: CommandBus::new(),
-            event_bus: Arc::new(EventBus::new()),
-            doc_executor: Arc::new(DocExecutorRegistry::new()),
-            online_peers: Mutex::new(Vec::new()),
-            current_net: Mutex::new(NetworkType::Offline),
-        })
+        Ok(Self::from_parts(store, PeerId::new(peer_id), None))
+    }
+
+    /// 本机 PeerId。
+    pub fn peer_id(&self) -> &PeerId {
+        self.engine.peer_id()
+    }
+
+    /// 本机设备身份（含私钥，不要外泄）。无身份引擎返回 `None`。
+    pub fn device_identity(&self) -> Option<&Arc<DeviceIdentity>> {
+        self.identity.as_ref()
+    }
+
+    /// 底层同步引擎。
+    pub fn sync_engine(&self) -> &Arc<DefaultSyncEngine> {
+        &self.engine
+    }
+
+    pub(crate) fn dispatcher_handle(&self) -> Arc<EventDispatcher> {
+        self.dispatcher.clone()
     }
 
     /// 获取命令总线引用（UI 线程通过它发送命令）。
@@ -119,89 +166,26 @@ impl TacitEngine {
     /// 创建文档。
     pub fn create_document(&self, doc_id: String, kind: String) -> CoreResult<()> {
         debug!(doc_id = %doc_id, kind = %kind, "创建文档");
-        self.doc_store.create_doc(DocId::new(doc_id), &kind)
+        let doc_id = DocId::new(doc_id);
+        self.doc_store.create_doc(doc_id.clone(), &kind)?;
+        self.notify_meta_change(doc_id)
     }
 
-    /// #4: 保存设备身份到数据库（持久化）。
-    ///
-    /// 将 Ed25519 签名密钥、X25519 静态密钥对和绑定证明写入 `device_identity` 表。
-    /// 应用启动时调用 `load_device_identity` 恢复身份，避免每次重启生成新身份。
-    ///
-    /// # Security Notice
-    /// 私钥以明文存储在 SQLite 中。生产环境应使用平台安全存储（iOS Keychain /
-    /// Android Keystore）或 SQLCipher 加密数据库。当前实现适用于开发和测试阶段；
-    /// 后续应通过 trait 抽象存储后端，由各平台提供安全实现。
-    pub fn save_device_identity(&self, identity: &DeviceIdentity) -> CoreResult<()> {
-        let conn = self.doc_store.store().conn();
-        let rec = tacit_store::dao::DeviceIdentityRecord {
-            signing_key: zeroize::Zeroizing::new(identity.signing_key_bytes()),
-            static_private: zeroize::Zeroizing::new(identity.static_keypair().private),
-            static_public: identity.static_keypair().public.to_vec(),
-            binding_proof: identity.binding_proof().to_vec(),
-            created_at: SystemTime::now(),
-        };
-        tacit_store::dao::save_device_identity(&conn, &rec)
-    }
-
-    /// #4: 从数据库加载设备身份。
-    ///
-    /// 返回 `Ok(Some(identity))` 表示数据库中已有身份；
-    /// 返回 `Ok(None)` 表示首次启动，需要调用 `DeviceIdentity::generate()` 生成新身份。
-    pub fn load_device_identity(&self) -> CoreResult<Option<DeviceIdentity>> {
-        // 先在锁内读取记录，释放锁后再执行签名验证（避免持有 DB 锁执行密码学操作）
-        let rec = {
-            let conn = self.doc_store.store().conn();
-            tacit_store::dao::load_device_identity(&conn)?
-        };
-        match rec {
-            Some(rec) => Ok(Some(parse_device_identity_rec(&rec)?)),
-            None => Ok(None),
-        }
-    }
-
-    /// 确保设备身份存在：加载已有身份或生成新身份并保存。
-    ///
-    /// 应用启动时调用此方法即可，无需手动判断是否首次启动。
-    /// 返回完整的 `DeviceIdentity`（含私钥），调用方负责不泄露私钥。
-    ///
-    /// 采用三步式设计避免在持有 DB 锁时执行昂贵的密码学操作：
-    /// 1. 锁内检查已有身份 → 2. 锁外生成密钥 → 3. 锁内二次检查 + INSERT
-    pub fn ensure_device_identity(&self) -> CoreResult<DeviceIdentity> {
-        // 1. 尝试加载已有身份（load_device_identity 内部获取锁后释放）
-        if let Some(di) = self.load_device_identity()? {
-            return Ok(di);
-        }
-
-        // 2. 锁外生成新身份（避免持有 DB 锁执行昂贵的密码学操作）
-        let di = DeviceIdentity::generate()?;
-        let rec = tacit_store::dao::DeviceIdentityRecord {
-            signing_key: zeroize::Zeroizing::new(di.signing_key_bytes()),
-            static_private: zeroize::Zeroizing::new(di.static_keypair().private),
-            static_public: di.static_keypair().public.to_vec(),
-            binding_proof: di.binding_proof().to_vec(),
-            created_at: SystemTime::now(),
-        };
-
-        // 3. 锁内原子操作：二次检查 + INSERT 必须在同一锁内完成，防止 TOCTOU 竞态。
-        //    但如果发现已有身份，先释放锁再执行签名验证（parse_device_identity_rec），
-        //    避免持有 DB 锁执行昂贵的密码学操作。
-        let conn = self.doc_store.store().conn();
-        if let Some(existing) = tacit_store::dao::load_device_identity(&conn)? {
-            drop(conn);
-            // 并发竞态：另一线程已先保存，使用已有身份
-            return parse_device_identity_rec(&existing);
-        }
-        // INSERT 可能因并发竞态失败（另一线程在二次检查与 INSERT 之间插入），
-        // 此时再尝试加载已有身份。
-        if let Err(err) = tacit_store::dao::save_device_identity(&conn, &rec) {
-            // 使用 if let Ok 避免读取错误掩盖原始写入错误
-            if let Ok(Some(existing)) = tacit_store::dao::load_device_identity(&conn) {
-                drop(conn);
-                return parse_device_identity_rec(&existing);
-            }
-            return Err(err);
-        }
-        Ok(di)
+    /// MetaDoc 发生本地变更（新建文档/新建 block）：通知引擎推送给在线 peer，
+    /// 并唤醒网络出站循环。
+    fn notify_meta_change(&self, doc_id: DocId) -> CoreResult<()> {
+        let frontier = self.doc_store.meta_frontier(&doc_id)?;
+        self.engine.on_local_change(
+            doc_id.clone(),
+            ChangeEnvelope {
+                doc_id,
+                block_id: None,
+                delta: bytes::Bytes::new(),
+                frontier,
+            },
+        )?;
+        self.wake_network();
+        Ok(())
     }
 
     /// 打开文档，返回视图。
@@ -290,10 +274,16 @@ impl TacitEngine {
             "todo" => BlockKind::Todo,
             "settings" => BlockKind::Settings,
             "log" => BlockKind::Log,
-            _ => BlockKind::Text,
+            other => {
+                return Err(CoreError::Config(format!(
+                    "未知 block 类型 {other:?}（支持 text/todo/settings/log）"
+                )))
+            }
         };
+        let doc_id = DocId::new(doc_id);
         self.doc_store
-            .create_block(&DocId::new(doc_id), BlockId::new(block_id), block_kind)
+            .create_block(&doc_id, BlockId::new(block_id), block_kind)?;
+        self.notify_meta_change(doc_id)
     }
 
     /// 应用用户编辑到 block。
@@ -337,6 +327,7 @@ impl TacitEngine {
             frontier: result.new_frontier,
         };
         self.engine.on_local_change(doc_id_obj, change)?;
+        self.wake_network();
         Ok(())
     }
 
@@ -400,6 +391,7 @@ impl TacitEngine {
             self.engine.fast_resume(None)?;
         }
 
+        self.forward_network_change(online, new_net)?;
         self.dispatch_event(&tacit_core::CoreEvent::PeerStatusChanged {
             peer_id: PeerId::new("network"),
             online,
@@ -575,6 +567,16 @@ impl TacitEngine {
     }
 }
 
+impl Drop for TacitEngine {
+    fn drop(&mut self) {
+        if self.net.get_mut().is_some() {
+            if let Err(e) = self.stop_network() {
+                tracing::warn!(error = %e, "drop 时停止网络失败");
+            }
+        }
+    }
+}
+
 /// Priority 转换为 u8：High=0, Medium=1, Low=2。
 fn priority_to_u8(p: tacit_core::Priority) -> u8 {
     use tacit_core::Priority;
@@ -608,23 +610,6 @@ fn path_to_str(p: tacit_transport::PathPreference) -> &'static str {
     }
 }
 
-/// 从 `DeviceIdentityRecord` 解析出 `DeviceIdentity`（验证 binding_proof 签名）。
-///
-/// `load_device_identity()` 和 `ffi_generate_and_save_device_identity()` 的公共逻辑。
-fn parse_device_identity_rec(
-    rec: &tacit_store::dao::DeviceIdentityRecord,
-) -> CoreResult<DeviceIdentity> {
-    let static_kp = StaticKeypair {
-        private: *rec.static_private,
-        public: rec
-            .static_public
-            .as_slice()
-            .try_into()
-            .map_err(|_| CoreError::Crypto("数据库中存储的静态公钥长度不正确".into()))?,
-    };
-    DeviceIdentity::from_keys(&*rec.signing_key, static_kp, &rec.binding_proof)
-}
-
 /// 从 `DeviceIdentity` 提取公开信息（私钥不外泄）。
 fn device_identity_to_public_info(di: &DeviceIdentity) -> crate::view::FfiDevicePublicInfo {
     crate::view::FfiDevicePublicInfo {
@@ -644,6 +629,48 @@ impl TacitEngine {
     ///
     /// `store_path`：SQLite 数据库路径。传空字符串使用内存数据库（仅测试）。
     /// `peer_id`：本设备 PeerId。
+    /// 打开引擎并加载/生成设备身份（推荐入口）。
+    ///
+    /// `store_path` 为空表示内存数据库。私钥存放位置见 [`FfiKeyStorage`]。
+    #[uniffi::constructor]
+    pub fn open_with_key_storage(
+        store_path: String,
+        key_storage: FfiKeyStorage,
+    ) -> Result<Arc<Self>, crate::error::TacitFfiError> {
+        let storage = match key_storage {
+            FfiKeyStorage::PlatformKeyring { service } => {
+                KeyStorage::Secure(crate::identity::platform_secret_storage(&service)?)
+            }
+            FfiKeyStorage::InsecurePlaintextDatabase => KeyStorage::InsecurePlaintextDatabase,
+            FfiKeyStorage::EphemeralInMemory => {
+                if !store_path.is_empty() {
+                    return Err(CoreError::Config(
+                        "EphemeralInMemory 只能与内存数据库（空 store_path）搭配，否则重启后身份丢失".into(),
+                    )
+                    .into());
+                }
+                KeyStorage::Secure(Arc::new(tacit_crypto::InMemoryStorage::new()))
+            }
+        };
+        Ok(Arc::new(Self::open_with_storage(&store_path, storage)?))
+    }
+
+    /// 打开引擎，私钥存放在宿主注入的安全存储中（iOS Keychain / Android Keystore）。
+    #[uniffi::constructor]
+    pub fn open_with_secret_storage(
+        store_path: String,
+        storage: Arc<dyn crate::secret_storage::ForeignSecretStorage>,
+    ) -> Result<Arc<Self>, crate::error::TacitFfiError> {
+        let adapter = crate::secret_storage::ForeignSecretStorageAdapter::new(storage);
+        Ok(Arc::new(Self::open_with_storage(
+            &store_path,
+            KeyStorage::Secure(adapter),
+        )?))
+    }
+
+    /// 打开**无设备身份**的引擎（只能本地使用，不能联网）。
+    ///
+    /// 已不推荐：请使用 `open_with_key_storage` / `open_with_secret_storage`。
     #[uniffi::constructor]
     pub fn open(
         store_path: String,
@@ -697,36 +724,13 @@ impl TacitEngine {
         Ok(self.get_block_content(doc_id, block_id)?)
     }
 
-    /// 生成并保存设备身份到数据库。
+    /// 本机设备身份的公开信息（公钥与 PeerId）。无身份引擎返回 `None`。
     ///
-    /// 私钥永远不会离开 Rust 内存空间，FFI 调用方只能获取公开信息。
-    ///
-    /// 如果数据库中已存在设备身份，则直接返回现有身份的公开信息，
-    /// 不会静默覆盖——防止已有 PeerId 的文档和同步状态被孤立。
-    ///
-    /// 委托给 `ensure_device_identity()`，采用三步式设计避免在持有 DB 锁时
-    /// 执行昂贵的密码学操作：
-    /// 1. 锁内检查已有身份 → 2. 锁外生成密钥 → 3. 锁内二次检查 + INSERT
-    pub fn ffi_generate_and_save_device_identity(
-        &self,
-    ) -> Result<crate::view::FfiDevicePublicInfo, crate::error::TacitFfiError> {
-        let di = self.ensure_device_identity()?;
-        Ok(device_identity_to_public_info(&di))
-    }
-
-    /// 获取已保存设备身份的公开信息。
-    ///
-    /// 只返回公钥和 PeerId，不暴露私钥。
-    pub fn ffi_get_device_public_info(
-        &self,
-    ) -> Result<Option<crate::view::FfiDevicePublicInfo>, crate::error::TacitFfiError> {
-        Ok(self
-            .load_device_identity()?
-            .map(|di| crate::view::FfiDevicePublicInfo {
-                verifying_key: di.verifying_key().to_bytes().to_vec(),
-                static_public: di.static_keypair().public.to_vec(),
-                peer_id: di.peer_id().0.clone(),
-            }))
+    /// 私钥永远不会离开 Rust 内存空间。
+    pub fn ffi_get_device_public_info(&self) -> Option<crate::view::FfiDevicePublicInfo> {
+        self.identity
+            .as_deref()
+            .map(device_identity_to_public_info)
     }
 
     /// 创建 block。

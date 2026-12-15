@@ -15,8 +15,12 @@ pub mod doc_executor;
 pub mod engine;
 pub mod error;
 pub mod event_bus;
+pub mod identity;
 pub mod listener;
+pub mod network;
+pub mod pairing;
 pub mod runtime;
+pub mod secret_storage;
 pub mod view;
 
 pub use ble::{
@@ -25,10 +29,13 @@ pub use ble::{
 };
 pub use command_bus::{Command, CommandBuffer, CommandBus, CommandBusError};
 pub use doc_executor::{DocActor, DocExecutorRegistry};
-pub use engine::TacitEngine;
+pub use engine::{FfiKeyStorage, TacitEngine};
 pub use error::TacitFfiError;
 pub use event_bus::{EventBus, EventFilter, SubscriptionId};
+pub use identity::{platform_secret_storage, KeyStorage};
 pub use listener::{ForeignEventListener, TacitEventListener};
+pub use network::{FfiNetworkConfig, FfiNetworkStatus, NetworkConfig, RelayEndpoint};
+pub use secret_storage::ForeignSecretStorage;
 pub use runtime::{RuntimeConfig, RuntimeState, RuntimeSupervisor};
 pub use view::{
     DocumentView, DocumentViewWithContent, FfiBlockContent, FfiRequestDeltaAction,
