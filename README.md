@@ -99,7 +99,7 @@ Bindings for Kotlin, Swift and Python are generated with UniFFI:
 cargo ndk -t arm64-v8a --platform 24 build -p tacit-ffi --release
 # iOS (on macOS)
 rustup target add aarch64-apple-ios
-cargo build -p tacit-ffi --target aarch64-apple-ios --release
+IPHONEOS_DEPLOYMENT_TARGET=13.0 cargo build -p tacit-ffi --target aarch64-apple-ios --release
 ```
 
 On mobile the host must provide key storage (`ForeignSecretStorage` backed by

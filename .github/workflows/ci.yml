@@ -99,15 +99,23 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
       - name: Build tacit-ffi (cdylib + staticlib)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
-        run: cargo ndk -t ${{ matrix.abi }} --platform 24 build -p tacit-ffi --locked --release
+        run: |
+          # The runner image ships the NDK; ANDROID_NDK_LATEST_HOME is a runner
+          # environment variable (not available in the `env` expression context).
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:?NDK not found on runner}"
+          echo "Using NDK at $ANDROID_NDK_HOME"
+          cargo ndk -t ${{ matrix.abi }} --platform 24 build -p tacit-ffi --locked --release
       - name: Check artifact
         run: ls -l target/${{ matrix.target }}/release/libtacit_ffi.so
 
   ios:
     name: iOS (${{ matrix.target }})
     runs-on: macos-latest
+    env:
+      # rustc and the cc crate must agree on the deployment target, otherwise
+      # C objects (ring, zstd, sqlite) are built for the SDK's latest iOS and
+      # fail to link (e.g. missing ___chkstk_darwin).
+      IPHONEOS_DEPLOYMENT_TARGET: "13.0"
     strategy:
       fail-fast: false
       matrix:
