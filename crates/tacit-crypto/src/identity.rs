@@ -21,6 +21,9 @@ use rand::rngs::OsRng;
 use tacit_core::{CoreError, CoreResult, PeerId};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+/// PeerId 派生的域分隔符。
+const PEER_ID_DOMAIN: &[u8] = b"tacit-peer-id-v1";
+
 /// 绑定消息域分隔符（防止跨协议签名重用）。
 const BINDING_DOMAIN: &[u8] = b"tacit-static-binding-v1";
 
@@ -55,14 +58,30 @@ impl PeerPubkey {
         Self::from_bytes(&bytes)
     }
 
-    /// 派生 PeerId（公钥的 hex 前 32 字符，128bit）。
+    /// 派生 PeerId。
+    ///
+    /// PeerId 同时充当 Loro 的 actor/peer 编号（`u64` 十进制字符串），因此这里取
+    /// `SHA-256("tacit-peer-id-v1" || pubkey)` 的前 8 字节（大端），清除最高位
+    /// 得到 63 位正整数（避开 Loro 保留的 `u64::MAX`，并便于跨语言表示）。
+    ///
+    /// PeerId 只是**定位符**而非凭证：传输层的认证始终比对完整的 32 字节
+    /// Ed25519 公钥（见 `tacit-transport-quic` 的 `PeerAuthorizer`），因此即便
+    /// 有人构造出 64 位碰撞，也无法冒充已配对设备。
     pub fn to_peer_id(&self) -> PeerId {
-        PeerId::new(&self.to_hex()[..32])
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(PEER_ID_DOMAIN);
+        hasher.update(self.0);
+        let digest = hasher.finalize();
+        let mut head = [0u8; 8];
+        head.copy_from_slice(&digest[..8]);
+        let v = (u64::from_be_bytes(head) & (u64::MAX >> 1)).max(1);
+        PeerId::new(v.to_string())
     }
 }
 
 /// 持久化的 X25519 密钥对（私钥 + 公钥）。
-#[derive(Debug, Clone, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct StaticKeypair {
     pub private: [u8; 32],
     pub public: [u8; 32],
@@ -77,6 +96,27 @@ pub struct DeviceIdentity {
     static_kp: StaticKeypair,
     /// #1 绑定证明：Ed25519 签名 over `BINDING_DOMAIN || x25519_pubkey`。
     binding_proof: [u8; 64],
+}
+
+/// 私钥字段不参与 Debug 输出。
+impl std::fmt::Debug for StaticKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticKeypair")
+            .field("public", &hex::encode(self.public))
+            .field("private", &"<redacted>")
+            .finish()
+    }
+}
+
+/// 只打印公开信息，绝不输出私钥材料。
+impl std::fmt::Debug for DeviceIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceIdentity")
+            .field("peer_id", &self.peer_id())
+            .field("ed25519_public", &hex::encode(self.public_key()))
+            .field("x25519_public", &hex::encode(self.static_kp.public))
+            .finish_non_exhaustive()
+    }
 }
 
 /// 构造绑定消息：`BINDING_DOMAIN || x25519_pubkey`。
@@ -360,5 +400,26 @@ mod tests {
 
         let result = verify_static_binding(&ed25519_pub, &x25519_pub, &[0u8; 32]);
         assert!(result.is_err(), "过短的绑定证明应验证失败");
+    }
+
+    #[test]
+    fn peer_id_is_stable_loro_compatible_u64() {
+        let id = DeviceIdentity::generate().unwrap();
+        let pid = id.peer_id();
+        let n: u64 = pid.as_str().parse().expect("PeerId 必须是十进制 u64");
+        assert!(n > 0 && n < (1u64 << 63));
+        // 确定性：同一公钥总是派生出同一 PeerId
+        assert_eq!(PeerPubkey(id.public_key()).to_peer_id(), pid);
+        let other = DeviceIdentity::generate().unwrap();
+        assert_ne!(other.peer_id(), pid);
+    }
+
+    #[test]
+    fn debug_output_never_contains_private_keys() {
+        let id = DeviceIdentity::generate().unwrap();
+        let dbg = format!("{id:?}");
+        assert!(!dbg.contains(&hex::encode(id.signing_key_bytes())));
+        assert!(!dbg.contains(&hex::encode(id.static_keypair().private)));
+        assert!(dbg.contains(&hex::encode(id.public_key())));
     }
 }

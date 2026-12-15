@@ -202,6 +202,16 @@ impl BlockDocCache {
         before - cold.len()
     }
 
+    /// 丢弃某个冷 block snapshot（调用方已把它持久化到别处时使用，避免重复占用内存）。
+    pub fn discard_cold(&self, block_id: &BlockId) {
+        self.cold.lock().remove(block_id);
+    }
+
+    /// 缓存容量（热条目数上限）。
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// 冷缓存条目数。
     pub fn cold_len(&self) -> usize {
         self.cold.lock().len()
