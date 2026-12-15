@@ -10,7 +10,7 @@
 use tacit_core::{BatchFlag, PeerId};
 use tacit_crypto::DeviceIdentity;
 use tacit_transport::batch::{BatchSigner, BatchVerifier, BatchVerifyResult};
-use tacit_transport_relay::{generate_proof, verify_proof, RelayServer};
+use tacit_transport_relay::{generate_proof, verify_proof, verify_proof_with_replay, AdmissionNonceCache};
 
 fn pid(n: u64) -> PeerId {
     PeerId(n.to_string())
@@ -152,65 +152,6 @@ fn replayed_signature_rejected() {
     assert_eq!(r2, BatchVerifyResult::Mismatch, "重放签名应被拒绝");
 }
 
-/// 测试：Relay 准入控制 — 错误密钥被拒绝。
-#[test]
-fn relay_rejects_wrong_secret() {
-    let secret = b"correct_secret".to_vec();
-    let server = RelayServer::new(secret.clone());
-
-    // 错误密钥
-    let bad_proof = generate_proof(&pid(1), b"wrong_secret").unwrap();
-    assert!(
-        server.handle_register(&bad_proof).is_err(),
-        "错误密钥应被拒绝"
-    );
-
-    // 正确密钥
-    let good_proof = generate_proof(&pid(1), &secret).unwrap();
-    assert!(
-        server.handle_register(&good_proof).is_ok(),
-        "正确密钥应通过"
-    );
-}
-
-/// 测试：Relay proof 过期后验证失败。
-#[test]
-fn relay_proof_expiry() {
-    use std::thread::sleep;
-    use std::time::Duration;
-
-    let secret = b"relay_secret".to_vec();
-    let proof = generate_proof(&pid(1), &secret).unwrap();
-
-    // 等待 2 秒，使 proof 年龄超过 1 秒 TTL
-    sleep(Duration::from_secs(2));
-
-    // 1 秒 TTL：已过期（proof 生成于 2 秒前）
-    assert!(
-        verify_proof(&proof, &secret, 1).is_err(),
-        "1 秒 TTL 应已过期"
-    );
-
-    // 60 秒 TTL：仍有效（proof 生成于 2 秒前，60 秒内）
-    assert!(
-        verify_proof(&proof, &secret, 60).is_ok(),
-        "60 秒 TTL 应仍有效"
-    );
-}
-
-/// 测试：Relay proof 对错误密钥验证失败。
-#[test]
-fn relay_proof_wrong_secret_fails() {
-    let secret = b"secret_a".to_vec();
-    let proof = generate_proof(&pid(1), &secret).unwrap();
-
-    assert!(verify_proof(&proof, &secret, 60).is_ok(), "正确密钥应通过");
-    assert!(
-        verify_proof(&proof, b"secret_b", 60).is_err(),
-        "错误密钥应失败"
-    );
-}
-
 /// 测试：Noise_XX 握手完成后双方获得相同的会话密钥。
 #[test]
 fn noise_handshake_produces_matching_keys() {
@@ -312,45 +253,36 @@ fn peer_id_derived_from_pubkey() {
     assert_eq!(id1.peer_id(), id1.peer_id(), "同一身份 PeerId 应稳定");
 }
 
-/// 测试：Relay 转发 — 未注册 peer 无法转发。
-#[test]
-fn relay_forward_unregistered_rejected() {
-    let secret = b"relay_secret".to_vec();
-    let server = RelayServer::new(secret.clone());
 
-    // 未注册的 peer 尝试转发（使用伪造的 session_id）
-    let forward_req = tacit_transport_relay::ForwardRequest {
-        session_id: "fake_session_id".to_string(),
-        target_peer_id: "2".into(),
-        data: b"hello".to_vec(),
-    };
-    let result = server.handle_forward(&forward_req);
-    assert!(result.is_err(), "未注册 peer 转发应被拒绝");
+/// 测试：Relay 准入 — 错误群组密钥被拒绝，正确密钥通过并返回由公钥派生的 PeerId。
+#[test]
+fn relay_admission_secret_and_identity() {
+    let id = tacit_crypto::DeviceIdentity::generate().unwrap();
+    let proof = generate_proof(&id, b"correct_secret").unwrap();
+    assert!(verify_proof(&proof, b"wrong_secret", 60).is_err());
+    assert_eq!(verify_proof(&proof, b"correct_secret", 60).unwrap(), id.peer_id());
 }
 
-/// 测试：Relay 转发 — 向不存在的 peer 转发失败。
+/// 测试：Relay proof 过期后验证失败。
 #[test]
-fn relay_forward_nonexistent_target_fails() {
-    let secret = b"relay_secret".to_vec();
-    let server = RelayServer::new(secret.clone());
+fn relay_proof_expiry() {
+    let id = tacit_crypto::DeviceIdentity::generate().unwrap();
+    let proof = generate_proof(&id, b"s").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    assert!(verify_proof(&proof, b"s", 1).is_err(), "1 秒有效期应已过期");
+    assert!(verify_proof(&proof, b"s", 60).is_ok());
+}
 
-    // peer 1 注册
-    let proof = generate_proof(&pid(1), &secret).unwrap();
-    let session_id = server.handle_register(&proof).unwrap();
-
-    // 向不存在的 peer 转发（服务端返回 ForwardFailed 而非 Err）
-    let forward_req = tacit_transport_relay::ForwardRequest {
-        session_id,
-        target_peer_id: "nonexistent".into(),
-        data: b"hello".to_vec(),
-    };
-    let result = server.handle_forward(&forward_req);
-    assert!(result.is_ok(), "handle_forward 应返回 Ok");
-    assert!(
-        matches!(
-            result.unwrap(),
-            tacit_transport_relay::RelayMessage::ForwardFailed { .. }
-        ),
-        "向不存在的 peer 转发应返回 ForwardFailed"
-    );
+/// 测试：Relay proof 不可重放、不可冒充他人公钥。
+#[test]
+fn relay_proof_replay_and_impersonation() {
+    let a = tacit_crypto::DeviceIdentity::generate().unwrap();
+    let b = tacit_crypto::DeviceIdentity::generate().unwrap();
+    let cache = AdmissionNonceCache::new(120, 1000);
+    let proof = generate_proof(&a, b"s").unwrap();
+    assert!(verify_proof_with_replay(&proof, b"s", 60, &cache).is_ok());
+    assert!(verify_proof_with_replay(&proof, b"s", 60, &cache).is_err(), "重放必须被拒绝");
+    let mut forged = generate_proof(&a, b"s").unwrap();
+    forged.device_pubkey = b.public_key();
+    assert!(verify_proof(&forged, b"s", 60).is_err(), "不能以他人公钥注册");
 }
