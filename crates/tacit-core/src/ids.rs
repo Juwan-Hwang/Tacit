@@ -54,7 +54,7 @@ impl fmt::Display for BlockId {
 }
 
 /// Peer ID。设备唯一标识，由设备公钥派生。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PeerId(pub String);
 
 impl PeerId {

@@ -118,7 +118,11 @@ pub fn decode_presence_payload(
         )));
     }
 
-    let frame = DiscoveryFrame::decode(payload)
+    // DiscoveryFrame 固定 19 字节，其后是 presence 扩展字段；严格解码只交给它前 19 字节。
+    let base = payload.get(..EXT_FLAGS_OFFSET).ok_or_else(|| {
+        tacit_core::CoreError::Deserialize("presence payload 过短".into())
+    })?;
+    let frame = DiscoveryFrame::decode(base)
         .map_err(|e: FrameError| taci_core_frame_error_to_core(&e))?;
 
     // 还原 group_id / device_id（hash 的 hex，用于匹配，不可逆推原始值）
@@ -186,6 +190,7 @@ fn taci_core_frame_error_to_core(e: &FrameError) -> tacit_core::CoreError {
         }
         FrameError::Serialize(msg) => CoreError::Deserialize(format!("帧序列化失败: {msg}")),
         FrameError::Deserialize(msg) => CoreError::Deserialize(format!("帧反序列化失败: {msg}")),
+        FrameError::TrailingBytes(n) => CoreError::Deserialize(format!("帧尾部多余 {n} 字节")),
     }
 }
 
@@ -220,7 +225,7 @@ mod tests {
         // 前 2 字节是 magic
         assert_eq!(&payload[0..2], &[0x54, 0x43]);
         // version
-        assert_eq!(payload[2], 1);
+        assert_eq!(payload[2], tacit_core::frame::PROTOCOL_VERSION);
         // ext_flags: has_endpoint | is_ipv4 = 0b11
         assert_eq!(payload[19], 0b0000_0011);
     }
