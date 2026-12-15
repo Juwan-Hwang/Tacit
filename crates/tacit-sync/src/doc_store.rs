@@ -57,6 +57,84 @@ impl DocStore {
         &self.peer_id
     }
 
+    /// BlockDoc 缓存键：`<doc_id 字节长度>:<doc_id><block_id>`。
+    ///
+    /// 0.1.x 只用 block_id 作键，不同文档里同名 block（例如都叫 `b1`）会在缓存中
+    /// 互相覆盖，导致读写到错误文档的数据。长度前缀保证编码无歧义、可逆。
+    fn cache_key(doc_id: &DocId, block_id: &BlockId) -> BlockId {
+        BlockId::new(format!(
+            "{}:{}{}",
+            doc_id.as_str().len(),
+            doc_id.as_str(),
+            block_id.as_str()
+        ))
+    }
+
+    fn parse_cache_key(key: &BlockId) -> Option<(DocId, BlockId)> {
+        let k = key.as_str();
+        let (len, rest) = k.split_once(':')?;
+        let len: usize = len.parse().ok()?;
+        if !rest.is_char_boundary(len) {
+            return None;
+        }
+        let (doc, block) = rest.split_at(len);
+        Some((DocId::new(doc), BlockId::new(block)))
+    }
+
+    fn cache_get(&self, doc_id: &DocId, block_id: &BlockId) -> Option<Arc<BlockDoc>> {
+        self.cache.get(&Self::cache_key(doc_id, block_id))
+    }
+
+    fn cache_remove(&self, doc_id: &DocId, block_id: &BlockId) {
+        self.cache.remove(&Self::cache_key(doc_id, block_id));
+    }
+
+    /// 插入缓存，并保证**脏 block 不会因 LRU 淘汰而丢失编辑**。
+    ///
+    /// 0.1.x 忽略了 `insert` 返回的被淘汰条目，而 `flush_dirty_blocks` 只持久化仍在
+    /// 缓存中的脏 block——一个已编辑但未 flush 的 block 被挤出缓存后，其编辑永久丢失。
+    fn cache_insert(
+        &self,
+        doc_id: &DocId,
+        block_id: &BlockId,
+        block: Arc<BlockDoc>,
+    ) -> CoreResult<()> {
+        // 即将触发淘汰时先把所有脏 block 落盘，这样被淘汰者一定是干净的。
+        if self.cache.len() >= self.cache.capacity() && self.has_dirty_blocks() {
+            self.flush_dirty_blocks()?;
+        }
+        let evicted = self
+            .cache
+            .insert(Self::cache_key(doc_id, block_id), block);
+        if let Some((key, evicted_doc)) = evicted {
+            // DocStore 以 SQLite 为准，缓存的冷 snapshot 只会白占内存。
+            self.cache.discard_cold(&key);
+            if let Some((ed, eb)) = Self::parse_cache_key(&key) {
+                // 兜底：flush 与 insert 之间若有其他线程把被淘汰者标脏，这里同步落盘。
+                let was_dirty = self.dirty_blocks.lock().remove(&(ed.clone(), eb.clone()));
+                if was_dirty {
+                    let snap = evicted_doc.export_snapshot()?;
+                    let conn = self.store.conn();
+                    if let Err(e) = dao::insert_snapshot(
+                        &conn,
+                        &ed,
+                        &CheckpointId::new(eb.as_str()),
+                        &snap,
+                        tacit_core::SnapshotKind::Full,
+                        SystemTime::now(),
+                    ) {
+                        drop(conn);
+                        tracing::error!(doc = %ed, block = %eb, error = %e, "被淘汰的脏 block 落盘失败，放回缓存");
+                        self.dirty_blocks.lock().insert((ed.clone(), eb.clone()));
+                        self.cache.insert(key, evicted_doc);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 底层 Store 引用。
     pub fn store(&self) -> &Store {
         &self.store
@@ -73,20 +151,33 @@ impl DocStore {
     /// 创建新文档。
     pub fn create_doc(&self, doc_id: DocId, kind: &str) -> CoreResult<()> {
         let meta = MetaDoc::new(doc_id.clone(), &self.peer_id)?;
+        // kind 写入 MetaDoc：既让其他设备能还原文档类型，也保证空文档有 op 可同步。
+        meta.set_doc_kind(kind)?;
         let frontier = meta.frontier()?;
-        self.metas.lock().insert(doc_id.clone(), Arc::new(meta));
-        // 持久化 doc 记录
-        let conn = self.store.conn();
-        dao::upsert_doc(
-            &conn,
-            &dao::DocRecord {
-                doc_id: doc_id.clone(),
-                kind: kind.to_string(),
-                current_frontier: frontier,
-                updated_at: SystemTime::now(),
-                current_snapshot_id: None,
-            },
-        )?;
+        let snap = meta.export_snapshot()?;
+        // doc 记录与 meta snapshot 原子落盘（0.1.x 不写 snapshot，重启后丢失 meta）。
+        self.store.transaction(|conn| {
+            dao::insert_snapshot(
+                conn,
+                &doc_id,
+                &CheckpointId::new("meta"),
+                &snap,
+                tacit_core::SnapshotKind::Full,
+                SystemTime::now(),
+            )?;
+            dao::upsert_doc(
+                conn,
+                &dao::DocRecord {
+                    doc_id: doc_id.clone(),
+                    kind: kind.to_string(),
+                    current_frontier: frontier,
+                    updated_at: SystemTime::now(),
+                    current_snapshot_id: None,
+                },
+            )?;
+            Ok(())
+        })?;
+        self.metas.lock().insert(doc_id, Arc::new(meta));
         Ok(())
     }
 
@@ -163,35 +254,47 @@ impl DocStore {
             Ok(())
         })?;
         // 5. 放入 cache
-        self.cache.insert(block_id, Arc::new(block));
+        self.cache_insert(doc_id, &block_id, Arc::new(block))?;
         Ok(())
     }
 
     /// 获取 block（从 cache 或 store 恢复）。
     pub fn get_block(&self, doc_id: &DocId, block_id: &BlockId) -> CoreResult<Arc<BlockDoc>> {
         // 先查 cache
-        if let Some(block) = self.cache.get(block_id) {
+        if let Some(block) = self.cache_get(doc_id, block_id) {
             return Ok(block);
         }
         // 从 store 恢复：按 block_id 精确查找 snapshot（避免误读 meta snapshot）
         let conn = self.store.conn();
-        let (blob, _, _) = dao::get_snapshot(&conn, doc_id, &CheckpointId::new(block_id.as_str()))?
-            .ok_or_else(|| CoreError::BlockNotFound {
-                doc_id: doc_id.to_string(),
-                block_id: block_id.to_string(),
-            })?;
+        let snapshot = dao::get_snapshot(&conn, doc_id, &CheckpointId::new(block_id.as_str()))?;
         drop(conn);
-        // 从 MetaDoc 查找 block kind
-        let meta = self.open_doc(doc_id)?;
-        let kind = meta
-            .list_blocks()?
-            .into_iter()
-            .find(|b| b.block_id == *block_id)
-            .map(|b| b.kind)
-            .unwrap_or(BlockKind::Text);
-        let block = BlockDoc::from_snapshot(block_id.clone(), kind, &self.peer_id, &blob)?;
+        // 从 MetaDoc 查找 block kind（MetaDoc 是 block 存在性的唯一事实来源）
+        let registered = match self.open_doc(doc_id) {
+            Ok(meta) => meta
+                .list_blocks()?
+                .into_iter()
+                .find(|b| b.block_id == *block_id)
+                .map(|b| b.kind),
+            Err(CoreError::DocNotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        let not_found = || CoreError::BlockNotFound {
+            doc_id: doc_id.to_string(),
+            block_id: block_id.to_string(),
+        };
+        let block = match (snapshot, registered) {
+            (Some((blob, _, _)), kind) => BlockDoc::from_snapshot(
+                block_id.clone(),
+                kind.unwrap_or(BlockKind::Text),
+                &self.peer_id,
+                &blob,
+            )?,
+            // MetaDoc 已登记但还没有任何内容（远端新建的空 block）：实例化为空 block。
+            (None, Some(kind)) => BlockDoc::new(block_id.clone(), kind, &self.peer_id)?,
+            (None, None) => return Err(not_found()),
+        };
         let block = Arc::new(block);
-        self.cache.insert(block_id.clone(), block.clone());
+        self.cache_insert(doc_id, block_id, block.clone())?;
         Ok(block)
     }
 
@@ -256,7 +359,7 @@ impl DocStore {
         // 批量写入所有脏 block 的 snapshot
         self.store.transaction(|conn| {
             for (doc_id, block_id) in &dirty {
-                if let Some(block) = self.cache.get(block_id) {
+                if let Some(block) = self.cache_get(doc_id, block_id) {
                     let snap = block.export_snapshot()?;
                     dao::insert_snapshot(
                         conn,
@@ -287,8 +390,34 @@ impl DocStore {
         block_id: &BlockId,
         bytes: &[u8],
     ) -> CoreResult<ImportResult> {
-        let block = self.get_block(doc_id, block_id)?;
+        let (block, newly_created) = match self.get_block(doc_id, block_id) {
+            Ok(b) => (b, false),
+            Err(CoreError::BlockNotFound { .. }) => {
+                // 远端新建的 block：只有 MetaDoc 已登记过它，才按登记的类型在本地实例化。
+                // 未登记的 block 返回 BlockNotFound，由 PendingBlockFetch 在 meta 同步后重拉。
+                let kind = self
+                    .open_doc(doc_id)?
+                    .list_blocks()?
+                    .into_iter()
+                    .find(|b| b.block_id == *block_id)
+                    .map(|b| b.kind)
+                    .ok_or_else(|| CoreError::BlockNotFound {
+                        doc_id: doc_id.to_string(),
+                        block_id: block_id.to_string(),
+                    })?;
+                let block = Arc::new(BlockDoc::new(block_id.clone(), kind, &self.peer_id)?);
+                (block, true)
+            }
+            Err(e) => return Err(e),
+        };
         let result = block.import(bytes)?;
+        if newly_created {
+            if !result.changed {
+                // 空导入不落地，避免为不存在的数据创建空 block。
+                return Ok(result);
+            }
+            self.cache_insert(doc_id, block_id, block.clone())?;
+        }
         if result.changed {
             // 持久化更新后的 snapshot
             let snap = block.export_snapshot()?;
@@ -329,9 +458,11 @@ impl DocStore {
         // 闭包：回滚已变更的 block 内存状态
         // 事务已回滚，DB 仍保持正确的历史状态，直接清除缓存条目即可，
         // 下次访问时从 DB 重新加载。
+        // 回滚会丢弃缓存中的 BlockDoc：先把脏 block 落盘，避免回滚吞掉未持久化的本地编辑。
+        self.flush_dirty_blocks()?;
         let rollback_memory = |targets: &[BlockId]| {
             for block_id in targets {
-                self.cache.remove(block_id);
+                self.cache_remove(doc_id, block_id);
                 tracing::debug!(block_id = %block_id, "已清除缓存以回滚内存状态");
             }
         };
@@ -417,14 +548,25 @@ impl DocStore {
 
     /// 导入远端 MetaDoc delta/snapshot。
     pub fn import_meta(&self, doc_id: &DocId, bytes: &[u8]) -> CoreResult<ImportResult> {
-        let meta = self.open_doc(doc_id)?;
+        let (meta, is_new) = match self.open_doc(doc_id) {
+            Ok(m) => (m, false),
+            // 其他设备创建的文档：先在内存里导入，确认内容有效后再落地。
+            Err(CoreError::DocNotFound(_)) => {
+                (Arc::new(MetaDoc::new(doc_id.clone(), &self.peer_id)?), true)
+            }
+            Err(e) => return Err(e),
+        };
         let result = meta.import(bytes)?;
         if result.changed {
             // 持久化 meta snapshot
             let snap = meta.export_snapshot()?;
             let frontier = meta.frontier()?;
             // 预取 doc kind（避免在持锁期间再次获取锁导致死锁）
-            let doc_kind = self.doc_kind(doc_id)?;
+            let doc_kind = if is_new {
+                meta.doc_kind().unwrap_or_else(|| "unknown".to_string())
+            } else {
+                self.doc_kind(doc_id)?
+            };
             // 在单事务中原子写入 meta snapshot + doc frontier
             self.store.transaction(|conn| {
                 dao::insert_snapshot(
@@ -447,6 +589,13 @@ impl DocStore {
                 )?;
                 Ok(())
             })?;
+            if is_new {
+                tracing::info!(doc = %doc_id, "从远端创建本地文档");
+                self.metas
+                    .lock()
+                    .entry(doc_id.clone())
+                    .or_insert_with(|| meta.clone());
+            }
         }
         Ok(result)
     }

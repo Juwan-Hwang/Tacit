@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 use tacit_core::{
-    AckSummary, BlockId, ChangeEnvelope, CoreResult, DocId, Frontier, FrontierOps, PeerId,
+    AckSummary, BlockId, ChangeEnvelope, CoreError, CoreResult, DocId, Frontier, FrontierOps, PeerId,
     PeerSummary, Priority, SyncReason, TelemetryCollector, Viewport,
 };
 use tacit_transport::{ControlMsg, PathPreference, StoreAndForward};
@@ -332,6 +332,57 @@ impl DefaultSyncEngine {
         Ok(())
     }
 
+    /// 把经传输层认证的设备公钥映射为受信任 peer。
+    ///
+    /// 只有 `trust_state == Trusted` 且记录的公钥与 `ed25519_pubkey` **完全相等**的
+    /// peer 才会被返回；本机、Pending、Revoked 一律拒绝。供 QUIC 传输的
+    /// `PeerAuthorizer` 使用（每次连接认证调用一次）。
+    pub fn authorize_device_key(&self, ed25519_pubkey: &[u8; 32]) -> Option<PeerId> {
+        let wanted = hex::encode(ed25519_pubkey);
+        let peers = {
+            let conn = self.doc_store.store().conn();
+            match tacit_store::dao::list_peers(&conn) {
+                Ok(p) => p,
+                Err(e) => {
+                    error!(error = %e, "授权查询失败，拒绝连接");
+                    return None;
+                }
+            }
+        };
+        let my_id = self.peer_id();
+        peers
+            .into_iter()
+            .find(|p| {
+                p.trust_state == tacit_core::TrustState::Trusted
+                    && p.peer_id != *my_id
+                    && p.device_pubkey.eq_ignore_ascii_case(&wanted)
+            })
+            .map(|p| p.peer_id)
+    }
+
+    /// 列出所有受信任 peer 的记录（不含本机）。
+    pub fn trusted_peers(&self) -> CoreResult<Vec<tacit_core::PeerRecord>> {
+        let conn = self.doc_store.store().conn();
+        let my_id = self.peer_id().clone();
+        Ok(tacit_store::dao::list_peers(&conn)?
+            .into_iter()
+            .filter(|p| p.trust_state == tacit_core::TrustState::Trusted && p.peer_id != my_id)
+            .collect())
+    }
+
+    /// 持久化 peer 最近一次可达地址（用于重启后自动重连）。
+    pub fn record_peer_endpoint(&self, peer_id: &PeerId, endpoint: tacit_core::Endpoint) -> CoreResult<()> {
+        let conn = self.doc_store.store().conn();
+        if let Some(mut record) = tacit_store::dao::get_peer(&conn, peer_id)? {
+            if record.last_endpoint.as_ref() != Some(&endpoint) {
+                record.last_endpoint = Some(endpoint);
+                record.last_seen_at = SystemTime::now();
+                tacit_store::dao::upsert_peer(&conn, &record)?;
+            }
+        }
+        Ok(())
+    }
+
     /// 标记 peer 为离线状态。
     ///
     /// 当传输层报告 `PeerOffline` 时调用，使 `push_local_change` 能正确
@@ -449,6 +500,10 @@ impl DefaultSyncEngine {
     pub fn process_pending(&self, now: Instant) -> CoreResult<()> {
         let ready = self.pending.drain_ready(now);
         for fetch in ready {
+            debug!(
+                peer = %fetch.peer_id, doc = %fetch.doc_id, block = %fetch.block_id,
+                retries = fetch.retries, "重试拉取缺失 block"
+            );
             // 从 observed_frontier 增量拉取，避免每次从头拉取完整 delta
             self.push_action(SyncAction::RequestDelta {
                 peer_id: fetch.peer_id.clone(),
@@ -497,8 +552,43 @@ impl DefaultSyncEngine {
         peer_id: &PeerId,
     ) -> CoreResult<()> {
         // 在导入前捕获 frontier，用于计算远端 delta 实际贡献了哪些条目。
-        let frontier_before = self.doc_store.block_frontier(doc_id, block_id)?;
-        let result = self.doc_store.import_block(doc_id, block_id, bytes)?;
+        let frontier_before = self
+            .doc_store
+            .block_frontier(doc_id, block_id)
+            .unwrap_or_default();
+        let result = match self.doc_store.import_block(doc_id, block_id, bytes) {
+            Ok(r) => r,
+            Err(e @ CoreError::BlockNotFound { .. }) | Err(e @ CoreError::DocNotFound(_)) => {
+                // block 尚未出现在本地 MetaDoc 中（meta 更新乱序或丢失）：
+                // 主动向对端请求 meta 增量自愈；同时登记一条 PendingBlockFetch，
+                // 因为这帧数据已被丢弃，而对端显然持有该 block——meta 到达后由重试拉回。
+                self.request_catch_up(peer_id, doc_id, None);
+                if !self.pending.contains(doc_id, block_id, peer_id) {
+                    self.pending.enqueue(PendingBlockFetch {
+                        doc_id: doc_id.clone(),
+                        block_id: block_id.clone(),
+                        expected_frontier: Frontier::new(),
+                        observed_frontier: Frontier::new(),
+                        peer_id: peer_id.clone(),
+                        retry_at: Instant::now(),
+                        retries: 0,
+                        phase: crate::pending::BackoffPhase::Normal,
+                    });
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        debug!(
+            peer = %peer_id, doc = %doc_id, block = %block_id,
+            changed = result.changed, missing_deps = result.missing_deps, "已导入远端 block 数据"
+        );
+        if result.missing_deps {
+            self.request_catch_up(peer_id, doc_id, Some(block_id));
+        } else if !result.changed {
+            // 对端的数据已全部包含在本地：该 peer 上的待拉取条目已满足。
+            self.pending.remove(doc_id, block_id, peer_id);
+        }
         if result.changed {
             // 更新 observed_frontier，移除依赖等待
             self.pending.remove(doc_id, block_id, peer_id);
@@ -618,13 +708,39 @@ impl DefaultSyncEngine {
     }
 
     /// 应用远端 MetaDoc delta。
+    /// 收到依赖本地缺失历史的数据时，向对端请求自本地 frontier 以来的增量
+    /// （文档/block 本地不存在时请求完整快照）。
+    fn request_catch_up(&self, peer_id: &PeerId, doc_id: &DocId, block_id: Option<&BlockId>) {
+        let since = match block_id {
+            Some(b) => self.doc_store.block_frontier(doc_id, b).unwrap_or_default(),
+            None => self.doc_store.meta_frontier(doc_id).unwrap_or_default(),
+        };
+        debug!(peer = %peer_id, doc = %doc_id, block = ?block_id, "数据依赖缺失，请求对端增量");
+        self.push_action(SyncAction::RequestDelta {
+            peer_id: peer_id.clone(),
+            doc_id: doc_id.clone(),
+            block_id: block_id.cloned(),
+            since,
+            priority: Priority::High,
+        });
+    }
+
     pub fn apply_remote_meta_delta(
         &self,
         doc_id: &DocId,
         bytes: &[u8],
         peer_id: &PeerId,
     ) -> CoreResult<()> {
+        // 导入前已登记的 block，用于识别本次 meta 新引入的 block。
+        let known_before: std::collections::HashSet<BlockId> = self
+            .doc_store
+            .list_blocks(doc_id)
+            .map(|v| v.into_iter().map(|b| b.block_id).collect())
+            .unwrap_or_default();
         let result = self.doc_store.import_meta(doc_id, bytes)?;
+        if result.missing_deps {
+            self.request_catch_up(peer_id, doc_id, None);
+        }
         if result.changed {
             // 获取 peer 已知的 meta frontier，作为 block 的 expected_frontier
             // （peer 的 meta 到此 frontier 时引用的 block 应可拉取到此版本）
@@ -641,22 +757,42 @@ impl DefaultSyncEngine {
             for block in blocks {
                 let local_frontier = self.doc_store.block_frontier(doc_id, &block.block_id);
                 // 入队条件：block 完全缺失，或本地 block frontier 落后于 peer 已知 frontier
+                // 本次 meta 新引入、本地尚无内容的 block 也必须拉取：它的数据帧
+                // 可能先于 meta 到达而被丢弃，且 peer 已知 frontier 可能为空。
+                let newly_registered = !known_before.contains(&block.block_id);
                 let need_fetch = match &local_frontier {
                     Err(_) => true,
+                    Ok(local) if newly_registered && local.is_empty() => true,
                     Ok(local) => !local.covers(&peer_known_frontier),
                 };
                 if need_fetch {
                     let observed = local_frontier.unwrap_or_default();
-                    self.pending.enqueue(PendingBlockFetch {
-                        doc_id: doc_id.clone(),
-                        block_id: block.block_id.clone(),
-                        expected_frontier: peer_known_frontier.clone(),
-                        observed_frontier: observed,
-                        peer_id: peer_id.clone(),
-                        retry_at: Instant::now(),
-                        retries: 0,
-                        phase: crate::pending::BackoffPhase::Normal,
-                    });
+                    // 新登记的空 block：发来 meta 的 peer 未必持有 block 数据（多设备网状
+                    // 拓扑里 meta 可能经第三台设备转来），向所有在线 peer 请求，谁有谁回。
+                    let sources: Vec<PeerId> = if newly_registered && observed.is_empty() {
+                        let states = self.peer_states.lock();
+                        let mut v: Vec<PeerId> = states
+                            .iter()
+                            .filter(|(p, s)| s.online && *p != peer_id)
+                            .map(|(p, _)| p.clone())
+                            .collect();
+                        v.push(peer_id.clone());
+                        v
+                    } else {
+                        vec![peer_id.clone()]
+                    };
+                    for source in sources {
+                        self.pending.enqueue(PendingBlockFetch {
+                            doc_id: doc_id.clone(),
+                            block_id: block.block_id.clone(),
+                            expected_frontier: peer_known_frontier.clone(),
+                            observed_frontier: observed.clone(),
+                            peer_id: source,
+                            retry_at: Instant::now(),
+                            retries: 0,
+                            phase: crate::pending::BackoffPhase::Normal,
+                        });
+                    }
                     self.push_action(SyncAction::EmitEvent(
                         tacit_core::CoreEvent::SyncBlockedOnDependency {
                             doc_id: doc_id.clone(),
