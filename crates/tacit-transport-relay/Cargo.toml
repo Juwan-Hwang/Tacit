@@ -24,9 +24,9 @@ hmac.workspace = true
 sha2.workspace = true
 hex.workspace = true
 async-trait = "0.1"
-serde.workspace = true
-serde_json.workspace = true
-uuid.workspace = true
+tokio-util.workspace = true
+rand.workspace = true
+ed25519-dalek.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
