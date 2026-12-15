@@ -39,8 +39,13 @@ devices cannot talk to each other; upgrade all devices of a group together.**
 - End-to-end test suite over real sockets (`tacit-tests/tests/network_sync.rs`,
   `tacit-transport-relay/tests/relay_e2e.rs`,
   `tacit-transport-quic/tests/auth_transport.rs`), `two_device_sync` example,
-  cargo-fuzz targets for frame, relay protocol and pairing decoders.
-- `SECURITY.md`, `docs/threat-model.md`, `docs/architecture.md`.
+  cargo-fuzz targets (`fuzz/`) for frame decoding, the relay protocol and
+  admission proofs, relay E2E input, and pairing QR payloads.
+- CI on Linux, Windows and macOS (fmt, clippy `-D warnings`, tests), an MSRV
+  job, Android (`arm64-v8a`, `x86_64`) and iOS (`aarch64-apple-ios`, simulator)
+  builds of `tacit-ffi`, `cargo deny`, and a fuzz build + smoke run.
+- `SECURITY.md`, `docs/threat-model.md`, `docs/architecture.md`; README
+  rewritten to describe what actually works.
 
 ### Changed (breaking)
 
@@ -70,6 +75,8 @@ devices cannot talk to each other; upgrade all devices of a group together.**
   live in secure storage.
 - Workspace license metadata is `MIT` (matching `LICENSE`); the previous
   `MIT OR Apache-2.0` declaration had no Apache license text behind it.
+- MSRV is Rust 1.89 (declared as `rust-version` and checked in CI; it was
+  previously declared as 1.96 without being tested).
 - Dependencies: rusqlite 0.31 → 0.44 (bundled SQLite 3.54.x), quinn-proto
   0.11.19, rustls 0.23.49, snow 0.10.x, tokio, zstd, serde_json updated for
   RustSec advisories. `cargo deny check` is clean (one documented ignore).
@@ -83,6 +90,15 @@ devices cannot talk to each other; upgrade all devices of a group together.**
   documents and blocks created remotely are instantiated with their kind.
 - SQLite transactions no longer use `try_lock` on the connection guard.
 - Snapshot reassembly is bounded (pending checkpoints, chunk count and bytes).
+- Panics reachable from untrusted input or poisoned locks removed (BLE
+  out-of-band payload parsing, SMS transport, multiplexer, session GC).
+
+### Known limitations
+
+See `docs/threat-model.md`. In short: the relay sees routing metadata; relay
+paths assume clocks within ±60 s; reconnect catch-up resends changed blocks as
+full snapshots; LAN discovery (mDNS/BLE) is not wired into the runtime; no
+multi-hop routing, no post-quantum cryptography, no encryption at rest.
 
 ### Removed
 
