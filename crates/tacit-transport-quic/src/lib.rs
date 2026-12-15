@@ -13,10 +13,9 @@ pub mod transport;
 
 pub use auth::{AuthenticatedPeer, PeerAuthorizer};
 pub use config::{
-    build_transport_config, generate_self_signed_cert, make_client_config,
-    make_peer_client_config, make_peer_client_config_alpn, make_peer_server_config,
-    make_peer_server_config_alpn, make_server_config,
-    make_transport_config, ALPN_TACIT,
+    build_transport_config, generate_self_signed_cert, make_client_config, make_peer_client_config,
+    make_peer_client_config_alpn, make_peer_server_config, make_peer_server_config_alpn,
+    make_server_config, make_transport_config, tls_provider, ALPN_TACIT,
 };
 pub use pairing::{pair_connect, PairingChannel, PairingListener, ALPN_PAIRING};
 pub use transport::{InboundEvent, QuicTransport, QuicTransportConfig};

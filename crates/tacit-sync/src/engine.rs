@@ -21,8 +21,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 use tacit_core::{
-    AckSummary, BlockId, ChangeEnvelope, CoreError, CoreResult, DocId, Frontier, FrontierOps, PeerId,
-    PeerSummary, Priority, SyncReason, TelemetryCollector, Viewport,
+    AckSummary, BlockId, ChangeEnvelope, CoreError, CoreResult, DocId, Frontier, FrontierOps,
+    PeerId, PeerSummary, Priority, SyncReason, TelemetryCollector, Viewport,
 };
 use tacit_transport::{ControlMsg, PathPreference, StoreAndForward};
 use tracing::{debug, error, info, warn};
@@ -371,7 +371,11 @@ impl DefaultSyncEngine {
     }
 
     /// 持久化 peer 最近一次可达地址（用于重启后自动重连）。
-    pub fn record_peer_endpoint(&self, peer_id: &PeerId, endpoint: tacit_core::Endpoint) -> CoreResult<()> {
+    pub fn record_peer_endpoint(
+        &self,
+        peer_id: &PeerId,
+        endpoint: tacit_core::Endpoint,
+    ) -> CoreResult<()> {
         let conn = self.doc_store.store().conn();
         if let Some(mut record) = tacit_store::dao::get_peer(&conn, peer_id)? {
             if record.last_endpoint.as_ref() != Some(&endpoint) {

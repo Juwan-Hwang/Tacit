@@ -96,18 +96,31 @@ async fn paired_devices_connect_and_exchange_frames_both_ways() {
     b.allow.allow(&a.id);
 
     a.t.connect(&b.id.peer_id(), addr(&b)).await.unwrap();
-    assert!(matches!(next_event(&mut a.rx).await, TransportEvent::PeerOnline { peer_id } if peer_id == b.id.peer_id()));
-    assert!(matches!(next_event(&mut b.rx).await, TransportEvent::PeerOnline { peer_id } if peer_id == a.id.peer_id()));
+    assert!(
+        matches!(next_event(&mut a.rx).await, TransportEvent::PeerOnline { peer_id } if peer_id == b.id.peer_id())
+    );
+    assert!(
+        matches!(next_event(&mut b.rx).await, TransportEvent::PeerOnline { peer_id } if peer_id == a.id.peer_id())
+    );
 
     // A -> B 数据帧：actor_id 自述为伪造值，接收端必须替换为认证出的 PeerId。
-    a.t.send_data(&b.id.peer_id(), frame("doc-1", b"hello", "999"), Priority::High, PathPreference::Any)
-        .await
-        .unwrap();
+    a.t.send_data(
+        &b.id.peer_id(),
+        frame("doc-1", b"hello", "999"),
+        Priority::High,
+        PathPreference::Any,
+    )
+    .await
+    .unwrap();
     match next_event(&mut b.rx).await {
         TransportEvent::Data { peer_id, frame } => {
             assert_eq!(peer_id, a.id.peer_id());
             assert_eq!(frame.actor_id, a.id.peer_id(), "actor_id 必须来自认证身份");
-            assert_eq!(frame.doc_id, DocId::new("doc-1"), "doc_id 必须原样还原（v2 帧）");
+            assert_eq!(
+                frame.doc_id,
+                DocId::new("doc-1"),
+                "doc_id 必须原样还原（v2 帧）"
+            );
             assert_eq!(&frame.payload[..], b"hello");
         }
         other => panic!("意外事件 {other:?}"),
@@ -130,7 +143,9 @@ async fn paired_devices_connect_and_exchange_frames_both_ways() {
     }
 
     a.t.shutdown(Duration::from_secs(1)).await;
-    assert!(matches!(next_event(&mut b.rx).await, TransportEvent::PeerOffline { peer_id } if peer_id == a.id.peer_id()));
+    assert!(
+        matches!(next_event(&mut b.rx).await, TransportEvent::PeerOffline { peer_id } if peer_id == a.id.peer_id())
+    );
     b.t.shutdown(Duration::from_secs(1)).await;
 }
 
@@ -171,11 +186,10 @@ async fn wrong_key_at_expected_address_is_rejected() {
     a.allow.allow(&b.id);
     a.allow.allow(&c.id);
     c.allow.allow(&a.id);
-    let err = a
-        .t
-        .connect(&b.id.peer_id(), addr(&c))
-        .await
-        .expect_err("身份与期望不符必须失败");
+    let err =
+        a.t.connect(&b.id.peer_id(), addr(&c))
+            .await
+            .expect_err("身份与期望不符必须失败");
     assert!(err.to_string().contains("不是期望的"), "{err}");
     assert!(!a.t.is_connected(&b.id.peer_id()));
 }
@@ -197,10 +211,16 @@ async fn revoked_device_cannot_reconnect() {
     a.allow.allow(&b.id);
     b.allow.allow(&a.id);
     b.t.connect(&a.id.peer_id(), addr(&a)).await.unwrap();
-    assert!(matches!(next_event(&mut a.rx).await, TransportEvent::PeerOnline { .. }));
+    assert!(matches!(
+        next_event(&mut a.rx).await,
+        TransportEvent::PeerOnline { .. }
+    ));
     a.allow.revoke(&b.id);
     a.t.close_peer(&b.id.peer_id());
-    assert!(matches!(next_event(&mut a.rx).await, TransportEvent::PeerOffline { .. }));
+    assert!(matches!(
+        next_event(&mut a.rx).await,
+        TransportEvent::PeerOffline { .. }
+    ));
     // 等 B 侧感知断开后重拨
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(b.t.connect(&a.id.peer_id(), addr(&a)).await.is_err());
@@ -210,12 +230,19 @@ async fn revoked_device_cannot_reconnect() {
 async fn sending_to_unconnected_peer_fails_fast() {
     let a = node("g").await;
     let started = std::time::Instant::now();
-    let res = a
-        .t
-        .send_data(&PeerId::new("42"), frame("d", b"x", "1"), Priority::High, PathPreference::Any)
+    let res =
+        a.t.send_data(
+            &PeerId::new("42"),
+            frame("d", b"x", "1"),
+            Priority::High,
+            PathPreference::Any,
+        )
         .await;
     assert!(res.is_err());
-    assert!(started.elapsed() < Duration::from_secs(1), "发送路径不能隐式拨号阻塞");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "发送路径不能隐式拨号阻塞"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -229,16 +256,27 @@ async fn simultaneous_dial_converges_to_one_connection() {
     let (ra, rb) = tokio::join!(a.t.connect(&pb, ab), b.t.connect(&pa, aa));
     // 两个方向至少一个成功；最终两端都认为对方在线，且只上报一次 PeerOnline。
     assert!(ra.is_ok() || rb.is_ok());
-    assert!(matches!(next_event(&mut a.rx).await, TransportEvent::PeerOnline { .. }));
-    assert!(matches!(next_event(&mut b.rx).await, TransportEvent::PeerOnline { .. }));
+    assert!(matches!(
+        next_event(&mut a.rx).await,
+        TransportEvent::PeerOnline { .. }
+    ));
+    assert!(matches!(
+        next_event(&mut b.rx).await,
+        TransportEvent::PeerOnline { .. }
+    ));
     // 等待重复连接的宽限期结束
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(a.t.is_connected(&b.id.peer_id()));
     assert!(b.t.is_connected(&a.id.peer_id()));
     // 收敛后的连接仍可双向收发
-    a.t.send_data(&b.id.peer_id(), frame("d", b"after", "x"), Priority::High, PathPreference::Any)
-        .await
-        .unwrap();
+    a.t.send_data(
+        &b.id.peer_id(),
+        frame("d", b"after", "x"),
+        Priority::High,
+        PathPreference::Any,
+    )
+    .await
+    .unwrap();
     loop {
         match next_event(&mut b.rx).await {
             TransportEvent::Data { frame, .. } => {
@@ -266,10 +304,16 @@ async fn invalid_config_is_rejected() {
         idle_timeout_secs: 30,
         ..cfg("g")
     };
-    assert!(QuicTransport::bind(bad, id.clone(), Arc::new(Allowlist::default())).await.is_err());
+    assert!(
+        QuicTransport::bind(bad, id.clone(), Arc::new(Allowlist::default()))
+            .await
+            .is_err()
+    );
     let bad = QuicTransportConfig {
         group_id: String::new(),
         ..cfg("g")
     };
-    assert!(QuicTransport::bind(bad, id, Arc::new(Allowlist::default())).await.is_err());
+    assert!(QuicTransport::bind(bad, id, Arc::new(Allowlist::default()))
+        .await
+        .is_err());
 }

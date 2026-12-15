@@ -101,7 +101,10 @@ impl TacitEngine {
         } else {
             Store::open(store_path)?
         };
-        let identity = Arc::new(crate::identity::load_or_create_identity(&store, &key_storage)?);
+        let identity = Arc::new(crate::identity::load_or_create_identity(
+            &store,
+            &key_storage,
+        )?);
         let peer_id = identity.peer_id();
         Ok(Self::from_parts(store, peer_id, Some(identity)))
     }
@@ -728,9 +731,7 @@ impl TacitEngine {
     ///
     /// 私钥永远不会离开 Rust 内存空间。
     pub fn ffi_get_device_public_info(&self) -> Option<crate::view::FfiDevicePublicInfo> {
-        self.identity
-            .as_deref()
-            .map(device_identity_to_public_info)
+        self.identity.as_deref().map(device_identity_to_public_info)
     }
 
     /// 创建 block。

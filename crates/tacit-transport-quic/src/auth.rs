@@ -108,16 +108,12 @@ impl LocalAuth {
     }
 
     fn local_binding(&self) -> ([u8; 32], [u8; 64]) {
-        (
-            self.identity.public_key(),
-            *self.identity.binding_proof(),
-        )
+        (self.identity.public_key(), *self.identity.binding_proof())
     }
 }
 
 async fn write_msg(send: &mut SendStream, msg: &[u8]) -> CoreResult<()> {
-    let len = u16::try_from(msg.len())
-        .map_err(|_| CoreError::Crypto("握手消息过长".into()))?;
+    let len = u16::try_from(msg.len()).map_err(|_| CoreError::Crypto("握手消息过长".into()))?;
     send.write_all(&len.to_be_bytes())
         .await
         .map_err(|e| CoreError::Transport(format!("写握手消息失败: {e}")))?;
@@ -148,7 +144,9 @@ fn authorize(
     remote_key: [u8; 32],
 ) -> CoreResult<AuthenticatedPeer> {
     if remote_key == local.identity.public_key() {
-        return Err(CoreError::Crypto("对端使用了本机身份（连接到自己？）".into()));
+        return Err(CoreError::Crypto(
+            "对端使用了本机身份（连接到自己？）".into(),
+        ));
     }
     let peer_id = authorizer.authorize(&remote_key).ok_or_else(|| {
         CoreError::Crypto(format!(
@@ -194,9 +192,9 @@ pub(crate) async fn authenticate_outbound(
         // 等待响应方的授权确认：没有它，拨号方无法区分“握手成功”和
         // “握手成功但对端拒绝了我”（对端随后才关闭连接）。
         let mut ack = [0u8; 1];
-        recv.read_exact(&mut ack).await.map_err(|_| {
-            CoreError::Crypto("对端拒绝了本设备（未配对或已撤销）".into())
-        })?;
+        recv.read_exact(&mut ack)
+            .await
+            .map_err(|_| CoreError::Crypto("对端拒绝了本设备（未配对或已撤销）".into()))?;
         if ack[0] != AUTH_ACCEPTED {
             return Err(CoreError::Crypto("对端返回了未知的认证确认".into()));
         }

@@ -49,9 +49,7 @@ impl PathTracker {
             }
             TransportEvent::PeerOffline { peer_id } => {
                 let mut g = self.paths.lock();
-                let Some(e) = g.get_mut(peer_id) else {
-                    return None;
-                };
+                let e = g.get_mut(peer_id)?;
                 let was_online = e.0 || e.1;
                 match path {
                     PathKind::Direct => e.0 = false,
@@ -102,7 +100,10 @@ impl MultiPathTransport {
     /// 与 peer 是否有任一可用路径。
     pub fn is_reachable(&self, peer: &PeerId) -> bool {
         self.quic.is_connected(peer)
-            || self.relay.as_ref().is_some_and(|r| r.is_peer_reachable(peer))
+            || self
+                .relay
+                .as_ref()
+                .is_some_and(|r| r.is_peer_reachable(peer))
     }
 
     fn relay_or(&self, err: CoreError) -> CoreResult<&RelayTransport> {
@@ -120,11 +121,18 @@ impl SyncTransport for MultiPathTransport {
         path: PathPreference,
     ) -> CoreResult<()> {
         if self.quic.is_connected(peer_id) {
-            match self.quic.send_data(peer_id, frame.clone(), priority, path).await {
+            match self
+                .quic
+                .send_data(peer_id, frame.clone(), priority, path)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     debug!(peer = %peer_id, error = %e, "直连发送失败，尝试 relay");
-                    return self.relay_or(e)?.send_data(peer_id, frame, priority, path).await;
+                    return self
+                        .relay_or(e)?
+                        .send_data(peer_id, frame, priority, path)
+                        .await;
                 }
             }
         }
@@ -189,14 +197,29 @@ mod tests {
     fn aggregates_paths() {
         let t = PathTracker::default();
         assert!(t.on_event(PathKind::Direct, on("a")).is_some());
-        assert!(t.on_event(PathKind::Relay, on("a")).is_none(), "第二条路径不重复上报");
-        assert!(t.on_event(PathKind::Direct, off("a")).is_none(), "仍有 relay 路径");
-        assert!(t.on_event(PathKind::Relay, off("a")).is_some(), "最后一条路径下线");
-        assert!(t.on_event(PathKind::Relay, off("a")).is_none(), "重复下线被吸收");
+        assert!(
+            t.on_event(PathKind::Relay, on("a")).is_none(),
+            "第二条路径不重复上报"
+        );
+        assert!(
+            t.on_event(PathKind::Direct, off("a")).is_none(),
+            "仍有 relay 路径"
+        );
+        assert!(
+            t.on_event(PathKind::Relay, off("a")).is_some(),
+            "最后一条路径下线"
+        );
+        assert!(
+            t.on_event(PathKind::Relay, off("a")).is_none(),
+            "重复下线被吸收"
+        );
         assert!(t.on_event(PathKind::Relay, on("a")).is_some());
         assert!(t.on_event(PathKind::Relay, on("a")).is_none());
         assert!(t
-            .on_event(PathKind::Direct, TransportEvent::NetworkChanged { online: true })
+            .on_event(
+                PathKind::Direct,
+                TransportEvent::NetworkChanged { online: true }
+            )
             .is_some());
     }
 }

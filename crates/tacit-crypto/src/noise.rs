@@ -265,7 +265,10 @@ pub struct StatelessHandshakeResult {
 impl std::fmt::Debug for StatelessHandshakeResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StatelessHandshakeResult")
-            .field("remote_ed25519_pubkey", &hex::encode(self.remote_ed25519_pubkey))
+            .field(
+                "remote_ed25519_pubkey",
+                &hex::encode(self.remote_ed25519_pubkey),
+            )
             .finish_non_exhaustive()
     }
 }

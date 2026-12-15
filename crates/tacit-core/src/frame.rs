@@ -252,7 +252,8 @@ impl ControlFrame {
         let mut c = Cursor::new(data);
         let version = c.header()?;
         let raw_type = c.u8()?;
-        let ctrl_type = ControlType::from_u8(raw_type).ok_or(FrameError::UnknownControlType(raw_type))?;
+        let ctrl_type =
+            ControlType::from_u8(raw_type).ok_or(FrameError::UnknownControlType(raw_type))?;
         let session_id = c.u64()?;
         let payload_len = usize::from(c.u16()?);
         let payload = c.take(payload_len)?.to_vec();
@@ -420,7 +421,8 @@ impl DataFrameWire {
         let payload_len =
             u32::try_from(self.payload.len()).map_err(|_| too_large(self.payload.len()))?;
         let sig_len = u16::try_from(self.sig.len()).map_err(|_| too_large(self.sig.len()))?;
-        let doc_id_len = u8::try_from(self.doc_id.len()).map_err(|_| too_large(self.doc_id.len()))?;
+        let doc_id_len =
+            u8::try_from(self.doc_id.len()).map_err(|_| too_large(self.doc_id.len()))?;
         let actor_id_len =
             u8::try_from(self.actor_id.len()).map_err(|_| too_large(self.actor_id.len()))?;
         let mut buf = Vec::with_capacity(
@@ -863,7 +865,10 @@ mod tests {
             .encode()
             .unwrap();
         ctrl.extend_from_slice(b"junk");
-        assert_eq!(ControlFrame::decode(&ctrl), Err(FrameError::TrailingBytes(4)));
+        assert_eq!(
+            ControlFrame::decode(&ctrl),
+            Err(FrameError::TrailingBytes(4))
+        );
 
         let mut data = DataFrameWire::new(
             &DocId::new("d"),
@@ -877,7 +882,10 @@ mod tests {
         .encode()
         .unwrap();
         data.push(0xff);
-        assert_eq!(DataFrameWire::decode(&data), Err(FrameError::TrailingBytes(1)));
+        assert_eq!(
+            DataFrameWire::decode(&data),
+            Err(FrameError::TrailingBytes(1))
+        );
     }
 
     #[test]
@@ -887,13 +895,18 @@ mod tests {
         disc[2] = PROTOCOL_VERSION.wrapping_add(1);
         assert_eq!(
             DiscoveryFrame::decode(&disc),
-            Err(FrameError::VersionMismatch(PROTOCOL_VERSION.wrapping_add(1)))
+            Err(FrameError::VersionMismatch(
+                PROTOCOL_VERSION.wrapping_add(1)
+            ))
         );
         let mut ctrl = ControlFrame::new(ControlType::SyncIntent, 7, vec![])
             .encode()
             .unwrap();
         ctrl[2] = 1;
-        assert_eq!(ControlFrame::decode(&ctrl), Err(FrameError::VersionMismatch(1)));
+        assert_eq!(
+            ControlFrame::decode(&ctrl),
+            Err(FrameError::VersionMismatch(1))
+        );
     }
 
     #[test]

@@ -49,16 +49,21 @@ async fn ring_of_clients_no_loss_no_crosstalk() {
     const MSGS: u32 = 40;
     let server = relay().await;
     let addr = server.local_addr().unwrap();
-    let ids: Vec<Arc<DeviceIdentity>> =
-        (0..N).map(|_| Arc::new(DeviceIdentity::generate().unwrap())).collect();
+    let ids: Vec<Arc<DeviceIdentity>> = (0..N)
+        .map(|_| Arc::new(DeviceIdentity::generate().unwrap()))
+        .collect();
     let all_keys: Vec<[u8; 32]> = ids.iter().map(|i| i.public_key()).collect();
     let mut clients = Vec::new();
     for id in &ids {
         let cfg = RelayClientConfig::new(addr, server.certificate(), SECRET.to_vec(), "g");
-        clients.push(RelayTransport::start(cfg, id.clone(), Arc::new(Allow(all_keys.clone()))).unwrap());
+        clients.push(
+            RelayTransport::start(cfg, id.clone(), Arc::new(Allow(all_keys.clone()))).unwrap(),
+        );
     }
     for (c, _) in &clients {
-        c.wait_relay_connected(Duration::from_secs(20)).await.unwrap();
+        c.wait_relay_connected(Duration::from_secs(20))
+            .await
+            .unwrap();
     }
     assert_eq!(server.online_count(), N);
 
@@ -104,7 +109,9 @@ async fn repeated_reconnect_same_device_does_not_leak() {
     for _ in 0..5 {
         let cfg = RelayClientConfig::new(addr, server.certificate(), SECRET.to_vec(), "g");
         let (t, _rx) = RelayTransport::start(cfg, id.clone(), Arc::new(Allow(vec![]))).unwrap();
-        t.wait_relay_connected(Duration::from_secs(10)).await.unwrap();
+        t.wait_relay_connected(Duration::from_secs(10))
+            .await
+            .unwrap();
         assert_eq!(server.online_count(), 1);
         t.shutdown().await;
     }

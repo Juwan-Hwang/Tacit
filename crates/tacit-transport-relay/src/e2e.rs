@@ -80,7 +80,11 @@ impl ReplayWindow {
     fn mark(&mut self, n: u64) {
         if n >= self.top {
             let shift = n - self.top + 1;
-            self.bits = if shift >= WINDOW { 0 } else { self.bits << shift };
+            self.bits = if shift >= WINDOW {
+                0
+            } else {
+                self.bits << shift
+            };
             self.bits |= 1;
             self.top = n + 1;
         } else {
@@ -113,8 +117,14 @@ struct Established {
 }
 
 enum Handshake {
-    Initiating { hs: NoiseHandshake, started: Instant },
-    Responding { hs: NoiseHandshake, started: Instant },
+    Initiating {
+        hs: NoiseHandshake,
+        started: Instant,
+    },
+    Responding {
+        hs: NoiseHandshake,
+        started: Instant,
+    },
 }
 
 impl Handshake {
@@ -275,7 +285,9 @@ impl E2eManager {
         sess.next_msg_id = sess.next_msg_id.wrapping_add(1);
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
-            let chunk = msg.get(i * MAX_CHUNK..((i + 1) * MAX_CHUNK).min(msg.len())).unwrap_or(&[]);
+            let chunk = msg
+                .get(i * MAX_CHUNK..((i + 1) * MAX_CHUNK).min(msg.len()))
+                .unwrap_or(&[]);
             let mut pt = Vec::with_capacity(FRAG_HEADER + chunk.len());
             pt.extend_from_slice(&msg_id.to_be_bytes());
             pt.extend_from_slice(&(i as u16).to_be_bytes());
@@ -381,7 +393,12 @@ impl E2eManager {
         Ok(())
     }
 
-    fn finish(&self, from: &PeerId, hs: NoiseHandshake, confirmed: bool) -> CoreResult<Established> {
+    fn finish(
+        &self,
+        from: &PeerId,
+        hs: NoiseHandshake,
+        confirmed: bool,
+    ) -> CoreResult<Established> {
         let res = hs.into_stateless_transport()?;
         let key = res.remote_ed25519_pubkey;
         match self.authorizer.authorize(&key) {
@@ -610,11 +627,17 @@ mod tests {
         establish(&a, &b, &pa, &pb);
         let m = a.seal(&pb, b"x").unwrap().remove(0);
         assert_eq!(b.on_incoming(&pa, &m).delivered.len(), 1);
-        assert!(b.on_incoming(&pa, &m).delivered.is_empty(), "重放必须被拒绝");
+        assert!(
+            b.on_incoming(&pa, &m).delivered.is_empty(),
+            "重放必须被拒绝"
+        );
         let mut t = a.seal(&pb, b"y").unwrap().remove(0);
         let last = t.len() - 1;
         t[last] ^= 1;
-        assert!(b.on_incoming(&pa, &t).delivered.is_empty(), "篡改必须被拒绝");
+        assert!(
+            b.on_incoming(&pa, &t).delivered.is_empty(),
+            "篡改必须被拒绝"
+        );
     }
 
     #[test]
@@ -656,7 +679,10 @@ mod tests {
         let hs1 = ma.start_handshake(&pb).unwrap().unwrap();
         pump(&ma, &mb, &pa, &pb, vec![hs1]);
         assert!(!mb.is_established(&pa));
-        assert!(!ma.is_established(&pb), "对端拒绝时发起方也不得认为会话可用");
+        assert!(
+            !ma.is_established(&pb),
+            "对端拒绝时发起方也不得认为会话可用"
+        );
         assert!(ma.seal(&pb, b"x").is_err());
     }
 

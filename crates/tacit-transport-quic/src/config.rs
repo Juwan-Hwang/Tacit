@@ -81,7 +81,9 @@ pub fn make_server_config(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
 ) -> CoreResult<quinn::ServerConfig> {
-    let rustls_config = rustls::ServerConfig::builder()
+    let rustls_config = rustls::ServerConfig::builder_with_provider(tls_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| CoreError::Crypto(format!("rustls server 配置失败: {e}")))?
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .map_err(|e| CoreError::Crypto(format!("rustls server 配置失败: {e}")))?;
@@ -96,8 +98,14 @@ pub fn make_client_config(cert: CertificateDer<'static>) -> CoreResult<quinn::Cl
     roots
         .add(cert)
         .map_err(|e| CoreError::Crypto(format!("添加根证书失败: {e}")))?;
-    quinn::ClientConfig::with_root_certificates(Arc::new(roots))
-        .map_err(|e| CoreError::Crypto(format!("quinn client 配置失败: {e}")))
+    let tls = rustls::ClientConfig::builder_with_provider(tls_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| CoreError::Crypto(format!("rustls client 配置失败: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+        .map_err(|e| CoreError::Crypto(format!("quinn client 配置失败: {e}")))?;
+    Ok(quinn::ClientConfig::new(Arc::new(quic)))
 }
 
 /// 将 PeerId 转为 ServerName（用于 QUIC 连接时 SNI 校验）。
@@ -112,7 +120,14 @@ pub fn peer_id_to_server_name(peer_id: &PeerId) -> CoreResult<ServerName<'static
 /// 不兼容的对端会在 TLS 握手阶段就因 ALPN 不匹配而失败，而不是在应用层误解析。
 pub const ALPN_TACIT: &[u8] = b"tacit/2";
 
-fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+/// The rustls crypto provider used for every Tacit TLS endpoint (peer, pairing, relay).
+///
+/// Tacit deliberately uses the pure-Rust/asm `ring` backend: it cross-compiles to
+/// Android and iOS without a C toolchain dependency like aws-lc. rustls 0.23.48
+/// deprecated `ring::default_provider` because ring has no post-quantum key exchange;
+/// see `docs/threat-model.md` for why that is accepted for 0.2.0.
+#[allow(deprecated)]
+pub fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

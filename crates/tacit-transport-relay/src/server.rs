@@ -90,7 +90,9 @@ impl RelayServerConfig {
             ));
         }
         if self.keep_alive_secs == 0 || self.keep_alive_secs >= self.idle_timeout_secs {
-            return Err(CoreError::Config("keep_alive_secs 必须 > 0 且 < idle_timeout_secs".into()));
+            return Err(CoreError::Config(
+                "keep_alive_secs 必须 > 0 且 < idle_timeout_secs".into(),
+            ));
         }
         Ok(())
     }
@@ -159,10 +161,13 @@ impl RelayServer {
         key: PrivateKeyDer<'static>,
     ) -> CoreResult<Self> {
         config.validate()?;
-        let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.clone()], key)
-            .map_err(|e| CoreError::Crypto(format!("relay TLS 配置失败: {e}")))?;
+        let mut tls =
+            rustls::ServerConfig::builder_with_provider(tacit_transport_quic::tls_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|e| CoreError::Crypto(format!("relay TLS 配置失败: {e}")))?
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key)
+                .map_err(|e| CoreError::Crypto(format!("relay TLS 配置失败: {e}")))?;
         tls.alpn_protocols = vec![ALPN_RELAY.to_vec()];
         let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
             .map_err(|e| CoreError::Crypto(format!("relay QUIC 配置失败: {e}")))?;
@@ -382,7 +387,11 @@ async fn serve_peer(
         match msg {
             Ok(Some(RelayMessage::Forward { id, target, data })) => {
                 let status = route(&state, &peer, &target, data);
-                if tx.send(RelayMessage::ForwardResult { id, status }).await.is_err() {
+                if tx
+                    .send(RelayMessage::ForwardResult { id, status })
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -434,7 +443,10 @@ fn route(state: &State, from: &PeerId, target: &PeerId, data: Vec<u8>) -> Forwar
         buckets
             .entry(from.clone())
             .or_insert_with(|| {
-                TokenBucket::new(state.config.rate_burst_bytes, state.config.rate_bytes_per_sec)
+                TokenBucket::new(
+                    state.config.rate_burst_bytes,
+                    state.config.rate_bytes_per_sec,
+                )
             })
             .try_consume(data.len().max(1) as f64)
     };

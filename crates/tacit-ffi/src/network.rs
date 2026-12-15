@@ -163,7 +163,10 @@ impl TacitEngine {
             })
         };
         let engine = self.sync_engine().clone();
-        let node = drive(&runtime, SyncNode::start(engine, identity, node_cfg, Some(on_event)))?;
+        let node = drive(
+            &runtime,
+            SyncNode::start(engine, identity, node_cfg, Some(on_event)),
+        )?;
         let addr = node.local_addr()?;
         *guard = Some(NetHandle {
             runtime,
@@ -236,7 +239,8 @@ impl TacitEngine {
 
     /// 撤销一台设备：从信任集合移除并立即断开。
     pub fn revoke_device(&self, peer_id: &PeerId) -> CoreResult<()> {
-        self.sync_engine().handle_revoke(peer_id, "revoked by user")?;
+        self.sync_engine()
+            .handle_revoke(peer_id, "revoked by user")?;
         if let Ok(node) = self.node() {
             node.remove_peer(peer_id);
         }
@@ -255,7 +259,9 @@ impl TacitEngine {
     pub(crate) fn forward_network_change(&self, online: bool, net: NetworkType) -> CoreResult<()> {
         let rt_node = {
             let guard = self.net.lock();
-            guard.as_ref().map(|h| (h.runtime.handle().clone(), h.node.clone()))
+            guard
+                .as_ref()
+                .map(|h| (h.runtime.handle().clone(), h.node.clone()))
         };
         if let Some((handle, node)) = rt_node {
             std::thread::scope(|s| {
@@ -272,7 +278,11 @@ impl TacitEngine {
 impl TacitEngine {
     /// 启动网络，返回实际监听地址（`ip:port`）。
     pub fn ffi_start_network(&self, config: FfiNetworkConfig) -> Result<String, TacitFfiError> {
-        let relay = match (config.relay_addr, config.relay_cert_der_hex, config.relay_secret_hex) {
+        let relay = match (
+            config.relay_addr,
+            config.relay_cert_der_hex,
+            config.relay_secret_hex,
+        ) {
             (None, None, None) => None,
             (Some(addr), Some(cert), Some(secret)) => Some(RelayEndpoint {
                 addr: parse_addr(&addr)?,
@@ -308,7 +318,10 @@ impl TacitEngine {
     }
 
     /// 加入受信任设备（参数为 64 字符 hex 的 Ed25519 公钥），返回其 PeerId。
-    pub fn ffi_add_trusted_device(&self, ed25519_pubkey_hex: String) -> Result<String, TacitFfiError> {
+    pub fn ffi_add_trusted_device(
+        &self,
+        ed25519_pubkey_hex: String,
+    ) -> Result<String, TacitFfiError> {
         let bytes = hex::decode(ed25519_pubkey_hex.trim())
             .map_err(|e| CoreError::Config(format!("公钥 hex 无效: {e}")))?;
         Ok(self.add_trusted_device(&bytes)?.0)

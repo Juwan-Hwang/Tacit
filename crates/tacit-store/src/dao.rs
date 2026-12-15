@@ -1079,7 +1079,10 @@ pub fn delete_device_identity(conn: &Connection) -> CoreResult<()> {
     Ok(())
 }
 
-fn blob_32(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+fn blob_32(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
     let value = row.get_ref(idx)?;
     if matches!(value, rusqlite::types::ValueRef::Null) {
         return Ok(None);

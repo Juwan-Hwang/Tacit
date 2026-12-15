@@ -239,8 +239,9 @@ pub fn derive_sas_code(transcript: &[u8; 32]) -> u32 {
         hasher.update(transcript);
         hasher.update(counter.to_be_bytes());
         let block = hasher.finalize();
-        for chunk in block.chunks_exact(4) {
-            let v = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let (words, _) = block.as_slice().as_chunks::<4>();
+        for word in words {
+            let v = u32::from_be_bytes(*word);
             if v < LIMIT {
                 return v % SAS_MODULUS;
             }

@@ -148,7 +148,9 @@ impl SyncNode {
             )));
         }
         if config.reconnect_min.is_zero() || config.reconnect_min > config.reconnect_max {
-            return Err(CoreError::Config("reconnect_min 必须 > 0 且 ≤ reconnect_max".into()));
+            return Err(CoreError::Config(
+                "reconnect_min 必须 > 0 且 ≤ reconnect_max".into(),
+            ));
         }
         let authorizer = Arc::new(EngineAuthorizer(engine.clone()));
         let (transport, events) =
@@ -237,11 +239,7 @@ impl SyncNode {
     /// 节点重启后自动重连。
     pub fn add_peer_address(&self, peer_id: PeerId, addr: SocketAddr) -> CoreResult<()> {
         let engine = self.inner.session.engine();
-        if !engine
-            .trusted_peers()?
-            .iter()
-            .any(|p| p.peer_id == peer_id)
-        {
+        if !engine.trusted_peers()?.iter().any(|p| p.peer_id == peer_id) {
             return Err(CoreError::PeerNotFound(format!(
                 "{peer_id} 不是受信任设备，先完成配对"
             )));
@@ -278,7 +276,10 @@ impl SyncNode {
 
     /// 网络状态变化（例如 Wi-Fi ↔ 蜂窝）：断开旧连接并立即重拨所有 peer。
     pub async fn notify_network_changed(&self, online: bool, net: NetworkType) -> CoreResult<()> {
-        self.inner.multipath.notify_network_changed(online, net).await?;
+        self.inner
+            .multipath
+            .notify_network_changed(online, net)
+            .await?;
         if online {
             let now = Instant::now();
             for st in self.inner.dial.lock().values_mut() {
@@ -439,7 +440,9 @@ fn inbound_loop(
                 ev = relay_next => Some((PathKind::Relay, None, ev)),
             }
         });
-        let Some((path, quic_ev, relay_ev)) = next else { break };
+        let Some((path, quic_ev, relay_ev)) = next else {
+            break;
+        };
         // relay 通道关闭（relay 已停止）：不再轮询它。
         if path == PathKind::Relay && relay_ev.is_none() {
             relay_events = None;

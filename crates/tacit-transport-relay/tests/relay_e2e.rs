@@ -9,8 +9,7 @@ use tacit_crypto::{DeviceIdentity, PeerPubkey};
 use tacit_transport::{PathPreference, SyncTransport, TransportEvent};
 use tacit_transport_quic::PeerAuthorizer;
 use tacit_transport_relay::{
-    generate_proof, RelayClientConfig, RelayMessage, RelayServer, RelayServerConfig,
-    RelayTransport,
+    generate_proof, RelayClientConfig, RelayMessage, RelayServer, RelayServerConfig, RelayTransport,
 };
 use tokio::sync::mpsc;
 
@@ -76,13 +75,22 @@ async fn two_peers_exchange_frames_through_relay() {
     let b = Arc::new(DeviceIdentity::generate().unwrap());
     let (ta, mut ra) = client(&server, addr, a.clone(), vec![b.public_key()], SECRET);
     let (tb, mut rb) = client(&server, addr, b.clone(), vec![a.public_key()], SECRET);
-    ta.wait_relay_connected(Duration::from_secs(10)).await.unwrap();
-    tb.wait_relay_connected(Duration::from_secs(10)).await.unwrap();
-
-    // 小帧
-    ta.send_data(&b.peer_id(), frame(&a.peer_id(), b"hi".to_vec()), Priority::High, PathPreference::Any)
+    ta.wait_relay_connected(Duration::from_secs(10))
         .await
         .unwrap();
+    tb.wait_relay_connected(Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    // 小帧
+    ta.send_data(
+        &b.peer_id(),
+        frame(&a.peer_id(), b"hi".to_vec()),
+        Priority::High,
+        PathPreference::Any,
+    )
+    .await
+    .unwrap();
     let (from, f) = next_data(&mut rb).await;
     assert_eq!(from, a.peer_id());
     assert_eq!(f.actor_id, a.peer_id(), "actor_id 以认证身份为准");
@@ -90,9 +98,14 @@ async fn two_peers_exchange_frames_through_relay() {
 
     // 需要分片的大帧（~300 KiB），反方向
     let big: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
-    tb.send_data(&a.peer_id(), frame(&b.peer_id(), big.clone()), Priority::Low, PathPreference::Any)
-        .await
-        .unwrap();
+    tb.send_data(
+        &a.peer_id(),
+        frame(&b.peer_id(), big.clone()),
+        Priority::Low,
+        PathPreference::Any,
+    )
+    .await
+    .unwrap();
     let (from, f) = next_data(&mut ra).await;
     assert_eq!(from, b.peer_id());
     assert_eq!(&f.payload[..], &big[..]);
@@ -112,9 +125,16 @@ async fn untrusted_device_cannot_establish_session() {
     // a 只信任 b；mallory 声称信任 a（单向信任不够）。
     let (_ta, mut ra) = client(&server, addr, a.clone(), vec![b.public_key()], SECRET);
     let (tm, _rm) = client(&server, addr, mallory.clone(), vec![a.public_key()], SECRET);
-    tm.wait_relay_connected(Duration::from_secs(10)).await.unwrap();
+    tm.wait_relay_connected(Duration::from_secs(10))
+        .await
+        .unwrap();
     let err = tm
-        .send_data(&a.peer_id(), frame(&mallory.peer_id(), b"evil".to_vec()), Priority::High, PathPreference::Any)
+        .send_data(
+            &a.peer_id(),
+            frame(&mallory.peer_id(), b"evil".to_vec()),
+            Priority::High,
+            PathPreference::Any,
+        )
         .await;
     assert!(err.is_err(), "未配对设备不能建立会话");
     assert!(tokio::time::timeout(Duration::from_millis(500), async {
@@ -134,7 +154,10 @@ async fn wrong_secret_cannot_register() {
     let (server, addr) = start_relay().await;
     let a = Arc::new(DeviceIdentity::generate().unwrap());
     let (ta, _ra) = client(&server, addr, a, vec![], b"wrong-secret-wrong-secret");
-    assert!(ta.wait_relay_connected(Duration::from_secs(2)).await.is_err());
+    assert!(ta
+        .wait_relay_connected(Duration::from_secs(2))
+        .await
+        .is_err());
     assert_eq!(server.online_count(), 0);
     ta.shutdown().await;
     server.close();
@@ -149,7 +172,9 @@ async fn replayed_registration_is_rejected() {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(server.certificate()).unwrap();
-    let mut tls = rustls::ClientConfig::builder()
+    let mut tls = rustls::ClientConfig::builder_with_provider(tacit_transport_quic::tls_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![tacit_transport_relay::ALPN_RELAY.to_vec()];
@@ -159,13 +184,22 @@ async fn replayed_registration_is_rejected() {
     let ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let mut results = Vec::new();
     for _ in 0..2 {
-        let conn = ep.connect_with(cc.clone(), addr, "tacit").unwrap().await.unwrap();
+        let conn = ep
+            .connect_with(cc.clone(), addr, "tacit")
+            .unwrap()
+            .await
+            .unwrap();
         let (mut s, mut r) = conn.open_bi().await.unwrap();
-        write_message(&mut s, &RelayMessage::Register(proof.clone())).await.unwrap();
+        write_message(&mut s, &RelayMessage::Register(proof.clone()))
+            .await
+            .unwrap();
         results.push(read_message(&mut r).await.ok().flatten());
     }
     assert_eq!(results[0], Some(RelayMessage::RegisterOk));
-    assert!(matches!(results[1], Some(RelayMessage::RegisterDenied { .. }) | None));
+    assert!(matches!(
+        results[1],
+        Some(RelayMessage::RegisterDenied { .. }) | None
+    ));
     server.close();
 }
 
@@ -182,7 +216,9 @@ async fn reconnects_after_relay_restart_and_reports_offline() {
     let b = Arc::new(DeviceIdentity::generate().unwrap());
     let (ta, mut ra) = client(&server, addr, a.clone(), vec![b.public_key()], SECRET);
     let (tb, _rb) = client(&server, addr, b.clone(), vec![a.public_key()], SECRET);
-    tb.wait_relay_connected(Duration::from_secs(10)).await.unwrap();
+    tb.wait_relay_connected(Duration::from_secs(10))
+        .await
+        .unwrap();
     ta.ensure_session(&b.peer_id()).await.unwrap();
 
     server.close();
@@ -216,8 +252,12 @@ async fn reconnects_after_relay_restart_and_reports_offline() {
     let server2 = server2.expect("重新绑定 relay 端口");
     let s2 = server2.clone();
     tokio::spawn(async move { s2.run().await });
-    ta.wait_relay_connected(Duration::from_secs(60)).await.unwrap();
-    tb.wait_relay_connected(Duration::from_secs(60)).await.unwrap();
+    ta.wait_relay_connected(Duration::from_secs(60))
+        .await
+        .unwrap();
+    tb.wait_relay_connected(Duration::from_secs(60))
+        .await
+        .unwrap();
     ta.ensure_session(&b.peer_id()).await.unwrap();
     server2.close();
 }

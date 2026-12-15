@@ -28,7 +28,8 @@ fn init_tracing() {
 
 fn mem_engine() -> TacitEngine {
     init_tracing();
-    TacitEngine::open_with_storage("", KeyStorage::Secure(Arc::new(InMemoryStorage::new()))).unwrap()
+    TacitEngine::open_with_storage("", KeyStorage::Secure(Arc::new(InMemoryStorage::new())))
+        .unwrap()
 }
 
 fn pubkey(e: &TacitEngine) -> Vec<u8> {
@@ -87,8 +88,10 @@ fn two_devices_sync_text_over_quic() {
     wait_connected(&a, &b);
 
     a.create_document("notes".into(), "note".into()).unwrap();
-    a.create_block("notes".into(), "intro".into(), "text".into()).unwrap();
-    a.apply_user_edit("notes".into(), "intro".into(), b"hello".to_vec()).unwrap();
+    a.create_block("notes".into(), "intro".into(), "text".into())
+        .unwrap();
+    a.apply_user_edit("notes".into(), "intro".into(), b"hello".to_vec())
+        .unwrap();
 
     wait_until("B 收到 A 的文档与内容", || {
         text(&b, "notes", "intro").as_deref() == Some("hello")
@@ -97,7 +100,8 @@ fn two_devices_sync_text_over_quic() {
     assert_eq!(b.open_document("notes".into()).unwrap().kind, "note");
 
     // 反方向：B 的编辑回到 A
-    b.apply_user_edit("notes".into(), "intro".into(), b" world".to_vec()).unwrap();
+    b.apply_user_edit("notes".into(), "intro".into(), b" world".to_vec())
+        .unwrap();
     wait_until("A 收到 B 的编辑", || {
         text(&a, "notes", "intro").as_deref() == Some("hello world")
     });
@@ -117,11 +121,12 @@ fn concurrent_edits_converge() {
     wait_connected(&a, &b);
 
     a.create_document("d".into(), "note".into()).unwrap();
-    a.create_block("d".into(), "todo".into(), "todo".into()).unwrap();
+    a.create_block("d".into(), "todo".into(), "todo".into())
+        .unwrap();
     wait_until("B 看到 block", || text(&b, "d", "todo").is_some());
 
     // 两端同时追加 20 个条目
-    let ta = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         let h1 = s.spawn(|| {
             for i in 0..20 {
                 a.apply_user_edit("d".into(), "todo".into(), format!("\"a{i}\"").into_bytes())
@@ -137,16 +142,16 @@ fn concurrent_edits_converge() {
         h1.join().unwrap();
         h2.join().unwrap();
     });
-    let _ = ta;
 
-    wait_until("两端收敛到同一内容且包含全部 40 项", || {
-        match (text(&a, "d", "todo"), text(&b, "d", "todo")) {
-            (Some(x), Some(y)) => {
-                let items: Vec<String> = serde_json_list(&x);
-                x == y && items.len() == 40
-            }
-            _ => false,
+    wait_until("两端收敛到同一内容且包含全部 40 项", || match (
+        text(&a, "d", "todo"),
+        text(&b, "d", "todo"),
+    ) {
+        (Some(x), Some(y)) => {
+            let items: Vec<String> = serde_json_list(&x);
+            x == y && items.len() == 40
         }
+        _ => false,
     });
     let items = serde_json_list(&text(&a, "d", "todo").unwrap());
     for i in 0..20 {
@@ -173,7 +178,8 @@ fn offline_device_catches_up_and_reconnects_after_restart() {
     let keychain_b: Arc<dyn SecretStorage> = Arc::new(InMemoryStorage::new());
 
     let a = mem_engine();
-    let b = TacitEngine::open_with_storage(&path_b, KeyStorage::Secure(keychain_b.clone())).unwrap();
+    let b =
+        TacitEngine::open_with_storage(&path_b, KeyStorage::Secure(keychain_b.clone())).unwrap();
     pair(&a, &b);
     let addr_a = start(&a);
     start(&b);
@@ -181,9 +187,13 @@ fn offline_device_catches_up_and_reconnects_after_restart() {
     b.connect_peer(a.peer_id(), addr_a).unwrap();
     wait_connected(&a, &b);
     a.create_document("d".into(), "note".into()).unwrap();
-    a.create_block("d".into(), "t".into(), "text".into()).unwrap();
-    a.apply_user_edit("d".into(), "t".into(), b"v1".to_vec()).unwrap();
-    wait_until("B 同步到 v1", || text(&b, "d", "t").as_deref() == Some("v1"));
+    a.create_block("d".into(), "t".into(), "text".into())
+        .unwrap();
+    a.apply_user_edit("d".into(), "t".into(), b"v1".to_vec())
+        .unwrap();
+    wait_until("B 同步到 v1", || {
+        text(&b, "d", "t").as_deref() == Some("v1")
+    });
 
     // B 下线：网络停止且进程“重启”（drop 引擎）
     let b_peer = b.peer_id().clone();
@@ -191,14 +201,21 @@ fn offline_device_catches_up_and_reconnects_after_restart() {
     drop(b);
 
     // A 在 B 离线期间继续编辑
-    a.apply_user_edit("d".into(), "t".into(), b"+v2".to_vec()).unwrap();
-    a.create_block("d".into(), "t2".into(), "text".into()).unwrap();
-    a.apply_user_edit("d".into(), "t2".into(), b"new block".to_vec()).unwrap();
+    a.apply_user_edit("d".into(), "t".into(), b"+v2".to_vec())
+        .unwrap();
+    a.create_block("d".into(), "t2".into(), "text".into())
+        .unwrap();
+    a.apply_user_edit("d".into(), "t2".into(), b"new block".to_vec())
+        .unwrap();
 
     // B 重启：同一数据库 + 同一钥匙串 → 同一身份；凭持久化的地址自动重连 A
     let b = TacitEngine::open_with_storage(&path_b, KeyStorage::Secure(keychain_b)).unwrap();
     assert_eq!(*b.peer_id(), b_peer, "重启后身份必须不变");
-    assert_eq!(text(&b, "d", "t").as_deref(), Some("v1"), "离线数据已持久化");
+    assert_eq!(
+        text(&b, "d", "t").as_deref(),
+        Some("v1"),
+        "离线数据已持久化"
+    );
     start(&b);
     wait_until("B 自动重连并追上离线期间的所有变更", || {
         text(&b, "d", "t").as_deref() == Some("v1+v2")
@@ -223,12 +240,16 @@ fn three_devices_full_mesh_converge() {
     for (i, n) in nodes.iter().enumerate() {
         let doc = format!("doc-{i}");
         n.create_document(doc.clone(), "note".into()).unwrap();
-        n.create_block(doc.clone(), "b".into(), "text".into()).unwrap();
-        n.apply_user_edit(doc, "b".into(), format!("from {i}").into_bytes()).unwrap();
+        n.create_block(doc.clone(), "b".into(), "text".into())
+            .unwrap();
+        n.apply_user_edit(doc, "b".into(), format!("from {i}").into_bytes())
+            .unwrap();
     }
     wait_until("每台设备都拥有三份文档", || {
         nodes.iter().all(|n| {
-            (0..3).all(|i| text(n, &format!("doc-{i}"), "b").as_deref() == Some(&*format!("from {i}")))
+            (0..3).all(|i| {
+                text(n, &format!("doc-{i}"), "b").as_deref() == Some(&*format!("from {i}"))
+            })
         })
     });
 }
@@ -242,11 +263,16 @@ fn unpaired_device_receives_nothing() {
     let addr_a = start(&a);
     start(&mallory);
     a.create_document("secret".into(), "note".into()).unwrap();
-    a.create_block("secret".into(), "b".into(), "text".into()).unwrap();
-    a.apply_user_edit("secret".into(), "b".into(), b"top secret".to_vec()).unwrap();
+    a.create_block("secret".into(), "b".into(), "text".into())
+        .unwrap();
+    a.apply_user_edit("secret".into(), "b".into(), b"top secret".to_vec())
+        .unwrap();
     mallory.connect_peer(a.peer_id(), addr_a).unwrap();
     std::thread::sleep(Duration::from_secs(2));
-    assert!(mallory.open_document("secret".into()).is_err(), "未配对设备不得获得任何数据");
+    assert!(
+        mallory.open_document("secret".into()).is_err(),
+        "未配对设备不得获得任何数据"
+    );
     let st = a.network_status().unwrap().unwrap();
     assert!(st.connected_peers.is_empty());
 }
@@ -265,10 +291,16 @@ fn revoked_device_stops_syncing() {
 
     b.revoke_device(a.peer_id()).unwrap();
     wait_until("撤销后连接断开", || {
-        !a.network_status().unwrap().unwrap().connected_peers.contains(b.peer_id())
+        !a.network_status()
+            .unwrap()
+            .unwrap()
+            .connected_peers
+            .contains(b.peer_id())
     });
-    a.create_block("d".into(), "after".into(), "text".into()).unwrap();
-    a.apply_user_edit("d".into(), "after".into(), b"x".to_vec()).unwrap();
+    a.create_block("d".into(), "after".into(), "text".into())
+        .unwrap();
+    a.apply_user_edit("d".into(), "after".into(), b"x".to_vec())
+        .unwrap();
     std::thread::sleep(Duration::from_secs(2));
     assert!(text(&b, "d", "after").is_none(), "撤销后不得再收到数据");
     assert!(!b
@@ -347,10 +379,15 @@ fn devices_without_direct_path_sync_via_relay() {
     assert!(st.relay_peers.contains(b.peer_id()), "只能经 relay 可达");
 
     a.create_document("r".into(), "note".into()).unwrap();
-    a.create_block("r".into(), "t".into(), "text".into()).unwrap();
-    a.apply_user_edit("r".into(), "t".into(), b"via relay".to_vec()).unwrap();
-    wait_until("B 经 relay 收到内容", || text(&b, "r", "t").as_deref() == Some("via relay"));
-    b.apply_user_edit("r".into(), "t".into(), b"!".to_vec()).unwrap();
+    a.create_block("r".into(), "t".into(), "text".into())
+        .unwrap();
+    a.apply_user_edit("r".into(), "t".into(), b"via relay".to_vec())
+        .unwrap();
+    wait_until("B 经 relay 收到内容", || {
+        text(&b, "r", "t").as_deref() == Some("via relay")
+    });
+    b.apply_user_edit("r".into(), "t".into(), b"!".to_vec())
+        .unwrap();
     wait_until("A 经 relay 收到 B 的编辑", || {
         text(&a, "r", "t").as_deref() == Some("via relay!")
     });
@@ -368,11 +405,18 @@ fn unpaired_device_on_same_relay_receives_nothing() {
     start_with_relay(&a, &relay);
     start_with_relay(&mallory, &relay);
     a.create_document("secret".into(), "note".into()).unwrap();
-    a.create_block("secret".into(), "b".into(), "text".into()).unwrap();
-    a.apply_user_edit("secret".into(), "b".into(), b"top secret".to_vec()).unwrap();
+    a.create_block("secret".into(), "b".into(), "text".into())
+        .unwrap();
+    a.apply_user_edit("secret".into(), "b".into(), b"top secret".to_vec())
+        .unwrap();
     std::thread::sleep(Duration::from_secs(3));
     assert!(mallory.open_document("secret".into()).is_err());
-    assert!(a.network_status().unwrap().unwrap().connected_peers.is_empty());
+    assert!(a
+        .network_status()
+        .unwrap()
+        .unwrap()
+        .connected_peers
+        .is_empty());
 }
 
 /// 直连断开后自动切换到 relay，同步不中断。
@@ -391,16 +435,27 @@ fn falls_back_to_relay_when_direct_path_is_lost() {
         s.connected_peers.contains(b.peer_id()) && s.known_peers.contains(b.peer_id())
     });
     a.create_document("f".into(), "note".into()).unwrap();
-    a.create_block("f".into(), "t".into(), "text".into()).unwrap();
-    a.apply_user_edit("f".into(), "t".into(), b"1".to_vec()).unwrap();
-    wait_until("直连同步", || text(&b, "f", "t").as_deref() == Some("1"));
+    a.create_block("f".into(), "t".into(), "text".into())
+        .unwrap();
+    a.apply_user_edit("f".into(), "t".into(), b"1".to_vec())
+        .unwrap();
+    wait_until("直连同步", || {
+        text(&b, "f", "t").as_deref() == Some("1")
+    });
     // 撤掉直连地址并断开：之后只能经 relay。
     a.forget_peer_address(b.peer_id()).unwrap();
     wait_until("仍经 relay 在线", || {
-        a.network_status().unwrap().unwrap().relay_peers.contains(b.peer_id())
+        a.network_status()
+            .unwrap()
+            .unwrap()
+            .relay_peers
+            .contains(b.peer_id())
     });
-    a.apply_user_edit("f".into(), "t".into(), b"2".to_vec()).unwrap();
-    wait_until("经 relay 同步", || text(&b, "f", "t").as_deref() == Some("12"));
+    a.apply_user_edit("f".into(), "t".into(), b"2".to_vec())
+        .unwrap();
+    wait_until("经 relay 同步", || {
+        text(&b, "f", "t").as_deref() == Some("12")
+    });
 }
 
 // ===== 网络配对（扫码 + SAS）=====
@@ -433,9 +488,13 @@ fn qr_sas_pairing_over_network_then_sync() {
     // 配对时交换了同步地址：无需手动 connect_peer 即可同步。
     wait_connected(&a, &b);
     a.create_document("p".into(), "note".into()).unwrap();
-    a.create_block("p".into(), "t".into(), "text".into()).unwrap();
-    a.apply_user_edit("p".into(), "t".into(), b"paired".to_vec()).unwrap();
-    wait_until("配对后同步", || text(&b, "p", "t").as_deref() == Some("paired"));
+    a.create_block("p".into(), "t".into(), "text".into())
+        .unwrap();
+    a.apply_user_edit("p".into(), "t".into(), b"paired".to_vec())
+        .unwrap();
+    wait_until("配对后同步", || {
+        text(&b, "p", "t").as_deref() == Some("paired")
+    });
 }
 
 /// 任一方拒绝（SAS 不一致）则双方都不建立信任。
@@ -460,5 +519,8 @@ fn pairing_rejected_by_one_side_trusts_nobody() {
     assert!(pa.is_none() && pb.is_none());
     start(&a);
     let addr_b = start(&b);
-    assert!(a.connect_peer(b.peer_id(), addr_b).is_err(), "未受信任的设备不能被拨号");
+    assert!(
+        a.connect_peer(b.peer_id(), addr_b).is_err(),
+        "未受信任的设备不能被拨号"
+    );
 }

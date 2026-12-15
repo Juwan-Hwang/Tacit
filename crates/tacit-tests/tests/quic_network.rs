@@ -62,8 +62,14 @@ async fn make_pair() -> (Side, Side) {
         rx: crx,
         peer: sid.peer_id(),
     };
-    assert!(matches!(recv(&mut server).await, TransportEvent::PeerOnline { .. }));
-    assert!(matches!(recv(&mut client).await, TransportEvent::PeerOnline { .. }));
+    assert!(matches!(
+        recv(&mut server).await,
+        TransportEvent::PeerOnline { .. }
+    ));
+    assert!(matches!(
+        recv(&mut client).await,
+        TransportEvent::PeerOnline { .. }
+    ));
     (server, client)
 }
 
@@ -91,7 +97,12 @@ async fn real_quic_send_data_and_receive() {
     let (mut server, client) = make_pair().await;
     client
         .t
-        .send_data(&client.peer, data(1, b"hello real quic".to_vec()), Priority::High, PathPreference::Any)
+        .send_data(
+            &client.peer,
+            data(1, b"hello real quic".to_vec()),
+            Priority::High,
+            PathPreference::Any,
+        )
         .await
         .unwrap();
     match recv(&mut server).await {
@@ -132,18 +143,38 @@ async fn real_quic_network_change_then_reconnect() {
         .notify_network_changed(true, NetworkType::Wan)
         .await
         .unwrap();
-    assert!(matches!(recv(&mut client).await, TransportEvent::PeerOffline { .. }));
-    assert!(matches!(recv(&mut server).await, TransportEvent::PeerOffline { .. }));
+    assert!(matches!(
+        recv(&mut client).await,
+        TransportEvent::PeerOffline { .. }
+    ));
+    assert!(matches!(
+        recv(&mut server).await,
+        TransportEvent::PeerOffline { .. }
+    ));
     // 地址被保留，显式重连即可恢复（SyncNode 会自动做这件事，带退避）
     client.t.reconnect_peer(&client.peer).await.unwrap();
-    assert!(matches!(recv(&mut client).await, TransportEvent::PeerOnline { .. }));
-    assert!(matches!(recv(&mut server).await, TransportEvent::PeerOnline { .. }));
+    assert!(matches!(
+        recv(&mut client).await,
+        TransportEvent::PeerOnline { .. }
+    ));
+    assert!(matches!(
+        recv(&mut server).await,
+        TransportEvent::PeerOnline { .. }
+    ));
     client
         .t
-        .send_data(&client.peer, data(9, b"after resume".to_vec()), Priority::High, PathPreference::Any)
+        .send_data(
+            &client.peer,
+            data(9, b"after resume".to_vec()),
+            Priority::High,
+            PathPreference::Any,
+        )
         .await
         .unwrap();
-    assert!(matches!(recv(&mut server).await, TransportEvent::Data { .. }));
+    assert!(matches!(
+        recv(&mut server).await,
+        TransportEvent::Data { .. }
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -152,12 +183,20 @@ async fn real_quic_connection_state_tracking() {
     assert!(client.t.is_connected(&client.peer));
     assert_eq!(client.t.connected_peers(), vec![client.peer.clone()]);
     client.t.close_peer(&client.peer);
-    assert!(matches!(recv(&mut server).await, TransportEvent::PeerOffline { .. }));
+    assert!(matches!(
+        recv(&mut server).await,
+        TransportEvent::PeerOffline { .. }
+    ));
     assert!(!client.t.is_connected(&client.peer));
     // 关闭后发送立即失败（不会隐式阻塞重连）
     assert!(client
         .t
-        .send_data(&client.peer, data(1, vec![1]), Priority::Low, PathPreference::Any)
+        .send_data(
+            &client.peer,
+            data(1, vec![1]),
+            Priority::Low,
+            PathPreference::Any
+        )
         .await
         .is_err());
 }
@@ -168,7 +207,12 @@ async fn real_quic_multiple_frames_all_delivered() {
     for i in 0..20u8 {
         client
             .t
-            .send_data(&client.peer, data(u32::from(i), vec![i; 10]), Priority::High, PathPreference::Any)
+            .send_data(
+                &client.peer,
+                data(u32::from(i), vec![i; 10]),
+                Priority::High,
+                PathPreference::Any,
+            )
             .await
             .unwrap();
     }
@@ -188,7 +232,12 @@ async fn real_quic_large_frame_roundtrip() {
     let big: Vec<u8> = (0..(4 * 1024 * 1024u32)).map(|i| (i % 251) as u8).collect();
     client
         .t
-        .send_data(&client.peer, data(1, big.clone()), Priority::Low, PathPreference::Any)
+        .send_data(
+            &client.peer,
+            data(1, big.clone()),
+            Priority::Low,
+            PathPreference::Any,
+        )
         .await
         .unwrap();
     match recv(&mut server).await {
@@ -203,7 +252,12 @@ async fn real_quic_oversized_frame_is_rejected_by_sender() {
     let too_big = vec![0u8; tacit_transport::MAX_FRAME_SIZE + 1];
     assert!(client
         .t
-        .send_data(&client.peer, data(1, too_big), Priority::Low, PathPreference::Any)
+        .send_data(
+            &client.peer,
+            data(1, too_big),
+            Priority::Low,
+            PathPreference::Any
+        )
         .await
         .is_err());
 }

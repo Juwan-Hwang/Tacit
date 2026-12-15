@@ -370,8 +370,12 @@ mod tests {
         let r = Arc::new(DeviceIdentity::generate().unwrap());
         let listener = PairingListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
-        let qr = PairingSession::initiator("grp".into(), i.public_key().to_vec(), vec![addr.to_string()])
-            .unwrap();
+        let qr = PairingSession::initiator(
+            "grp".into(),
+            i.public_key().to_vec(),
+            vec![addr.to_string()],
+        )
+        .unwrap();
         let json = qr.qr_json().unwrap();
         (i, r, listener, qr, json)
     }
@@ -410,7 +414,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let ii = i.clone();
         let acc = tokio::spawn(async move {
-            listener.accept(&ii, session, None, Duration::from_secs(10)).await
+            listener
+                .accept(&ii, session, None, Duration::from_secs(10))
+                .await
         });
         let ch_r = pair_connect(addr, &r, &json, None, Duration::from_secs(10))
             .await
@@ -435,8 +441,9 @@ mod tests {
             .unwrap()
             .qr_json()
             .unwrap();
-        let session = PairingSession::initiator("grp".into(), impostor.public_key().to_vec(), vec![])
-            .unwrap();
+        let session =
+            PairingSession::initiator("grp".into(), impostor.public_key().to_vec(), vec![])
+                .unwrap();
         tokio::spawn(async move {
             let _ = listener
                 .accept(&impostor, session, None, Duration::from_secs(5))
@@ -453,7 +460,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let ii = i.clone();
         let acc = tokio::spawn(async move {
-            listener.accept(&ii, session, None, Duration::from_secs(3)).await
+            listener
+                .accept(&ii, session, None, Duration::from_secs(3))
+                .await
         });
         // 用同一公钥、不同盐伪造二维码
         let mut forged: serde_json::Value = serde_json::from_str(&json).unwrap();

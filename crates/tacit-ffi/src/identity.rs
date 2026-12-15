@@ -31,7 +31,9 @@ use std::time::SystemTime;
 
 use rand::RngCore;
 use tacit_core::{CoreError, CoreResult};
-use tacit_crypto::{deserialize_identity, serialize_identity, DeviceIdentity, SecretStorage, StaticKeypair};
+use tacit_crypto::{
+    deserialize_identity, serialize_identity, DeviceIdentity, SecretStorage, StaticKeypair,
+};
 use tacit_store::{dao, Store};
 use zeroize::Zeroizing;
 
@@ -199,7 +201,9 @@ pub fn load_or_create_identity(store: &Store, storage: &KeyStorage) -> CoreResul
             Ok(id)
         }
         (None, KeyStorage::InsecurePlaintextDatabase) => {
-            tracing::warn!("以 InsecurePlaintextDatabase 模式生成设备身份：私钥将明文保存在数据库中");
+            tracing::warn!(
+                "以 InsecurePlaintextDatabase 模式生成设备身份：私钥将明文保存在数据库中"
+            );
             let id = DeviceIdentity::generate()?;
             let rec = dao::DeviceIdentityRecord {
                 verifying_key: Some(id.public_key()),
@@ -249,7 +253,10 @@ mod tests {
         let conn = store.conn();
         let rec = dao::load_device_identity(&conn).unwrap().unwrap();
         assert!(rec.plaintext.is_none());
-        assert!(rec.secret_ref.unwrap().starts_with("tacit/device-identity/"));
+        assert!(rec
+            .secret_ref
+            .unwrap()
+            .starts_with("tacit/device-identity/"));
         assert_eq!(rec.verifying_key, Some(id.public_key()));
         let raw: (Option<Vec<u8>>, Option<Vec<u8>>) = conn
             .query_row(
@@ -274,10 +281,15 @@ mod tests {
     #[test]
     fn legacy_plaintext_identity_is_migrated_and_scrubbed() {
         let store = Store::open_memory().unwrap();
-        let legacy = load_or_create_identity(&store, &KeyStorage::InsecurePlaintextDatabase).unwrap();
+        let legacy =
+            load_or_create_identity(&store, &KeyStorage::InsecurePlaintextDatabase).unwrap();
         let (mem, ks) = secure();
         let migrated = load_or_create_identity(&store, &ks).unwrap();
-        assert_eq!(migrated.public_key(), legacy.public_key(), "迁移不能改变身份");
+        assert_eq!(
+            migrated.public_key(),
+            legacy.public_key(),
+            "迁移不能改变身份"
+        );
         let rec = dao::load_device_identity(&store.conn()).unwrap().unwrap();
         assert!(rec.plaintext.is_none(), "迁移后数据库不得残留明文私钥");
         let stored = mem.load_secret(rec.secret_ref.as_deref().unwrap()).unwrap();
@@ -308,8 +320,11 @@ mod tests {
         let rec = dao::load_device_identity(&store.conn()).unwrap().unwrap();
         // 用另一个身份覆盖钥匙串条目
         let other = DeviceIdentity::generate().unwrap();
-        mem.store_secret(rec.secret_ref.as_deref().unwrap(), &serialize_identity(&other)[..])
-            .unwrap();
+        mem.store_secret(
+            rec.secret_ref.as_deref().unwrap(),
+            &serialize_identity(&other)[..],
+        )
+        .unwrap();
         assert!(load_or_create_identity(&store, &ks).is_err());
     }
 

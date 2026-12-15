@@ -35,8 +35,8 @@ pub use event_bus::{EventBus, EventFilter, SubscriptionId};
 pub use identity::{platform_secret_storage, KeyStorage};
 pub use listener::{ForeignEventListener, TacitEventListener};
 pub use network::{FfiNetworkConfig, FfiNetworkStatus, NetworkConfig, RelayEndpoint};
-pub use secret_storage::ForeignSecretStorage;
 pub use runtime::{RuntimeConfig, RuntimeState, RuntimeSupervisor};
+pub use secret_storage::ForeignSecretStorage;
 pub use view::{
     DocumentView, DocumentViewWithContent, FfiBlockContent, FfiRequestDeltaAction,
     FfiSendControlAction, FfiSendDataAction, FfiSyncAction, SyncStatus,

@@ -412,7 +412,9 @@ fn run_migrations(conn: &Connection) -> CoreResult<()> {
     let identity_cols: Vec<(String, bool)> = conn
         .prepare("PRAGMA table_info(device_identity)")
         .map_err(|e| CoreError::Store(format!("PRAGMA table_info 失败: {e}")))?
-        .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)? != 0)))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)? != 0))
+        })
         .map_err(|e| CoreError::Store(format!("查询 table_info 失败: {e}")))?
         .filter_map(|r| r.ok())
         .collect();
@@ -1051,7 +1053,10 @@ mod tests {
         dao::scrub_plaintext_identity(&conn, "tacit/device-identity/abc", &[9u8; 32]).unwrap();
         let loaded = dao::load_device_identity(&conn).unwrap().unwrap();
         assert!(loaded.plaintext.is_none());
-        assert_eq!(loaded.secret_ref.as_deref(), Some("tacit/device-identity/abc"));
+        assert_eq!(
+            loaded.secret_ref.as_deref(),
+            Some("tacit/device-identity/abc")
+        );
         assert_eq!(loaded.verifying_key, Some([9u8; 32]));
         let raw: Option<Vec<u8>> = conn
             .query_row("SELECT signing_key FROM device_identity", [], |r| r.get(0))
@@ -1083,7 +1088,10 @@ mod tests {
         let store = Store::open(path.to_str().unwrap()).unwrap();
         let conn = store.conn();
         let rec = dao::load_device_identity(&conn).unwrap().unwrap();
-        assert!(rec.plaintext.is_some(), "旧数据必须原样保留，等待迁移到安全存储");
+        assert!(
+            rec.plaintext.is_some(),
+            "旧数据必须原样保留，等待迁移到安全存储"
+        );
         assert!(rec.secret_ref.is_none());
         dao::scrub_plaintext_identity(&conn, "r", &[1u8; 32]).unwrap();
     }

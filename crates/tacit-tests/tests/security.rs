@@ -10,7 +10,9 @@
 use tacit_core::{BatchFlag, PeerId};
 use tacit_crypto::DeviceIdentity;
 use tacit_transport::batch::{BatchSigner, BatchVerifier, BatchVerifyResult};
-use tacit_transport_relay::{generate_proof, verify_proof, verify_proof_with_replay, AdmissionNonceCache};
+use tacit_transport_relay::{
+    generate_proof, verify_proof, verify_proof_with_replay, AdmissionNonceCache,
+};
 
 fn pid(n: u64) -> PeerId {
     PeerId(n.to_string())
@@ -253,14 +255,16 @@ fn peer_id_derived_from_pubkey() {
     assert_eq!(id1.peer_id(), id1.peer_id(), "同一身份 PeerId 应稳定");
 }
 
-
 /// 测试：Relay 准入 — 错误群组密钥被拒绝，正确密钥通过并返回由公钥派生的 PeerId。
 #[test]
 fn relay_admission_secret_and_identity() {
     let id = tacit_crypto::DeviceIdentity::generate().unwrap();
     let proof = generate_proof(&id, b"correct_secret").unwrap();
     assert!(verify_proof(&proof, b"wrong_secret", 60).is_err());
-    assert_eq!(verify_proof(&proof, b"correct_secret", 60).unwrap(), id.peer_id());
+    assert_eq!(
+        verify_proof(&proof, b"correct_secret", 60).unwrap(),
+        id.peer_id()
+    );
 }
 
 /// 测试：Relay proof 过期后验证失败。
@@ -281,8 +285,14 @@ fn relay_proof_replay_and_impersonation() {
     let cache = AdmissionNonceCache::new(120, 1000);
     let proof = generate_proof(&a, b"s").unwrap();
     assert!(verify_proof_with_replay(&proof, b"s", 60, &cache).is_ok());
-    assert!(verify_proof_with_replay(&proof, b"s", 60, &cache).is_err(), "重放必须被拒绝");
+    assert!(
+        verify_proof_with_replay(&proof, b"s", 60, &cache).is_err(),
+        "重放必须被拒绝"
+    );
     let mut forged = generate_proof(&a, b"s").unwrap();
     forged.device_pubkey = b.public_key();
-    assert!(verify_proof(&forged, b"s", 60).is_err(), "不能以他人公钥注册");
+    assert!(
+        verify_proof(&forged, b"s", 60).is_err(),
+        "不能以他人公钥注册"
+    );
 }

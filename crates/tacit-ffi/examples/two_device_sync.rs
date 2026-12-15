@@ -60,8 +60,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let keychain_b: Arc<dyn SecretStorage> = Arc::new(InMemoryStorage::new());
 
     println!("[1] 打开两台设备");
-    let a = TacitEngine::open_with_storage(db_a.to_str().ok_or("path")?, KeyStorage::Secure(keychain_a))?;
-    let b = TacitEngine::open_with_storage(db_b.to_str().ok_or("path")?, KeyStorage::Secure(keychain_b.clone()))?;
+    let a = TacitEngine::open_with_storage(
+        db_a.to_str().ok_or("path")?,
+        KeyStorage::Secure(keychain_a),
+    )?;
+    let b = TacitEngine::open_with_storage(
+        db_b.to_str().ok_or("path")?,
+        KeyStorage::Secure(keychain_b.clone()),
+    )?;
     println!("    A = {}", a.peer_id());
     println!("    B = {}", b.peer_id());
 
@@ -75,12 +81,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr_b = b.start_network(net())?;
     println!("    A 监听 {addr_a}，B 监听 {addr_b}");
     b.connect_peer(a.peer_id(), addr_a)?;
-    wait_for("A 与 B 完成双向设备认证", Duration::from_secs(10), || {
-        a.network_status()
-            .ok()
-            .flatten()
-            .is_some_and(|s| s.connected_peers.contains(b.peer_id()))
-    })?;
+    wait_for(
+        "A 与 B 完成双向设备认证",
+        Duration::from_secs(10),
+        || {
+            a.network_status()
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.connected_peers.contains(b.peer_id()))
+        },
+    )?;
 
     println!("[4] A 写入，B 接收");
     a.create_document("journal".into(), "note".into())?;
@@ -97,16 +107,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[5] B 下线；A 离线期间继续编辑");
     b.stop_network()?;
     drop(b);
-    a.apply_user_edit("journal".into(), "today".into(), b" (A, while B was offline)".to_vec())?;
+    a.apply_user_edit(
+        "journal".into(),
+        "today".into(),
+        b" (A, while B was offline)".to_vec(),
+    )?;
 
     println!("[6] B 重启（同一数据库 + 同一钥匙串），自动重连并追赶");
-    let b = TacitEngine::open_with_storage(db_b.to_str().ok_or("path")?, KeyStorage::Secure(keychain_b))?;
+    let b = TacitEngine::open_with_storage(
+        db_b.to_str().ok_or("path")?,
+        KeyStorage::Secure(keychain_b),
+    )?;
     b.start_network(net())?;
     let expected = "Hello from A. Reply from B. (A, while B was offline)";
-    wait_for("B 追上离线期间的变更", Duration::from_secs(15), || {
-        text(&b, "journal", "today").as_deref() == Some(expected)
-    })?;
-    println!("    B 的内容：{:?}", text(&b, "journal", "today").unwrap_or_default());
+    wait_for(
+        "B 追上离线期间的变更",
+        Duration::from_secs(15),
+        || text(&b, "journal", "today").as_deref() == Some(expected),
+    )?;
+    println!(
+        "    B 的内容：{:?}",
+        text(&b, "journal", "today").unwrap_or_default()
+    );
 
     a.stop_network()?;
     b.stop_network()?;

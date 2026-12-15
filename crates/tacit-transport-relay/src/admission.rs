@@ -153,11 +153,17 @@ pub fn generate_proof(identity: &DeviceIdentity, secret: &[u8]) -> CoreResult<Ad
 /// 只校验 proof 的时间窗口、群组 HMAC 与设备签名（不做重放检查）。
 ///
 /// 返回注册者的 PeerId。
-pub fn verify_proof(proof: &AdmissionProof, secret: &[u8], max_age_secs: u64) -> CoreResult<PeerId> {
+pub fn verify_proof(
+    proof: &AdmissionProof,
+    secret: &[u8],
+    max_age_secs: u64,
+) -> CoreResult<PeerId> {
     let window_ms = i64::try_from(max_age_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
     let skew = now_ms().saturating_sub(proof.timestamp_ms);
     if skew.unsigned_abs() > window_ms.unsigned_abs() {
-        return Err(CoreError::Crypto("admission proof 已过期或时间戳超前".into()));
+        return Err(CoreError::Crypto(
+            "admission proof 已过期或时间戳超前".into(),
+        ));
     }
     let msg = signed_message(&proof.device_pubkey, proof.timestamp_ms, &proof.nonce);
     // HMAC 校验（verify_slice 为常量时间比较）。
@@ -263,13 +269,19 @@ mod tests {
     fn generate_and_verify() {
         let d = id();
         let proof = generate_proof(&d, b"group_secret_key").unwrap();
-        assert_eq!(verify_proof(&proof, b"group_secret_key", 60).unwrap(), d.peer_id());
+        assert_eq!(
+            verify_proof(&proof, b"group_secret_key", 60).unwrap(),
+            d.peer_id()
+        );
     }
 
     #[test]
     fn roundtrip_bytes() {
         let proof = generate_proof(&id(), b"s").unwrap();
-        assert_eq!(AdmissionProof::from_bytes(&proof.to_bytes()).unwrap(), proof);
+        assert_eq!(
+            AdmissionProof::from_bytes(&proof.to_bytes()).unwrap(),
+            proof
+        );
         assert!(AdmissionProof::from_bytes(&[0u8; 10]).is_err());
     }
 

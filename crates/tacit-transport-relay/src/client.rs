@@ -113,7 +113,9 @@ impl RelayTransport {
         authorizer: Arc<dyn PeerAuthorizer>,
     ) -> CoreResult<(Self, mpsc::Receiver<TransportEvent>)> {
         if config.reconnect_min.is_zero() || config.reconnect_min > config.reconnect_max {
-            return Err(CoreError::Config("reconnect_min 必须 > 0 且 ≤ reconnect_max".into()));
+            return Err(CoreError::Config(
+                "reconnect_min 必须 > 0 且 ≤ reconnect_max".into(),
+            ));
         }
         if config.event_queue_capacity == 0 {
             return Err(CoreError::Config("event_queue_capacity 必须 > 0".into()));
@@ -122,9 +124,12 @@ impl RelayTransport {
         roots
             .add(config.server_cert.clone())
             .map_err(|e| CoreError::Crypto(format!("relay 证书无效: {e}")))?;
-        let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut tls =
+            rustls::ClientConfig::builder_with_provider(tacit_transport_quic::tls_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|e| CoreError::Crypto(format!("relay TLS 配置失败: {e}")))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         tls.alpn_protocols = vec![ALPN_RELAY.to_vec()];
         let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
             .map_err(|e| CoreError::Crypto(format!("relay QUIC 配置失败: {e}")))?;
@@ -338,7 +343,11 @@ async fn connect(
         timeout,
         inner
             .endpoint
-            .connect_with(inner.client_config.clone(), inner.config.relay_addr, "tacit")
+            .connect_with(
+                inner.client_config.clone(),
+                inner.config.relay_addr,
+                "tacit",
+            )
             .map_err(|e| CoreError::Transport(format!("发起 relay 连接失败: {e}")))?,
     )
     .await

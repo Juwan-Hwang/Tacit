@@ -187,7 +187,8 @@ impl QuicTransport {
         config.validate()?;
         let mut transport =
             build_transport_config(config.idle_timeout_secs, config.keep_alive_interval_secs)?;
-        transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(config.max_concurrent_streams));
+        transport
+            .max_concurrent_uni_streams(quinn::VarInt::from_u32(config.max_concurrent_streams));
         // 只允许一条入站双向流（认证流）。
         transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
         let transport = Arc::new(transport);
@@ -330,7 +331,12 @@ impl QuicTransport {
         }
     }
 
-    async fn send_frame(&self, peer_id: &PeerId, bytes: Vec<u8>, priority: Priority) -> CoreResult<()> {
+    async fn send_frame(
+        &self,
+        peer_id: &PeerId,
+        bytes: Vec<u8>,
+        priority: Priority,
+    ) -> CoreResult<()> {
         if bytes.len() > MAX_FRAME_SIZE {
             return Err(CoreError::Transport(format!(
                 "帧大小 {} 超过上限 {MAX_FRAME_SIZE}",
@@ -351,8 +357,8 @@ impl QuicTransport {
             };
             // 优先级只是调度提示，设置失败（流已重置）由后续写入报告。
             let _ = stream.set_priority(quic_priority);
-            let len = u32::try_from(bytes.len())
-                .map_err(|_| CoreError::Transport("帧过大".into()))?;
+            let len =
+                u32::try_from(bytes.len()).map_err(|_| CoreError::Transport("帧过大".into()))?;
             stream
                 .write_all(&len.to_be_bytes())
                 .await
@@ -571,7 +577,9 @@ fn register(inner: &Arc<Inner>, conn: Connection, peer: PeerId, we_dialed: bool)
             let p = peer.clone();
             tokio::spawn(async move {
                 let _ = tx
-                    .send(InboundEvent::control(TransportEvent::PeerOnline { peer_id: p }))
+                    .send(InboundEvent::control(TransportEvent::PeerOnline {
+                        peer_id: p,
+                    }))
                     .await;
             });
         }

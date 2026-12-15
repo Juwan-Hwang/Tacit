@@ -103,9 +103,7 @@ impl DocStore {
         if self.cache.len() >= self.cache.capacity() && self.has_dirty_blocks() {
             self.flush_dirty_blocks()?;
         }
-        let evicted = self
-            .cache
-            .insert(Self::cache_key(doc_id, block_id), block);
+        let evicted = self.cache.insert(Self::cache_key(doc_id, block_id), block);
         if let Some((key, evicted_doc)) = evicted {
             // DocStore 以 SQLite 为准，缓存的冷 snapshot 只会白占内存。
             self.cache.discard_cold(&key);

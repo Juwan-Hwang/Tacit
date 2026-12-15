@@ -22,10 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     //    生产环境请使用 `KeyStorage::Secure(platform_secret_storage("your.app")?)`
     //    （桌面钥匙串）或通过 `open_with_secret_storage` 注入 iOS/Android 安全存储。
     //    PeerId 由设备公钥派生，网络身份与 CRDT actor 保持一致。
-    let engine = TacitEngine::open_with_storage(
-        "",
-        KeyStorage::Secure(Arc::new(InMemoryStorage::new())),
-    )?;
+    let engine =
+        TacitEngine::open_with_storage("", KeyStorage::Secure(Arc::new(InMemoryStorage::new())))?;
     let info = engine
         .ffi_get_device_public_info()
         .ok_or("引擎没有设备身份")?;

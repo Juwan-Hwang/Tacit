@@ -60,9 +60,9 @@ fn drive<T: Send, F: std::future::Future<Output = T> + Send>(
 
 impl TacitEngine {
     fn require_identity(&self) -> CoreResult<Arc<tacit_crypto::DeviceIdentity>> {
-        self.device_identity()
-            .cloned()
-            .ok_or_else(|| CoreError::Config("该引擎没有设备身份，请使用 open_with_storage 打开".into()))
+        self.device_identity().cloned().ok_or_else(|| {
+            CoreError::Config("该引擎没有设备身份，请使用 open_with_storage 打开".into())
+        })
     }
 
     fn sync_addr(&self) -> Option<SocketAddr> {
@@ -179,7 +179,9 @@ impl TacitEngine {
             .ok_or_else(|| CoreError::Config("配对尚未进入 SAS 比对阶段".into()))?;
         let key = ch.remote_pubkey();
         let addr = ch.remote_sync_addr();
-        let both = drive(&st.runtime, async { ch.finish(accept, DECISION_TIMEOUT).await });
+        let both = drive(&st.runtime, async {
+            ch.finish(accept, DECISION_TIMEOUT).await
+        });
         std::thread::spawn(move || st.runtime.shutdown_timeout(Duration::from_secs(1)));
         if !both? {
             return Ok(None);
@@ -237,7 +239,11 @@ impl TacitEngine {
     }
 
     /// 响应方加入配对（阻塞），返回 SAS。
-    pub fn ffi_join_pairing(&self, qr_json: String, timeout_secs: u32) -> Result<String, TacitFfiError> {
+    pub fn ffi_join_pairing(
+        &self,
+        qr_json: String,
+        timeout_secs: u32,
+    ) -> Result<String, TacitFfiError> {
         Ok(self.join_pairing(&qr_json, Duration::from_secs(u64::from(timeout_secs)))?)
     }
 

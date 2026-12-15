@@ -98,7 +98,11 @@ pub enum RelayMessage {
     /// 注册失败（随后关闭连接）。
     RegisterDenied { reason: String },
     /// 请求转发。`id` 由客户端分配，用于匹配 `ForwardResult`。
-    Forward { id: u64, target: PeerId, data: Vec<u8> },
+    Forward {
+        id: u64,
+        target: PeerId,
+        data: Vec<u8>,
+    },
     /// 转发结果。
     ForwardResult { id: u64, status: ForwardStatus },
     /// 收到其他 peer 经 relay 转发的数据（`from` 由 relay 根据注册身份填写）。
@@ -388,10 +392,12 @@ mod tests {
     fn rejects_truncation_and_trailing() {
         for m in all() {
             let b = m.encode().unwrap();
-            if !matches!(m, RelayMessage::RegisterDenied { .. }
-                | RelayMessage::Forward { .. }
-                | RelayMessage::Incoming { .. })
-            {
+            if !matches!(
+                m,
+                RelayMessage::RegisterDenied { .. }
+                    | RelayMessage::Forward { .. }
+                    | RelayMessage::Incoming { .. }
+            ) {
                 let mut extra = b.clone();
                 extra.push(0);
                 assert!(RelayMessage::decode(&extra).is_err(), "{m:?}");
