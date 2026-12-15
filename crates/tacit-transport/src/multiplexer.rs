@@ -361,10 +361,9 @@ impl SyncTransport for TransportMultiplexer {
             }
         }
 
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.into_iter().next().unwrap())
+        match errors.into_iter().next() {
+            None => Ok(()),
+            Some(e) => Err(e),
         }
     }
 }
