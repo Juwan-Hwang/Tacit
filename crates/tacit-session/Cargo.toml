@@ -5,12 +5,19 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
+description = "Engine-to-transport wiring and the networked SyncNode runtime for Tacit"
 
 [dependencies]
 tacit-core = { workspace = true }
+tacit-crypto = { workspace = true }
 tacit-sync = { workspace = true }
 tacit-transport = { workspace = true }
+tacit-transport-quic = { workspace = true }
+tacit-transport-relay = { workspace = true }
 tacit-store = { workspace = true }
+tokio-util = { workspace = true }
+rand = { workspace = true }
 async-trait = "0.1"
 tokio = { workspace = true }
 tracing = { workspace = true }

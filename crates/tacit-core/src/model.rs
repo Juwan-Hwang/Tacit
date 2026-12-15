@@ -231,6 +231,10 @@ pub struct ImportResult {
     pub new_frontier: Frontier,
     /// 是否实际改变了状态（幂等导入返回 false）。
     pub changed: bool,
+    /// 导入的数据是否依赖本地缺失的历史（乱序到达）。为 true 时调用方应向对端
+    /// 请求自本地 frontier 以来的增量，补齐依赖后这些操作才会生效。
+    #[serde(default)]
+    pub missing_deps: bool,
 }
 
 /// 变更信封，用于 SyncEngine。

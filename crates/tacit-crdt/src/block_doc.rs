@@ -219,14 +219,17 @@ impl BlockDoc {
     /// 导入远端 delta 或 snapshot 字节。
     pub fn import(&self, bytes: &[u8]) -> CoreResult<ImportResult> {
         let old = self.frontier()?;
-        self.doc
+        let status = self
+            .doc
             .import(bytes)
             .map_err(|e| CoreError::Crdt(format!("导入失败: {e}")))?;
         let new_frontier = self.frontier()?;
         let changed = new_frontier != old;
+        let missing_deps = status.pending.is_some();
         Ok(ImportResult {
             new_frontier,
             changed,
+            missing_deps,
         })
     }
 

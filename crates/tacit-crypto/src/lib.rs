@@ -16,10 +16,14 @@ pub mod session;
 pub mod signature;
 
 pub use identity::{verify_static_binding, DeviceIdentity, PeerPubkey, StaticKeypair};
-pub use noise::{HandshakeResult, NoiseHandshake, NoiseRole, NonceCache};
+pub use noise::{
+    HandshakeResult, NoiseHandshake, NoiseRole, NonceCache, StatelessHandshakeResult,
+    StatelessTransport,
+};
 pub use pairing::{
-    compute_binding_digest, confirm_sas_code, derive_sas_code, format_sas_code,
-    generate_binding_salt, validate_payload_structure, PairingPayload, PairingRole, PairingSession,
+    compute_binding_digest, compute_pairing_transcript, confirm_sas_code, derive_sas_code,
+    format_sas_code, generate_binding_salt, validate_payload_structure, PairingPayload,
+    PairingRole, PairingSession, PAIRING_PROTOCOL_VERSION, SAS_DIGITS,
 };
 /// 仅在桌面平台（macOS / Windows / Linux）上导出 KeyringStorage。
 /// `keyring` crate 的 target-specific 依赖只在桌面平台声明，

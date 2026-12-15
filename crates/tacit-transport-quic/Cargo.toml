@@ -6,11 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "LAN/WAN QUIC 适配、连接状态、fast-resume"
+description = "Mutually authenticated LAN/WAN QUIC transport for Tacit"
 
 [dependencies]
 tacit-core.workspace = true
+tacit-crypto.workspace = true
 tacit-transport.workspace = true
+tokio-util.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 bytes.workspace = true
@@ -26,4 +28,5 @@ sha2.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+serde_json.workspace = true

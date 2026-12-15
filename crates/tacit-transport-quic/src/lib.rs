@@ -1,16 +1,21 @@
-//! Tacit-transport-quic：QUIC 传输适配。
+//! Tacit-transport-quic：经设备双向认证的 LAN/WAN QUIC 传输。
 //!
-//! 职责：
-//! - 基于 Quinn 的 LAN/WAN QUIC 适配。
-//! - 管理 endpoint、peer 连接池、health check。
-//! - network path 变化时主动断开并 fast-resume。
-//! - 支持高优消息抢占发送。
+//! - [`QuicTransport`]：实现 [`tacit_transport::SyncTransport`]，单 endpoint 同时监听与拨号。
+//! - [`auth`]：TLS 1.3 之上、通过 TLS exporter 通道绑定的 Noise_XX 设备认证。
+//! - [`config`]：rustls/quinn 配置（ALPN `tacit/2`、TLS 1.3 only）。
 //!
-//! Phase 0/1：使用自签名证书 + rustls 跳过验证（开发阶段）。
-//! 生产环境由 tacit-crypto 提供 Noise 握手后的 session key。
+//! 安全模型见仓库根目录的 `SECURITY.md` 与 `docs/THREAT_MODEL.md`。
 
+pub mod auth;
 pub mod config;
+pub mod pairing;
 pub mod transport;
 
-pub use config::{generate_self_signed_cert, make_client_config, make_server_config};
-pub use transport::{QuicTransport, QuicTransportConfig};
+pub use auth::{AuthenticatedPeer, PeerAuthorizer};
+pub use config::{
+    build_transport_config, generate_self_signed_cert, make_client_config, make_peer_client_config,
+    make_peer_client_config_alpn, make_peer_server_config, make_peer_server_config_alpn,
+    make_server_config, make_transport_config, tls_provider, ALPN_TACIT,
+};
+pub use pairing::{pair_connect, PairingChannel, PairingListener, ALPN_PAIRING};
+pub use transport::{InboundEvent, QuicTransport, QuicTransportConfig};

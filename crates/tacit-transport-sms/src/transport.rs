@@ -304,14 +304,16 @@ impl SmsTransport {
 
         if entry.received == total as usize {
             // 收齐，重组
-            let entry = reasm.remove(&key_remove).unwrap();
+            let Some(entry) = reasm.remove(&key_remove) else {
+                return Ok(None);
+            };
             drop(reasm);
-            // 将 Option<Vec<u8>> 展平为 Vec<&Vec<u8>>
+            // 所有槽位均已填满（received == total）；防御性地拒绝缺片而不是 panic。
             let segments: Vec<Vec<u8>> = entry
                 .segments
                 .into_iter()
-                .map(|opt| opt.expect("所有槽位应已填满"))
-                .collect();
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| CoreError::Transport("SMS 重组缺少分片".into()))?;
             let payload = SmsSegmentCodec::reassemble(&segments)?;
             return Ok(Some(self.decode_payload(
                 &payload,
@@ -401,7 +403,8 @@ impl SyncTransport for SmsTransport {
                 &frame.payload,
                 tacit_core::BatchFlag::Single,
                 [0u8; 8],
-            );
+            )
+            .map_err(|e| CoreError::Serialize(format!("数据帧编码失败: {e}")))?;
             if encoded.len() > MAX_SMS_DATA_PAYLOAD {
                 return Err(CoreError::Transport(format!(
                     "DataFrame 过大: {} 字节，超过 SMS 数据面上限 {} 字节（等待 IP 恢复后走 QUIC）",

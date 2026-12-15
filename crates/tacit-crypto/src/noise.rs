@@ -250,6 +250,71 @@ fn generate_replay_payload() -> Vec<u8> {
     payload
 }
 
+/// 无状态传输模式下的握手结果。
+pub struct StatelessHandshakeResult {
+    /// 对端的静态公钥（X25519）。
+    pub remote_static_pubkey: [u8; 32],
+    /// 对端 Ed25519 公钥（已通过身份绑定验证）。
+    pub remote_ed25519_pubkey: [u8; 32],
+    /// Noise 握手哈希（双方一致），可作为会话标识。
+    pub handshake_hash: [u8; 32],
+    /// 显式 nonce 的 AEAD 传输状态。
+    pub transport: StatelessTransport,
+}
+
+impl std::fmt::Debug for StatelessHandshakeResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatelessHandshakeResult")
+            .field(
+                "remote_ed25519_pubkey",
+                &hex::encode(self.remote_ed25519_pubkey),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// 显式 nonce 的 Noise 传输状态（ChaCha20-Poly1305）。
+pub struct StatelessTransport {
+    state: snow::StatelessTransportState,
+}
+
+/// Noise 单条传输消息上限（含 16 字节 tag）。
+pub const MAX_NOISE_MESSAGE_LEN: usize = 65535;
+const NOISE_TAG_LEN: usize = 16;
+
+impl StatelessTransport {
+    /// 单条明文上限。
+    pub const MAX_PLAINTEXT: usize = MAX_NOISE_MESSAGE_LEN - NOISE_TAG_LEN;
+
+    /// 用显式 `nonce` 加密。调用方保证同一方向 nonce 不重复。
+    pub fn encrypt(&self, nonce: u64, plaintext: &[u8]) -> CoreResult<Vec<u8>> {
+        if plaintext.len() > Self::MAX_PLAINTEXT {
+            return Err(CoreError::Crypto("明文超过单条 Noise 消息上限".into()));
+        }
+        let mut out = vec![0u8; plaintext.len() + NOISE_TAG_LEN];
+        let n = self
+            .state
+            .write_message(nonce, plaintext, &mut out)
+            .map_err(|e| CoreError::Crypto(format!("加密失败: {e}")))?;
+        out.truncate(n);
+        Ok(out)
+    }
+
+    /// 用显式 `nonce` 解密并校验完整性。重放检测由调用方负责。
+    pub fn decrypt(&self, nonce: u64, ciphertext: &[u8]) -> CoreResult<Vec<u8>> {
+        if ciphertext.len() < NOISE_TAG_LEN || ciphertext.len() > MAX_NOISE_MESSAGE_LEN {
+            return Err(CoreError::Crypto("密文长度非法".into()));
+        }
+        let mut out = vec![0u8; ciphertext.len()];
+        let n = self
+            .state
+            .read_message(nonce, ciphertext, &mut out)
+            .map_err(|_| CoreError::Crypto("解密失败（密钥或数据不匹配）".into()))?;
+        out.truncate(n);
+        Ok(out)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // NoiseHandshake
 // ---------------------------------------------------------------------------
@@ -263,13 +328,21 @@ pub struct NoiseHandshake {
     /// initiator 生成的重放保护 payload（step 0 时写入握手消息）。
     replay_payload: Vec<u8>,
     /// 实例级 nonce 缓存（#15: 从全局 static 改为实例级）。
-    nonce_cache: Arc<NonceCache>,
+    ///
+    /// `None` 表示握手已通过 prologue 绑定到一个每连接唯一的外层通道
+    /// （例如 QUIC/TLS exporter），此时重放在密码学上不可能成功，
+    /// 不再需要依赖双方时钟同步的时间戳窗口检查。
+    nonce_cache: Option<Arc<NonceCache>>,
     /// 本地 Ed25519 公钥 + binding_proof（用于发送给对端验证身份绑定）。
     /// 非可选：身份绑定是强制性的，None 会导致握手必然失败。
     local_identity: ([u8; 32], [u8; 64]),
     /// 对端 Ed25519 公钥 + binding_proof（从握手 payload 中提取）。
     remote_identity: Option<([u8; 32], [u8; 64])>,
 }
+
+/// 单条握手消息的长度上限。Noise_XX 三条消息最长约 32+48+48+payload(≈120) 字节，
+/// 1 KiB 足够并给未来扩展留余量；更长的输入直接拒绝，避免对端放大内存。
+pub const MAX_HANDSHAKE_MESSAGE_LEN: usize = 1024;
 
 /// Noise_XX 参数。
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -328,7 +401,7 @@ impl NoiseHandshake {
             role: NoiseRole::Initiator,
             step: 0,
             replay_payload: generate_replay_payload(),
-            nonce_cache,
+            nonce_cache: Some(nonce_cache),
             local_identity,
             remote_identity: None,
         })
@@ -345,6 +418,39 @@ impl NoiseHandshake {
         local_static_private: &[u8],
         prologue: &[u8],
         nonce_cache: Arc<NonceCache>,
+        local_identity: ([u8; 32], [u8; 64]),
+    ) -> CoreResult<Self> {
+        Self::build_responder(
+            local_static_private,
+            prologue,
+            Some(nonce_cache),
+            local_identity,
+        )
+    }
+
+    /// 创建绑定到外层安全通道的 responder。
+    ///
+    /// 调用方**必须**在 `prologue` 中包含一个每连接唯一、双方一致且攻击者无法
+    /// 控制的通道绑定值（例如 TLS 1.3 exporter 输出）。由于每次握手的 prologue
+    /// 都不同，被截获的旧握手消息在新连接上必然解密失败，因此无需基于时间戳的
+    /// 重放窗口（也就不再依赖双方时钟误差 ≤60s）。
+    pub fn responder_channel_bound(
+        local_static_private: &[u8],
+        prologue: &[u8],
+        local_identity: ([u8; 32], [u8; 64]),
+    ) -> CoreResult<Self> {
+        if prologue.len() < 32 {
+            return Err(CoreError::Crypto(
+                "channel-bound 握手要求 prologue 至少包含 32 字节通道绑定值".into(),
+            ));
+        }
+        Self::build_responder(local_static_private, prologue, None, local_identity)
+    }
+
+    fn build_responder(
+        local_static_private: &[u8],
+        prologue: &[u8],
+        nonce_cache: Option<Arc<NonceCache>>,
         local_identity: ([u8; 32], [u8; 64]),
     ) -> CoreResult<Self> {
         let params = NOISE_PARAMS
@@ -380,7 +486,15 @@ impl NoiseHandshake {
     /// 拒绝过期/超前/重复的握手消息。
     /// 空 payload 被拒绝，不存在向后兼容绕过。
     pub fn step(&mut self, received: Option<&[u8]>) -> CoreResult<Vec<u8>> {
-        let mut buf = vec![0u8; 65535];
+        if let Some(msg) = received {
+            if msg.len() > MAX_HANDSHAKE_MESSAGE_LEN {
+                return Err(CoreError::Crypto(format!(
+                    "握手消息过长：{} 字节（上限 {MAX_HANDSHAKE_MESSAGE_LEN}）",
+                    msg.len()
+                )));
+            }
+        }
+        let mut buf = vec![0u8; MAX_HANDSHAKE_MESSAGE_LEN];
         match self.role {
             NoiseRole::Initiator => match self.step {
                 0 => {
@@ -431,8 +545,10 @@ impl NoiseHandshake {
                     }
                     // 提取 replay payload 和 initiator 身份绑定（缺失时立即失败，防止 DoS）
                     let replay_len = self.extract_replay_and_remote_identity(payload)?;
-                    self.nonce_cache.verify_replay(&payload[..replay_len])?;
-                    tracing::debug!("握手重放保护验证通过");
+                    if let Some(cache) = &self.nonce_cache {
+                        cache.verify_replay(&payload[..replay_len])?;
+                        tracing::debug!("握手重放保护验证通过");
+                    }
 
                     // -> e, ee, s, es (含 responder 身份绑定)
                     let resp_payload = self.build_responder_payload();
@@ -519,6 +635,53 @@ impl NoiseHandshake {
         proof.copy_from_slice(&payload[REPLAY_LEN + 32..REPLAY_LEN + IDENTITY_LEN]);
         self.remote_identity = Some((pubkey, proof));
         Ok(REPLAY_LEN)
+    }
+
+    /// 校验握手已完成且对端身份绑定有效，返回 (X25519 静态公钥, Ed25519 公钥)。
+    fn verified_remote(&self) -> CoreResult<([u8; 32], [u8; 32])> {
+        if !self.is_finished() {
+            return Err(CoreError::Crypto("握手未完成".into()));
+        }
+        let remote_static = self
+            .state
+            .get_remote_static()
+            .ok_or_else(|| CoreError::Crypto("无法获取对端静态公钥".into()))?;
+        let mut remote_pubkey = [0u8; 32];
+        if remote_static.len() != 32 {
+            return Err(CoreError::Crypto("对端静态公钥长度非法".into()));
+        }
+        remote_pubkey.copy_from_slice(remote_static);
+        let (ed25519_pubkey, binding_proof) = self
+            .remote_identity
+            .as_ref()
+            .ok_or_else(|| CoreError::Crypto("握手缺少对端身份信息（remote_identity）".into()))?;
+        crate::identity::verify_static_binding(ed25519_pubkey, &remote_pubkey, binding_proof)?;
+        Ok((remote_pubkey, *ed25519_pubkey))
+    }
+
+    /// 转为**无状态**传输模式：每条消息由调用方提供显式 nonce（计数器）。
+    ///
+    /// 适用于可能乱序、丢包或被中继重排的承载（例如 relay 转发）：接收方按消息
+    /// 携带的计数器解密，并自行维护重放窗口。调用方必须保证同一方向上的 nonce
+    /// 永不重复。
+    pub fn into_stateless_transport(self) -> CoreResult<StatelessHandshakeResult> {
+        let (remote_static_pubkey, remote_ed25519_pubkey) = self.verified_remote()?;
+        let hh = self.state.get_handshake_hash();
+        let mut handshake_hash = [0u8; 32];
+        if hh.len() < 32 {
+            return Err(CoreError::Crypto("握手哈希长度非法".into()));
+        }
+        handshake_hash.copy_from_slice(&hh[..32]);
+        let transport = self
+            .state
+            .into_stateless_transport_mode()
+            .map_err(|e| CoreError::Crypto(format!("转为无状态传输模式失败: {e}")))?;
+        Ok(StatelessHandshakeResult {
+            remote_static_pubkey,
+            remote_ed25519_pubkey,
+            handshake_hash,
+            transport: StatelessTransport { state: transport },
+        })
     }
 
     /// 转为传输模式，返回对端公钥和加密会话。

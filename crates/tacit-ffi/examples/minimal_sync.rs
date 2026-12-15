@@ -10,22 +10,24 @@
 //! 5. 订阅事件总线
 //! 6. 查看 sync 状态
 
-use tacit_ffi::TacitEngine;
+use std::sync::Arc;
+
+use tacit_crypto::InMemoryStorage;
+use tacit_ffi::{KeyStorage, TacitEngine};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Tacit 最小集成示例 ===\n");
 
-    // 1. 创建内存引擎。
-    //    生产环境中，应先 ensure_device_identity() 获取设备身份的 PeerId，
-    //    再用该 PeerId 创建引擎（持久化模式下第二次启动即可正确匹配）。
-    //    本示例为简化演示，使用 "1" 作为 PeerId。
-    let engine = TacitEngine::new_memory("1")?;
-    println!("[1] 引擎已创建（内存模式），PeerId = 1");
-
-    // 2. 自动生成/加载设备身份
-    //    生成的身份 PeerId 来自 Ed25519 公钥的 hex，与引擎的 PeerId "1" 不同。
-    //    持久化模式下，下次启动时应用身份的 PeerId 创建引擎以确保一致。
-    let info = engine.ffi_generate_and_save_device_identity()?;
+    // 1+2. 打开内存引擎并生成设备身份。
+    //    生产环境请使用 `KeyStorage::Secure(platform_secret_storage("your.app")?)`
+    //    （桌面钥匙串）或通过 `open_with_secret_storage` 注入 iOS/Android 安全存储。
+    //    PeerId 由设备公钥派生，网络身份与 CRDT actor 保持一致。
+    let engine =
+        TacitEngine::open_with_storage("", KeyStorage::Secure(Arc::new(InMemoryStorage::new())))?;
+    let info = engine
+        .ffi_get_device_public_info()
+        .ok_or("引擎没有设备身份")?;
+    println!("[1] 引擎已创建（内存模式）");
     println!("[2] 设备身份：PeerId = {}", info.peer_id);
     println!("    Ed25519 公钥 = {}", hex::encode(&info.verifying_key));
     println!("    X25519 公钥 = {}", hex::encode(&info.static_public));
@@ -81,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\n=== 示例完成 ===");
     println!("\n下一步：");
-    println!("  - 在另一台设备上运行相同示例，交换 PeerId 进行配对");
+    println!("  - 运行 `cargo run -p tacit-ffi --example two_device_sync` 看两台设备经 QUIC 同步");
     println!("  - 查看 README.md 的 Sync Protocol 章节了解同步流程");
     println!("  - 集成层（Kotlin/Swift）通过 UniFFI bindings 调用相同 API");
 

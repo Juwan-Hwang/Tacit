@@ -32,7 +32,7 @@ pub fn encode_payload(block_id: Option<&BlockId>, delta: &[u8]) -> tacit_core::C
         Some(bid) => {
             let bid_str = bid.as_str().as_bytes();
             let len = u16::try_from(bid_str.len()).map_err(|_| {
-                tacit_core::CoreError::Internal(format!(
+                tacit_core::CoreError::Serialize(format!(
                     "block_id 长度 {} 超过 65535 字节上限",
                     bid_str.len()
                 ))
@@ -52,7 +52,7 @@ pub fn encode_payload(block_id: Option<&BlockId>, delta: &[u8]) -> tacit_core::C
 /// 返回 `(Option<BlockId>, &[u8])`，其中 `&[u8]` 指向 `payload` 的切片。
 pub fn decode_payload(payload: &[u8]) -> tacit_core::CoreResult<(Option<BlockId>, &[u8])> {
     if payload.is_empty() {
-        return Err(tacit_core::CoreError::Internal(
+        return Err(tacit_core::CoreError::Deserialize(
             "payload 为空，无法解码 session 帧".into(),
         ));
     }
@@ -60,28 +60,28 @@ pub fn decode_payload(payload: &[u8]) -> tacit_core::CoreResult<(Option<BlockId>
         0x00 => Ok((None, &payload[1..])),
         0x01 => {
             if payload.len() < 3 {
-                return Err(tacit_core::CoreError::Internal(
+                return Err(tacit_core::CoreError::Deserialize(
                     "block delta payload 过短，缺少 block_id 长度".into(),
                 ));
             }
             let len = u16::from_le_bytes([payload[1], payload[2]]) as usize;
             if payload.len() < 3 + len {
-                return Err(tacit_core::CoreError::Internal(
+                return Err(tacit_core::CoreError::Deserialize(
                     "block delta payload 过短，block_id 被截断".into(),
                 ));
             }
             let bid_str = std::str::from_utf8(&payload[3..3 + len]).map_err(|e| {
-                tacit_core::CoreError::Internal(format!("block_id 不是有效 UTF-8: {e}"))
+                tacit_core::CoreError::Deserialize(format!("block_id 不是有效 UTF-8: {e}"))
             })?;
             if bid_str.is_empty() {
-                return Err(tacit_core::CoreError::Internal(
+                return Err(tacit_core::CoreError::Deserialize(
                     "block_id 为空字符串".into(),
                 ));
             }
             let block_id = BlockId::new(bid_str.to_string());
             Ok((Some(block_id), &payload[3 + len..]))
         }
-        flag => Err(tacit_core::CoreError::Internal(format!(
+        flag => Err(tacit_core::CoreError::Deserialize(format!(
             "未知的 session 帧标志: 0x{flag:02x}"
         ))),
     }

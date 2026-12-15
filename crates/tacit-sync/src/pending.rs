@@ -84,10 +84,10 @@ impl PendingFetchQueue {
             time_index: Mutex::new(BTreeMap::new()),
             backoff_init,
             backoff_max,
-            // 后台静默拉取间隔：默认 30s，远大于 backoff_max，减少资源消耗
-            background_interval: Duration::from_secs(30),
+            // 后台静默拉取间隔：默认 10s，远大于 backoff_max，减少资源消耗
+            background_interval: Duration::from_secs(10),
             // 正常阶段最大重试次数：backoff 到达 max 后再重试若干次即降级
-            max_normal_retries: 5,
+            max_normal_retries: 8,
         }
     }
 
@@ -106,12 +106,27 @@ impl PendingFetchQueue {
     pub fn enqueue(&self, fetch: PendingBlockFetch) {
         let key = fetch.key();
         let retry_at = fetch.retry_at;
-        self.entries.lock().insert(key.clone(), fetch);
-        self.time_index
-            .lock()
-            .entry(retry_at)
-            .or_default()
-            .push(key);
+        let previous = self.entries.lock().insert(key.clone(), fetch);
+        let mut time_index = self.time_index.lock();
+        // 覆盖已有条目时清理旧的时间索引，避免陈旧索引提前触发或泄漏。
+        if let Some(prev) = previous {
+            if let Some(vec) = time_index.get_mut(&prev.retry_at) {
+                vec.retain(|k| k != &key);
+                if vec.is_empty() {
+                    time_index.remove(&prev.retry_at);
+                }
+            }
+        }
+        time_index.entry(retry_at).or_default().push(key);
+    }
+
+    /// 是否已有针对 (doc, block, peer) 的待拉取条目。
+    pub fn contains(&self, doc_id: &DocId, block_id: &BlockId, peer_id: &PeerId) -> bool {
+        self.entries.lock().contains_key(&PendingKey {
+            doc_id: doc_id.clone(),
+            block_id: block_id.clone(),
+            peer_id: peer_id.clone(),
+        })
     }
 
     /// 取出到期且需要重试的条目。

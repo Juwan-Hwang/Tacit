@@ -6,6 +6,8 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use tacit_core::{CheckpointId, CoreError, CoreResult, DocId, Frontier, SnapshotKind};
@@ -21,6 +23,45 @@ pub struct Store {
 
 struct Inner {
     conn: Mutex<Connection>,
+    /// 当前持有连接锁的线程标记（0 = 无人持有）。用于让 [`Store::transaction`]
+    /// 在**同一线程重入**时立即报错，而在**其他线程持锁**时正常排队等待。
+    owner: AtomicUsize,
+}
+
+thread_local! {
+    static THREAD_MARKER: u8 = const { 0 };
+}
+
+/// 每个线程唯一且非零的标记（线程局部变量的地址）。
+fn thread_marker() -> usize {
+    THREAD_MARKER.with(|m| m as *const u8 as usize)
+}
+
+/// [`Store::conn`] 返回的连接守卫，解引用为 [`Connection`]。
+///
+/// 守卫存活期间记录持有线程，释放时清除。
+pub struct ConnGuard<'a> {
+    guard: parking_lot::MutexGuard<'a, Connection>,
+    owner: &'a AtomicUsize,
+}
+
+impl std::ops::Deref for ConnGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for ConnGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.guard
+    }
+}
+
+impl Drop for ConnGuard<'_> {
+    fn drop(&mut self) {
+        self.owner.store(0, Ordering::Release);
+    }
 }
 
 impl Store {
@@ -40,6 +81,7 @@ impl Store {
         Ok(Self {
             inner: Arc::new(Inner {
                 conn: Mutex::new(conn),
+                owner: AtomicUsize::new(0),
             }),
         })
     }
@@ -58,13 +100,28 @@ impl Store {
         Ok(Self {
             inner: Arc::new(Inner {
                 conn: Mutex::new(conn),
+                owner: AtomicUsize::new(0),
             }),
         })
     }
 
     /// 获取连接锁。所有 DAO 操作通过此方法获取连接。
-    pub fn conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
-        self.inner.conn.lock()
+    ///
+    /// `parking_lot::Mutex` 不可重入：同一线程在持有守卫时再次调用会死锁。
+    /// debug 构建下会在重入时立即 panic 以暴露 bug（release 构建不检查）。
+    pub fn conn(&self) -> ConnGuard<'_> {
+        let me = thread_marker();
+        debug_assert_ne!(
+            self.inner.owner.load(Ordering::Acquire),
+            me,
+            "Store::conn() 在同一线程重入：这会死锁"
+        );
+        let guard = self.inner.conn.lock();
+        self.inner.owner.store(me, Ordering::Release);
+        ConnGuard {
+            guard,
+            owner: &self.inner.owner,
+        }
     }
 
     /// 在事务中执行操作。
@@ -80,13 +137,15 @@ impl Store {
     where
         F: FnOnce(&Connection) -> CoreResult<T>,
     {
-        // 死锁检测：parking_lot::Mutex 不可重入。
-        // try_lock 在锁已被占用时（含当前线程重入）返回 None，借此提前失败而非死锁。
-        let conn = self.inner.conn.try_lock().ok_or_else(|| {
-            CoreError::Store(
-                "transaction() 锁已被占用：可能当前线程已持有 conn() 锁（会死锁）。请改用 transaction_with_conn()".into(),
-            )
-        })?;
+        // 死锁检测：parking_lot::Mutex 不可重入。只有**当前线程**已持锁时才报错；
+        // 其他线程持锁时正常阻塞等待。（0.1.x 使用 try_lock，导致多线程并发写入时
+        // 事务会随机以“锁已被占用”失败。）
+        if self.inner.owner.load(Ordering::Acquire) == thread_marker() {
+            return Err(CoreError::Store(
+                "transaction() 在同一线程重入：当前线程已持有 conn() 锁（会死锁）。请改用 transaction_with_conn()".into(),
+            ));
+        }
+        let conn = self.conn();
         conn.execute_batch("BEGIN")
             .map_err(|e| CoreError::Store(format!("BEGIN 失败: {e}")))?;
         match f(&conn) {
@@ -348,6 +407,44 @@ fn run_migrations(conn: &Connection) -> CoreResult<()> {
         tracing::info!("迁移完成：peers 表新增 rotation_seq 列");
     }
 
+    // 迁移 3（0.2.0）：device_identity 私钥列改为可空并新增 verifying_key / secret_ref，
+    // 以便私钥迁出到平台安全存储。SQLite 不支持 ALTER COLUMN，需要重建表。
+    let identity_cols: Vec<(String, bool)> = conn
+        .prepare("PRAGMA table_info(device_identity)")
+        .map_err(|e| CoreError::Store(format!("PRAGMA table_info 失败: {e}")))?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)? != 0))
+        })
+        .map_err(|e| CoreError::Store(format!("查询 table_info 失败: {e}")))?
+        .filter_map(|r| r.ok())
+        .collect();
+    let has_secret_ref = identity_cols.iter().any(|(n, _)| n == "secret_ref");
+    if !has_secret_ref {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE device_identity_v2 (
+                 id              TEXT PRIMARY KEY DEFAULT 'default',
+                 verifying_key   BLOB,
+                 signing_key     BLOB,
+                 static_private  BLOB,
+                 secret_ref      TEXT,
+                 static_public   BLOB NOT NULL,
+                 binding_proof   BLOB NOT NULL,
+                 created_at      INTEGER NOT NULL
+             );
+             INSERT INTO device_identity_v2 (id, signing_key, static_private, static_public, binding_proof, created_at)
+                 SELECT id, signing_key, static_private, static_public, binding_proof, created_at FROM device_identity;
+             DROP TABLE device_identity;
+             ALTER TABLE device_identity_v2 RENAME TO device_identity;
+             COMMIT;",
+        )
+        .map_err(|e| {
+            let _ = conn.execute_batch("ROLLBACK;");
+            CoreError::Store(format!("迁移 device_identity 失败: {e}"))
+        })?;
+        tracing::info!("迁移完成：device_identity 表支持安全存储形态");
+    }
+
     Ok(())
 }
 
@@ -442,10 +539,14 @@ CREATE INDEX IF NOT EXISTS idx_sync_log_recipient ON sync_log(recipient_peer_id,
 CREATE INDEX IF NOT EXISTS idx_sync_log_ack ON sync_log(acknowledged_at);
 
 -- #4: 设备身份持久化表（单行表，id 固定为 'default'）
+-- 私钥列可为 NULL：默认情况下私钥保存在平台安全存储中，这里只保存公钥与
+-- 引用名（secret_ref）。只有显式选择不安全模式时私钥列才非空。
 CREATE TABLE IF NOT EXISTS device_identity (
     id              TEXT PRIMARY KEY DEFAULT 'default',
-    signing_key     BLOB NOT NULL,
-    static_private  BLOB NOT NULL,
+    verifying_key   BLOB,
+    signing_key     BLOB,
+    static_private  BLOB,
+    secret_ref      TEXT,
     static_public   BLOB NOT NULL,
     binding_proof   BLOB NOT NULL,
     created_at      INTEGER NOT NULL
@@ -636,6 +737,23 @@ mod tests {
             msg.contains("transaction_with_conn"),
             "错误信息应引导使用 transaction_with_conn: {msg}"
         );
+    }
+
+    #[test]
+    fn transaction_waits_for_other_threads_instead_of_failing() {
+        // 回归：0.1.x 用 try_lock，其他线程持锁时 transaction() 会直接失败。
+        let store = Store::open_memory().unwrap();
+        let holder = store.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let _conn = holder.conn();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+        locked_rx.recv().unwrap();
+        let result: CoreResult<u32> = store.transaction(|_| Ok(7));
+        assert_eq!(result.unwrap(), 7);
+        t.join().unwrap();
     }
 
     #[test]
@@ -868,6 +986,20 @@ mod tests {
         assert_eq!(got.kind, "todo", "upsert 应更新为最后一次写入");
     }
 
+    fn plaintext_identity_rec(seed: u8) -> dao::DeviceIdentityRecord {
+        dao::DeviceIdentityRecord {
+            verifying_key: None,
+            plaintext: Some(dao::PlaintextIdentityKeys {
+                signing_key: zeroize::Zeroizing::new([seed; 32]),
+                static_private: zeroize::Zeroizing::new([seed.wrapping_add(1); 32]),
+            }),
+            secret_ref: None,
+            static_public: vec![0x03; 32],
+            binding_proof: vec![0x04; 64],
+            created_at: SystemTime::now(),
+        }
+    }
+
     #[test]
     fn dao_device_identity_roundtrip() {
         // #4: 设备身份持久化 roundtrip
@@ -877,39 +1009,91 @@ mod tests {
         // 首次加载应为 None
         assert!(dao::load_device_identity(&conn).unwrap().is_none());
 
-        // 保存
-        let rec = dao::DeviceIdentityRecord {
-            signing_key: zeroize::Zeroizing::new([0x01; 32]),
-            static_private: zeroize::Zeroizing::new([0x02; 32]),
-            static_public: vec![0x03; 32],
-            binding_proof: vec![0x04; 64],
-            created_at: SystemTime::now(),
-        };
+        let rec = plaintext_identity_rec(0x01);
         dao::save_device_identity(&conn, &rec).unwrap();
 
-        // 加载并验证
         let loaded = dao::load_device_identity(&conn).unwrap().unwrap();
-        assert_eq!(&*loaded.signing_key, &*rec.signing_key);
-        assert_eq!(&*loaded.static_private, &*rec.static_private);
+        let p = loaded.plaintext.as_ref().unwrap();
+        assert_eq!(*p.signing_key, [0x01; 32]);
+        assert_eq!(*p.static_private, [0x02; 32]);
         assert_eq!(loaded.static_public, rec.static_public);
         assert_eq!(loaded.binding_proof, rec.binding_proof);
+        assert!(loaded.secret_ref.is_none());
 
         // 覆盖写入应失败（INSERT 防止静默覆盖）
-        let rec2 = dao::DeviceIdentityRecord {
-            signing_key: zeroize::Zeroizing::new([0xAA; 32]),
-            static_private: zeroize::Zeroizing::new([0xBB; 32]),
-            static_public: vec![0xCC; 32],
-            binding_proof: vec![0xDD; 64],
-            created_at: SystemTime::now(),
-        };
         assert!(
-            dao::save_device_identity(&conn, &rec2).is_err(),
+            dao::save_device_identity(&conn, &plaintext_identity_rec(0xAA)).is_err(),
             "INSERT 应在已存在身份时失败，防止静默覆盖"
         );
-
-        // 原身份应保持不变
         let loaded2 = dao::load_device_identity(&conn).unwrap().unwrap();
-        assert_eq!(loaded2.signing_key, rec.signing_key, "原身份不应被覆盖");
+        assert_eq!(
+            *loaded2.plaintext.unwrap().signing_key,
+            [0x01; 32],
+            "原身份不应被覆盖"
+        );
+    }
+
+    #[test]
+    fn dao_device_identity_rejects_ambiguous_shape() {
+        let store = Store::open_memory().unwrap();
+        let conn = store.conn();
+        let mut both = plaintext_identity_rec(1);
+        both.secret_ref = Some("ref".into());
+        assert!(dao::save_device_identity(&conn, &both).is_err());
+        let mut neither = plaintext_identity_rec(1);
+        neither.plaintext = None;
+        assert!(dao::save_device_identity(&conn, &neither).is_err());
+    }
+
+    #[test]
+    fn dao_device_identity_scrub_removes_private_keys() {
+        let store = Store::open_memory().unwrap();
+        let conn = store.conn();
+        dao::save_device_identity(&conn, &plaintext_identity_rec(7)).unwrap();
+        dao::scrub_plaintext_identity(&conn, "tacit/device-identity/abc", &[9u8; 32]).unwrap();
+        let loaded = dao::load_device_identity(&conn).unwrap().unwrap();
+        assert!(loaded.plaintext.is_none());
+        assert_eq!(
+            loaded.secret_ref.as_deref(),
+            Some("tacit/device-identity/abc")
+        );
+        assert_eq!(loaded.verifying_key, Some([9u8; 32]));
+        let raw: Option<Vec<u8>> = conn
+            .query_row("SELECT signing_key FROM device_identity", [], |r| r.get(0))
+            .unwrap();
+        assert!(raw.is_none(), "私钥列必须被置空");
+        // 第二次 scrub 没有明文行可迁移，必须报错而不是静默成功
+        assert!(dao::scrub_plaintext_identity(&conn, "x", &[0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn legacy_device_identity_table_is_migrated() {
+        // 0.1.x 的表结构：私钥列 NOT NULL，没有 secret_ref。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE device_identity (
+                    id TEXT PRIMARY KEY DEFAULT 'default',
+                    signing_key BLOB NOT NULL,
+                    static_private BLOB NOT NULL,
+                    static_public BLOB NOT NULL,
+                    binding_proof BLOB NOT NULL,
+                    created_at INTEGER NOT NULL);
+                 INSERT INTO device_identity VALUES ('default', zeroblob(32), zeroblob(32), zeroblob(32), zeroblob(64), 5);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let conn = store.conn();
+        let rec = dao::load_device_identity(&conn).unwrap().unwrap();
+        assert!(
+            rec.plaintext.is_some(),
+            "旧数据必须原样保留，等待迁移到安全存储"
+        );
+        assert!(rec.secret_ref.is_none());
+        dao::scrub_plaintext_identity(&conn, "r", &[1u8; 32]).unwrap();
     }
 
     #[test]

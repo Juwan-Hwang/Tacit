@@ -15,9 +15,14 @@
 
 mod codec;
 mod loopback;
+pub mod multipath;
+pub mod node;
 
 pub use codec::{decode_payload, encode_payload};
 pub use loopback::LoopbackTransport;
+pub use multipath::{MultiPathTransport, PathKind, PathTracker};
+pub use node::{EventCallback, NodeConfig, NodeStatus, SyncNode};
+pub use tacit_transport_relay::RelayClientConfig;
 
 use std::sync::Arc;
 
@@ -90,7 +95,10 @@ impl SyncSession {
     pub fn drain_events(&self) -> Vec<tacit_sync::SyncAction> {
         let mut events = self.engine.drain_events();
         // 也提取 drive_outbound 中缓冲的 pending_events
-        let mut pending = self.pending_events.lock().unwrap();
+        let mut pending = self
+            .pending_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         events.append(&mut pending);
         events
     }
@@ -189,7 +197,7 @@ impl SyncSession {
                     tracing::trace!(event = ?event, "EmitEvent 存入 pending_events");
                     self.pending_events
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(tacit_sync::SyncAction::EmitEvent(event));
                 }
             }
@@ -214,7 +222,10 @@ impl SyncSession {
         // drive_outbound 可能以 ~50ms 频率调用，无条件 DELETE 是热路径上的 DB 写。
         {
             let now = Instant::now();
-            let mut last_gc = self.last_gc.lock().unwrap();
+            let mut last_gc = self
+                .last_gc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let should_gc = last_gc.is_none_or(|t| now.duration_since(t).as_secs() >= 300);
             if should_gc {
                 if let Err(e) = self.engine.store_forward().cleanup_acknowledged(3600) {
@@ -312,7 +323,10 @@ impl SyncSession {
                     peer_id,
                 ) {
                     Ok(()) => {}
-                    Err(tacit_core::CoreError::BlockNotFound { .. }) => {
+                    Err(
+                        tacit_core::CoreError::BlockNotFound { .. }
+                        | tacit_core::CoreError::DocNotFound(_),
+                    ) => {
                         tracing::warn!(
                             peer = %peer_id, doc = %frame.doc_id, block = %bid,
                             "block 不存在，跳过 delta（等待 Meta-Document 同步后自动拉取）"
@@ -503,10 +517,23 @@ impl SyncSession {
                 ) {
                     return Err(e);
                 }
-                tracing::warn!(
-                    peer = %peer_id, doc = %doc_id, error = %e,
-                    "导出 delta/snapshot 失败，忽略该 NeedRanges 请求"
-                );
+                // 本地没有对端询问的文档/block 是常态（网状拓扑中各设备进度不同），
+                // 不是错误。
+                if matches!(
+                    e,
+                    tacit_core::CoreError::BlockNotFound { .. }
+                        | tacit_core::CoreError::DocNotFound(_)
+                ) {
+                    tracing::debug!(
+                        peer = %peer_id, doc = %doc_id, error = %e,
+                        "本地没有被请求的数据，忽略该 NeedRanges 请求"
+                    );
+                } else {
+                    tracing::warn!(
+                        peer = %peer_id, doc = %doc_id, error = %e,
+                        "导出 delta/snapshot 失败，忽略该 NeedRanges 请求"
+                    );
+                }
                 return Ok(());
             }
         };

@@ -19,6 +19,10 @@ use crate::converter::{frontiers_to_frontier, LoroExport};
 
 /// 根容器名。
 const META_LIST: &str = "blocks";
+/// 文档级元信息（root map）。
+const DOC_INFO: &str = "doc_info";
+/// 文档 kind 的最大长度（字节），远端写入超长值时视为缺失。
+const MAX_DOC_KIND_LEN: usize = 64;
 
 /// Meta-Document：管理文档的 block 结构。
 pub struct MetaDoc {
@@ -104,6 +108,30 @@ impl MetaDoc {
     /// 提交事务。
     pub fn commit(&self) {
         self.doc.commit();
+    }
+
+    /// 记录文档 kind（创建文档时写入，随 MetaDoc 同步给其他设备）。
+    ///
+    /// 这同时保证新建的空文档也至少有一个 op，从而拥有非空 frontier 能被同步。
+    pub fn set_doc_kind(&self, kind: &str) -> CoreResult<()> {
+        self.doc
+            .get_map(DOC_INFO)
+            .insert("kind", kind)
+            .map_err(|e| CoreError::Crdt(format!("MetaDoc 写入 kind 失败: {e}")))?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// 读取文档 kind（远端同步来的文档用它恢复本地文档记录）。
+    pub fn doc_kind(&self) -> Option<String> {
+        match self.doc.get_map(DOC_INFO).get("kind") {
+            Some(ValueOrContainer::Value(LoroValue::String(s)))
+                if s.as_str().len() <= MAX_DOC_KIND_LEN =>
+            {
+                Some(s.as_str().to_string())
+            }
+            _ => None,
+        }
     }
 
     /// 在末尾追加一个 block 元信息。
@@ -299,11 +327,13 @@ impl MetaDoc {
     /// 导入远端 delta 或 snapshot。
     pub fn import(&self, bytes: &[u8]) -> CoreResult<ImportResult> {
         let old = self.frontier()?;
-        self.doc
+        let status = self
+            .doc
             .import(bytes)
             .map_err(|e| CoreError::Crdt(format!("MetaDoc 导入失败: {e}")))?;
         let new_frontier = self.frontier()?;
         let changed = new_frontier != old;
+        let missing_deps = status.pending.is_some();
         // 远端操作可能改变 list 结构，索引失效
         if changed {
             self.invalidate_index();
@@ -311,6 +341,7 @@ impl MetaDoc {
         Ok(ImportResult {
             new_frontier,
             changed,
+            missing_deps,
         })
     }
 }
@@ -362,5 +393,16 @@ mod tests {
         let blocks = b.list_active_blocks().unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].block_id, BlockId::new("b1"));
+    }
+
+    #[test]
+    fn doc_kind_roundtrips_through_sync() {
+        let a = MetaDoc::new(DocId::new("d1"), &pid(1)).unwrap();
+        assert_eq!(a.doc_kind(), None);
+        a.set_doc_kind("note").unwrap();
+        assert!(!a.frontier().unwrap().is_empty(), "kind 写入必须产生 op");
+        let b = MetaDoc::new(DocId::new("d1"), &pid(2)).unwrap();
+        b.import(&a.export_snapshot().unwrap()).unwrap();
+        assert_eq!(b.doc_kind().as_deref(), Some("note"));
     }
 }

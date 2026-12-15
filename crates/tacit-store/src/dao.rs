@@ -977,14 +977,26 @@ pub fn update_transport_ema(
 
 // ===== 设备身份持久化（#4）=====
 
-/// 设备身份记录（对应 `device_identity` 表）。
-///
-/// 包含高敏感私钥，使用 `Zeroizing` 包装以在 drop 时自动擦除内存。
-/// 私钥为固定 32 字节，使用 `Zeroizing<[u8; 32]>` 而非 `Zeroizing<Vec<u8>>`
-/// 以避免堆分配器在 realloc 时残留副本，确保栈分配 + 可靠擦除。
-pub struct DeviceIdentityRecord {
+/// 明文私钥（仅在显式选择 `InsecurePlaintextDatabase` 或旧版数据库迁移前存在）。
+pub struct PlaintextIdentityKeys {
     pub signing_key: zeroize::Zeroizing<[u8; 32]>,
     pub static_private: zeroize::Zeroizing<[u8; 32]>,
+}
+
+/// 设备身份记录（对应 `device_identity` 表，单行）。
+///
+/// 两种互斥形态：
+/// - **安全存储**：`secret_ref = Some(..)`，`plaintext = None`。私钥位于平台
+///   安全存储（Keychain / Credential Manager / Secret Service / 宿主注入的
+///   Keystore），数据库只保存公钥信息与密钥引用名。
+/// - **明文（不安全）**：`secret_ref = None`，`plaintext = Some(..)`。仅当宿主
+///   显式选择不安全模式，或是 0.1.x 旧库尚未迁移时出现。
+pub struct DeviceIdentityRecord {
+    /// Ed25519 公钥（0.1.x 旧库为 `None`，可由明文私钥推导）。
+    pub verifying_key: Option<[u8; 32]>,
+    pub plaintext: Option<PlaintextIdentityKeys>,
+    /// 私钥在安全存储中的键名。
+    pub secret_ref: Option<String>,
     pub static_public: Vec<u8>,
     pub binding_proof: Vec<u8>,
     pub created_at: SystemTime,
@@ -994,19 +1006,29 @@ pub struct DeviceIdentityRecord {
 ///
 /// 使用 `INSERT` 而非 `INSERT OR REPLACE`——如果 `id='default'` 行已存在，
 /// SQLite PRIMARY KEY 约束会返回错误，从数据库层面防止静默覆盖。
-/// 调用方应先调用 `load_device_identity` 检查是否已有身份。
 pub fn save_device_identity(conn: &Connection, rec: &DeviceIdentityRecord) -> CoreResult<()> {
+    if rec.plaintext.is_some() == rec.secret_ref.is_some() {
+        return Err(CoreError::Store(
+            "device_identity 必须且只能处于明文或安全存储两种形态之一".into(),
+        ));
+    }
     let now = rec
         .created_at
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0);
+    let (sk, sp): (Option<&[u8]>, Option<&[u8]>) = match &rec.plaintext {
+        Some(p) => (Some(&p.signing_key[..]), Some(&p.static_private[..])),
+        None => (None, None),
+    };
     conn.execute(
-        "INSERT INTO device_identity (id, signing_key, static_private, static_public, binding_proof, created_at)
-         VALUES ('default', ?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO device_identity (id, verifying_key, signing_key, static_private, secret_ref, static_public, binding_proof, created_at)
+         VALUES ('default', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
-            &rec.signing_key[..],
-            &rec.static_private[..],
+            rec.verifying_key.as_ref().map(|k| &k[..]),
+            sk,
+            sp,
+            rec.secret_ref,
             rec.static_public,
             rec.binding_proof,
             now
@@ -1016,81 +1038,117 @@ pub fn save_device_identity(conn: &Connection, rec: &DeviceIdentityRecord) -> Co
     Ok(())
 }
 
+/// 把明文身份行原子地切换为安全存储形态：写入 `secret_ref`/`verifying_key`，
+/// 并把两列私钥置 NULL。
+///
+/// 调用前必须已确认私钥成功写入安全存储并读回校验。为降低残留风险，本函数会
+/// 临时开启 `secure_delete`（覆盖被释放页）并在提交后截断 WAL。数据库文件以外
+/// 的残留（文件系统快照、SSD 磨损均衡、备份）无法在应用层消除，见 SECURITY.md。
+pub fn scrub_plaintext_identity(
+    conn: &Connection,
+    secret_ref: &str,
+    verifying_key: &[u8; 32],
+) -> CoreResult<()> {
+    conn.execute_batch("PRAGMA secure_delete=ON;")
+        .map_err(store_err)?;
+    let changed = conn
+        .execute(
+            "UPDATE device_identity
+                SET secret_ref = ?1, verifying_key = ?2, signing_key = NULL, static_private = NULL
+              WHERE id = 'default' AND signing_key IS NOT NULL",
+            params![secret_ref, &verifying_key[..]],
+        )
+        .map_err(store_err)?;
+    // 尽力而为：内存数据库没有 WAL，checkpoint 失败不影响正确性。
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    if changed != 1 {
+        return Err(CoreError::Store(
+            "迁移身份失败：未找到待迁移的明文身份行".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 删除设备身份行（重置设备身份时使用）。
+pub fn delete_device_identity(conn: &Connection) -> CoreResult<()> {
+    conn.execute_batch("PRAGMA secure_delete=ON;")
+        .map_err(store_err)?;
+    conn.execute("DELETE FROM device_identity WHERE id = 'default'", [])
+        .map_err(store_err)?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    Ok(())
+}
+
+fn blob_32(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+    let value = row.get_ref(idx)?;
+    if matches!(value, rusqlite::types::ValueRef::Null) {
+        return Ok(None);
+    }
+    let blob = value.as_blob().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Blob, Box::new(e))
+    })?;
+    if blob.len() != 32 {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Blob,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("列 {idx} 长度不为 32 字节"),
+            )),
+        ));
+    }
+    // 直接拷贝到 Zeroizing 栈数组，避免中间 Vec 残留私钥。
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(blob);
+    Ok(Some(out))
+}
+
 /// 加载设备身份。
 pub fn load_device_identity(conn: &Connection) -> CoreResult<Option<DeviceIdentityRecord>> {
-    let row = conn
-        .query_row(
-            "SELECT signing_key, static_private, static_public, binding_proof, created_at
-             FROM device_identity WHERE id = 'default'",
-            [],
-            |row| {
-                // #17: 使用 get_ref + as_blob 直接读取引用，拷贝到栈分配的 Zeroizing<[u8; 32]>。
-                // 避免堆分配 Vec<u8>——即使后续列读取失败，私钥也仅在栈上，drop 时可靠擦除。
-                let signing_key_blob = row.get_ref(0)?.as_blob().map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Blob,
-                        Box::new(e),
-                    )
-                })?;
-                let static_private_blob = row.get_ref(1)?.as_blob().map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        rusqlite::types::Type::Blob,
-                        Box::new(e),
-                    )
-                })?;
-                if signing_key_blob.len() != 32 {
-                    return Err(rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Blob,
-                        Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "signing_key 长度不为 32 字节",
-                        )),
-                    ));
-                }
-                if static_private_blob.len() != 32 {
-                    return Err(rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        rusqlite::types::Type::Blob,
-                        Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "static_private 长度不为 32 字节",
-                        )),
-                    ));
-                }
-                let mut signing_key = zeroize::Zeroizing::new([0u8; 32]);
-                signing_key.copy_from_slice(signing_key_blob);
-                let mut static_private = zeroize::Zeroizing::new([0u8; 32]);
-                static_private.copy_from_slice(static_private_blob);
-                let static_public: Vec<u8> = row.get(2)?;
-                let binding_proof: Vec<u8> = row.get(3)?;
-                let created_at_ms: i64 = row.get(4)?;
-                Ok((
+    conn.query_row(
+        "SELECT verifying_key, signing_key, static_private, secret_ref, static_public, binding_proof, created_at
+         FROM device_identity WHERE id = 'default'",
+        [],
+        |row| {
+            let verifying_key = blob_32(row, 0)?.map(|k| *k);
+            let signing_key = blob_32(row, 1)?;
+            let static_private = blob_32(row, 2)?;
+            let plaintext = match (signing_key, static_private) {
+                (Some(signing_key), Some(static_private)) => Some(PlaintextIdentityKeys {
                     signing_key,
                     static_private,
-                    static_public,
-                    binding_proof,
-                    created_at_ms,
-                ))
-            },
-        )
-        .optional()
-        .map_err(store_err)?;
-
-    match row {
-        Some((signing_key, static_private, static_public, binding_proof, created_at_ms)) => {
-            Ok(Some(DeviceIdentityRecord {
-                signing_key,
-                static_private,
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Blob,
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "device_identity 私钥列只存在一半，数据库已损坏",
+                        )),
+                    ))
+                }
+            };
+            let secret_ref: Option<String> = row.get(3)?;
+            let static_public: Vec<u8> = row.get(4)?;
+            let binding_proof: Vec<u8> = row.get(5)?;
+            let created_at_ms: i64 = row.get(6)?;
+            Ok(DeviceIdentityRecord {
+                verifying_key,
+                plaintext,
+                secret_ref,
                 static_public,
                 binding_proof,
                 created_at: from_millis(created_at_ms),
-            }))
-        }
-        None => Ok(None),
-    }
+            })
+        },
+    )
+    .optional()
+    .map_err(store_err)
 }
 
 // ===== 辅助 =====

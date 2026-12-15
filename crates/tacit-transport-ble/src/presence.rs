@@ -77,19 +77,18 @@ pub fn encode_presence_payload(hint: &PresenceHint) -> CoreResult<Vec<u8>> {
     if hint.endpoint.is_some() {
         ext_flags |= EXT_FLAG_HAS_ENDPOINT;
     }
-    let mut is_ipv4 = false;
-    if let Some(ep) = &hint.endpoint {
-        if ep.host.parse::<Ipv4Addr>().is_ok() {
-            ext_flags |= EXT_FLAG_IS_IPV4;
-            is_ipv4 = true;
-        }
+    let ipv4 = hint
+        .endpoint
+        .as_ref()
+        .and_then(|ep| ep.host.parse::<Ipv4Addr>().ok());
+    if ipv4.is_some() {
+        ext_flags |= EXT_FLAG_IS_IPV4;
     }
     buf.push(ext_flags);
 
     if let Some(ep) = &hint.endpoint {
         buf.extend_from_slice(&ep.port.to_be_bytes());
-        if is_ipv4 {
-            let ipv4: Ipv4Addr = ep.host.parse().unwrap();
+        if let Some(ipv4) = ipv4 {
             buf.extend_from_slice(&ipv4.octets());
         }
     }
@@ -118,15 +117,21 @@ pub fn decode_presence_payload(
         )));
     }
 
-    let frame = DiscoveryFrame::decode(payload)
-        .map_err(|e: FrameError| taci_core_frame_error_to_core(&e))?;
+    // DiscoveryFrame 固定 19 字节，其后是 presence 扩展字段；严格解码只交给它前 19 字节。
+    let base = payload
+        .get(..EXT_FLAGS_OFFSET)
+        .ok_or_else(|| tacit_core::CoreError::Deserialize("presence payload 过短".into()))?;
+    let frame =
+        DiscoveryFrame::decode(base).map_err(|e: FrameError| taci_core_frame_error_to_core(&e))?;
 
     // 还原 group_id / device_id（hash 的 hex，用于匹配，不可逆推原始值）
     let group_id = hex::encode(frame.group_id);
     let device_id = hex::encode(frame.device_id);
 
     // 解析 endpoint 扩展
-    let ext_flags = payload[EXT_FLAGS_OFFSET];
+    let ext_flags = *payload.get(EXT_FLAGS_OFFSET).ok_or_else(|| {
+        tacit_core::CoreError::Deserialize("presence payload 缺少扩展标志".into())
+    })?;
     let has_endpoint = ext_flags & EXT_FLAG_HAS_ENDPOINT != 0;
     let is_ipv4 = ext_flags & EXT_FLAG_IS_IPV4 != 0;
 
@@ -186,6 +191,7 @@ fn taci_core_frame_error_to_core(e: &FrameError) -> tacit_core::CoreError {
         }
         FrameError::Serialize(msg) => CoreError::Deserialize(format!("帧序列化失败: {msg}")),
         FrameError::Deserialize(msg) => CoreError::Deserialize(format!("帧反序列化失败: {msg}")),
+        FrameError::TrailingBytes(n) => CoreError::Deserialize(format!("帧尾部多余 {n} 字节")),
     }
 }
 
@@ -220,7 +226,7 @@ mod tests {
         // 前 2 字节是 magic
         assert_eq!(&payload[0..2], &[0x54, 0x43]);
         // version
-        assert_eq!(payload[2], 1);
+        assert_eq!(payload[2], tacit_core::frame::PROTOCOL_VERSION);
         // ext_flags: has_endpoint | is_ipv4 = 0b11
         assert_eq!(payload[19], 0b0000_0011);
     }

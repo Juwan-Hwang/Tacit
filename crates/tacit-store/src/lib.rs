@@ -19,4 +19,4 @@ pub use dao::{
     upsert_doc, upsert_peer, upsert_transport_stats, BlockSyncStateRecord, CheckpointRecord,
     DocRecord, SyncLogRecord, TransportStatsRecord,
 };
-pub use store::{Store, TxnExecutor};
+pub use store::{ConnGuard, Store, TxnExecutor};

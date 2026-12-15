@@ -1,0 +1,52 @@
+[package]
+name = "tacit-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tacit-core = { path = "../crates/tacit-core" }
+tacit-crypto = { path = "../crates/tacit-crypto", default-features = false }
+tacit-transport = { path = "../crates/tacit-transport" }
+tacit-transport-quic = { path = "../crates/tacit-transport-quic" }
+tacit-transport-relay = { path = "../crates/tacit-transport-relay" }
+
+# Keep the fuzz crate out of the main workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "frame_decode"
+path = "fuzz_targets/frame_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_protocol_decode"
+path = "fuzz_targets/relay_protocol_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_e2e_incoming"
+path = "fuzz_targets/relay_e2e_incoming.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pairing_decode"
+path = "fuzz_targets/pairing_decode.rs"
+test = false
+doc = false
+bench = false

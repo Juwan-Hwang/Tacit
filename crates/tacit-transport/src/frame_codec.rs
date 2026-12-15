@@ -23,7 +23,7 @@ pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 pub fn encode_control(msg: &CMsg, session_id: u64) -> Result<Vec<u8>, FrameError> {
     let (ctrl_type, payload) = control_msg_to_tlv(msg)?;
     let frame = ControlFrame::new(ctrl_type, session_id, payload);
-    Ok(frame.encode())
+    frame.encode()
 }
 
 /// 从二进制数据解码 ControlMsg。
@@ -38,6 +38,45 @@ pub fn decode_control(data: &[u8]) -> Result<(CMsg, u64), FrameError> {
     Ok((msg, frame.session_id))
 }
 
+/// 把领域模型 [`tacit_core::DataFrame`] 编码为线上帧（各传输共用）。
+pub fn encode_data_frame(frame: &tacit_core::DataFrame) -> Result<Vec<u8>, FrameError> {
+    encode_data(
+        &frame.doc_id,
+        &frame.actor_id,
+        frame.seq,
+        frame.kind,
+        &frame.payload,
+        tacit_core::BatchFlag::Single,
+        [0u8; 8],
+    )
+}
+
+/// 把一条经过认证的入站帧解码为 [`crate::TransportEvent`]（各传输共用）。
+///
+/// `peer` 必须是传输层**认证出的**对端身份：Data 帧中对端自述的 `actor_id`
+/// 不可信，会被覆盖为 `peer`。无法解码返回错误。
+pub fn decode_authenticated_frame(
+    peer: &PeerId,
+    buf: &[u8],
+) -> Result<crate::TransportEvent, FrameError> {
+    if buf.len() > MAX_FRAME_SIZE {
+        return Err(FrameError::FrameTooLarge(buf.len()));
+    }
+    if let Ok(wire) = decode_data(buf) {
+        let mut frame = wire.to_data_frame();
+        frame.actor_id = peer.clone();
+        return Ok(crate::TransportEvent::Data {
+            peer_id: peer.clone(),
+            frame,
+        });
+    }
+    let (msg, _sid) = decode_control(buf)?;
+    Ok(crate::TransportEvent::Control {
+        peer_id: peer.clone(),
+        msg,
+    })
+}
+
 /// 将 DataFrame（领域模型）编码为 DataFrameWire 二进制格式。
 pub fn encode_data(
     doc_id: &DocId,
@@ -47,7 +86,7 @@ pub fn encode_data(
     payload: &[u8],
     batch_flag: tacit_core::BatchFlag,
     ref_id: [u8; 8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, FrameError> {
     let frame = DataFrameWire::new(
         doc_id,
         actor_id,
@@ -94,7 +133,7 @@ fn control_msg_to_tlv(msg: &CMsg) -> Result<(ControlType, Vec<u8>), FrameError> 
             let json = serialize_msg(ann)?;
             Ok((
                 ControlType::Capabilities,
-                Tlv::encode(ControlType::Capabilities as u8, &json),
+                Tlv::encode(ControlType::Capabilities as u8, &json)?,
             ))
         }
         CMsg::KnownCheckpoint {
@@ -112,21 +151,21 @@ fn control_msg_to_tlv(msg: &CMsg) -> Result<(ControlType, Vec<u8>), FrameError> 
             let bytes = serialize_msg(&json)?;
             Ok((
                 ControlType::KnownCheckpoint,
-                Tlv::encode(ControlType::KnownCheckpoint as u8, &bytes),
+                Tlv::encode(ControlType::KnownCheckpoint as u8, &bytes)?,
             ))
         }
         CMsg::AckSummary(ack) => {
             let json = serialize_msg(ack)?;
             Ok((
                 ControlType::AckSummary,
-                Tlv::encode(ControlType::AckSummary as u8, &json),
+                Tlv::encode(ControlType::AckSummary as u8, &json)?,
             ))
         }
         CMsg::NeedRanges(ranges) => {
             let json = serialize_msg(ranges)?;
             Ok((
                 ControlType::NeedRanges,
-                Tlv::encode(ControlType::NeedRanges as u8, &json),
+                Tlv::encode(ControlType::NeedRanges as u8, &json)?,
             ))
         }
         CMsg::SyncIntent { peer_id, doc_id } => {
@@ -137,42 +176,42 @@ fn control_msg_to_tlv(msg: &CMsg) -> Result<(ControlType, Vec<u8>), FrameError> 
             let bytes = serialize_msg(&json)?;
             Ok((
                 ControlType::SyncIntent,
-                Tlv::encode(ControlType::SyncIntent as u8, &bytes),
+                Tlv::encode(ControlType::SyncIntent as u8, &bytes)?,
             ))
         }
         CMsg::TransportHints(hints) => {
             let json = serialize_msg(hints)?;
             Ok((
                 ControlType::TransportHints,
-                Tlv::encode(ControlType::TransportHints as u8, &json),
+                Tlv::encode(ControlType::TransportHints as u8, &json)?,
             ))
         }
         CMsg::RelayHints(hints) => {
             let json = serialize_msg(hints)?;
             Ok((
                 ControlType::RelayHints,
-                Tlv::encode(ControlType::RelayHints as u8, &json),
+                Tlv::encode(ControlType::RelayHints as u8, &json)?,
             ))
         }
         CMsg::Introduce(intro) => {
             let json = serialize_msg(intro)?;
             Ok((
                 ControlType::Introduce,
-                Tlv::encode(ControlType::Introduce as u8, &json),
+                Tlv::encode(ControlType::Introduce as u8, &json)?,
             ))
         }
         CMsg::Revoke(revoke) => {
             let json = serialize_msg(revoke)?;
             Ok((
                 ControlType::Revoke,
-                Tlv::encode(ControlType::Revoke as u8, &json),
+                Tlv::encode(ControlType::Revoke as u8, &json)?,
             ))
         }
         CMsg::KeyRotate(rotate) => {
             let json = serialize_msg(rotate)?;
             Ok((
                 ControlType::KeyRotate,
-                Tlv::encode(ControlType::KeyRotate as u8, &json),
+                Tlv::encode(ControlType::KeyRotate as u8, &json)?,
             ))
         }
     }
@@ -191,11 +230,26 @@ fn serialize_msg<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, FrameError> 
 /// 反序列化失败时返回 `FrameError`，不静默使用默认值。
 fn tlv_to_control_msg(ctrl_type: ControlType, payload: &[u8]) -> Result<CMsg, FrameError> {
     let entries = Tlv::decode_all(payload)?;
-    let value = entries.first().map(|(_, v)| v.as_slice()).unwrap_or(&[]);
+    // 严格：控制帧必须恰好携带一个 TLV，且类型与帧头一致。
+    let value = match entries.as_slice() {
+        [(t, v)] if *t == ctrl_type as u8 => v.as_slice(),
+        [(t, _)] => {
+            return Err(FrameError::Deserialize(format!(
+                "TLV 类型 {t} 与控制帧类型 {} 不一致",
+                ctrl_type as u8
+            )))
+        }
+        other => {
+            return Err(FrameError::Deserialize(format!(
+                "控制帧必须恰好包含 1 个 TLV，实际 {}",
+                other.len()
+            )))
+        }
+    };
     match ctrl_type {
         ControlType::Capabilities => {
             let ann: PeerAnnouncement = serde_json::from_slice(value)
-                .map_err(|e| FrameError::Deserialize(format!("{e}: {value:?}")))?;
+                .map_err(|e| FrameError::Deserialize(e.to_string()))?;
             Ok(CMsg::Capabilities(ann))
         }
         ControlType::KnownCheckpoint => {
@@ -323,7 +377,8 @@ mod tests {
             b"hello",
             tacit_core::BatchFlag::Single,
             [0u8; 8],
-        );
+        )
+        .unwrap();
         let decoded = decode_data(&encoded).unwrap();
         assert_eq!(decoded.seq, 99);
         assert_eq!(decoded.payload.as_ref(), b"hello");

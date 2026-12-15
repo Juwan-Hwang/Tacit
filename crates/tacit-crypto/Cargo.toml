@@ -20,7 +20,7 @@ keyring = { version = "3", optional = true, default-features = false, features =
 keyring = { version = "3", optional = true, default-features = false, features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", optional = true, default-features = false, features = ["sync-secret-service"] }
+keyring = { version = "3", optional = true, default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 
 [dependencies]
 tacit-core.workspace = true

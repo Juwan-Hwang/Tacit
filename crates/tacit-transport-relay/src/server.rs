@@ -1,42 +1,109 @@
-//! Relay 服务端：session 管理 + 转发逻辑。
+//! Relay 服务端。
 //!
-//! - 校验 admission proof。
-//! - 映射 session_id -> peer_id。
-//! - 转发数据流。
-//! - Per-peer token bucket 速率限制。
-//! - TTL 缓存清理。
+//! - 每个客户端一条 QUIC 连接、一条双向流；第一条消息必须是 `Register`。
+//! - 准入：群组 HMAC + 设备签名 + nonce 防重放（见 [`crate::admission`]）。
+//!   路由身份 = 由注册公钥派生的 PeerId，同一设备重复注册时新连接取代旧连接。
+//! - 转发：`Incoming.from` 一律由服务端按连接的注册身份填写，客户端无法伪造。
+//! - 资源边界：并发连接数、注册超时、单条消息大小、每个 peer 的令牌桶限流、
+//!   每个 peer 的有界推送队列（满则 `Congested`，不阻塞其他 peer）。
+//! - 周期清理：过期 admission nonce、长期不活跃 peer 的令牌桶。
+//!
+//! relay 看不到同步内容：转发的数据是设备间的端到端 Noise 密文（[`crate::e2e`]）。
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use quinn::{Connection, Endpoint};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tacit_core::{CoreError, CoreResult, PeerId};
-use tracing::{debug, warn};
+use tokio::sync::{mpsc, Semaphore};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
 
-use crate::admission::verify_proof;
-use crate::protocol::{ForwardRequest, RelayMessage};
+use crate::admission::{verify_proof_with_replay, AdmissionNonceCache};
+use crate::protocol::{read_message, write_message, ForwardStatus, RelayMessage, ALPN_RELAY};
 
-/// session 条目。
-struct SessionEntry {
-    peer_id: PeerId,
-    created_at: Instant,
-    last_active: Instant,
+/// Relay 服务端配置。
+#[derive(Debug, Clone)]
+pub struct RelayServerConfig {
+    /// 监听地址。
+    pub listen_addr: SocketAddr,
+    /// 群组共享密钥（准入 HMAC）。
+    pub secret: Vec<u8>,
+    /// admission proof 有效期（秒），也是允许的时钟误差。
+    pub proof_max_age_secs: u64,
+    /// 最大并发客户端连接。
+    pub max_connections: usize,
+    /// nonce 缓存容量。
+    pub nonce_cache_capacity: usize,
+    /// 注册超时。
+    pub register_timeout: Duration,
+    /// 每个 peer 令牌桶容量（字节）。
+    pub rate_burst_bytes: f64,
+    /// 每个 peer 令牌桶补充速率（字节/秒）。
+    pub rate_bytes_per_sec: f64,
+    /// 每个 peer 推送队列长度（消息数）。
+    pub push_queue: usize,
+    /// QUIC 空闲超时（秒）。
+    pub idle_timeout_secs: u64,
+    /// QUIC keep-alive（秒）。
+    pub keep_alive_secs: u64,
+    /// 周期清理间隔。
+    pub cleanup_interval: Duration,
 }
 
-/// Per-peer token bucket 速率限制器。
-///
-/// 每个 peer 拥有独立的 token bucket，按字节数计量。
-/// 桶容量为 `burst_bytes`，以 `rate_bytes_per_sec` 的速率补充。
-/// 转发请求消耗对应字节数的 token；token 不足时拒绝转发。
+impl RelayServerConfig {
+    /// 以默认参数创建。
+    pub fn new(listen_addr: SocketAddr, secret: Vec<u8>) -> Self {
+        Self {
+            listen_addr,
+            secret,
+            proof_max_age_secs: 60,
+            max_connections: 1024,
+            nonce_cache_capacity: 100_000,
+            register_timeout: Duration::from_secs(10),
+            rate_burst_bytes: 16.0 * 1024.0 * 1024.0,
+            rate_bytes_per_sec: 2.0 * 1024.0 * 1024.0,
+            push_queue: 1024,
+            idle_timeout_secs: 60,
+            keep_alive_secs: 15,
+            cleanup_interval: Duration::from_secs(30),
+        }
+    }
+
+    fn validate(&self) -> CoreResult<()> {
+        if self.secret.len() < 16 {
+            return Err(CoreError::Config("relay secret 至少 16 字节".into()));
+        }
+        if self.max_connections == 0 || self.push_queue == 0 || self.nonce_cache_capacity == 0 {
+            return Err(CoreError::Config("relay 上限参数必须大于 0".into()));
+        }
+        if self.rate_burst_bytes < crate::protocol::MAX_FORWARD_DATA as f64
+            || self.rate_bytes_per_sec <= 0.0
+        {
+            return Err(CoreError::Config(
+                "rate_burst_bytes 至少为单条转发上限，速率必须 > 0".into(),
+            ));
+        }
+        if self.keep_alive_secs == 0 || self.keep_alive_secs >= self.idle_timeout_secs {
+            return Err(CoreError::Config(
+                "keep_alive_secs 必须 > 0 且 < idle_timeout_secs".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 令牌桶限流。
 struct TokenBucket {
-    /// 桶内当前 token 数（字节）。
     tokens: f64,
-    /// 桶容量（最大突发字节数）。
     capacity: f64,
-    /// 补充速率（字节/秒）。
     rate: f64,
-    /// 上次补充时间。
-    last_refill: Instant,
+    last: Instant,
 }
 
 impl TokenBucket {
@@ -45,21 +112,15 @@ impl TokenBucket {
             tokens: capacity,
             capacity,
             rate,
-            last_refill: Instant::now(),
+            last: Instant::now(),
         }
     }
 
-    /// 补充 token 并尝试消费 `cost` 字节。
-    ///
-    /// 返回 true 表示允许通过，false 表示限流。
     fn try_consume(&mut self, cost: f64) -> bool {
         let now = Instant::now();
-        let elapsed = now
-            .saturating_duration_since(self.last_refill)
-            .as_secs_f64();
-        self.tokens = (self.tokens + elapsed * self.rate).min(self.capacity);
-        self.last_refill = now;
-
+        let dt = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + dt * self.rate).min(self.capacity);
+        self.last = now;
         if self.tokens >= cost {
             self.tokens -= cost;
             true
@@ -69,333 +130,339 @@ impl TokenBucket {
     }
 }
 
+struct PeerConn {
+    tx: mpsc::Sender<RelayMessage>,
+    token: u64,
+    conn: Connection,
+}
+
+struct State {
+    config: RelayServerConfig,
+    nonces: AdmissionNonceCache,
+    peers: Mutex<HashMap<PeerId, PeerConn>>,
+    buckets: Mutex<HashMap<PeerId, TokenBucket>>,
+    next_token: AtomicU64,
+    slots: Arc<Semaphore>,
+    cancel: CancellationToken,
+}
+
 /// Relay 服务端。
 pub struct RelayServer {
-    /// 共享密钥（用于验证 admission proof）。
-    secret: Vec<u8>,
-    /// proof 最大有效时长。
-    proof_max_age: Duration,
-    /// session TTL。
-    session_ttl: Duration,
-    /// session_id -> session 条目。
-    sessions: Mutex<HashMap<String, SessionEntry>>,
-    /// peer_id -> session_id（用于转发路由）。
-    peer_to_session: Mutex<HashMap<PeerId, String>>,
-    /// per-peer token bucket 限流器。
-    rate_limiters: Mutex<HashMap<PeerId, TokenBucket>>,
-    /// 限流配置：桶容量（字节，默认 10 MB 突发）。
-    rate_burst_bytes: f64,
-    /// 限流配置：补充速率（字节/秒，默认 1 MB/s）。
-    rate_bytes_per_sec: f64,
+    endpoint: Endpoint,
+    state: Arc<State>,
+    cert: CertificateDer<'static>,
 }
 
 impl RelayServer {
-    /// 创建 relay 服务端。
-    pub fn new(secret: Vec<u8>) -> Self {
-        Self {
-            secret,
-            proof_max_age: Duration::from_secs(60),
-            session_ttl: Duration::from_secs(300),
-            sessions: Mutex::new(HashMap::new()),
-            peer_to_session: Mutex::new(HashMap::new()),
-            rate_limiters: Mutex::new(HashMap::new()),
-            rate_burst_bytes: 10.0 * 1024.0 * 1024.0,
-            rate_bytes_per_sec: 1024.0 * 1024.0,
-        }
+    /// 用给定证书绑定。客户端需固定（pin）该证书。
+    pub fn bind(
+        config: RelayServerConfig,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+    ) -> CoreResult<Self> {
+        config.validate()?;
+        let mut tls =
+            rustls::ServerConfig::builder_with_provider(tacit_transport_quic::tls_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|e| CoreError::Crypto(format!("relay TLS 配置失败: {e}")))?
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key)
+                .map_err(|e| CoreError::Crypto(format!("relay TLS 配置失败: {e}")))?;
+        tls.alpn_protocols = vec![ALPN_RELAY.to_vec()];
+        let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+            .map_err(|e| CoreError::Crypto(format!("relay QUIC 配置失败: {e}")))?;
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic));
+        let mut transport = tacit_transport_quic::build_transport_config(
+            config.idle_timeout_secs,
+            config.keep_alive_secs,
+        )?;
+        transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
+        transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+        server_config.transport_config(Arc::new(transport));
+        let endpoint = Endpoint::server(server_config, config.listen_addr)
+            .map_err(|e| CoreError::Transport(format!("relay 绑定失败: {e}")))?;
+        let nonce_ttl = config.proof_max_age_secs.saturating_mul(2);
+        let state = Arc::new(State {
+            nonces: AdmissionNonceCache::new(nonce_ttl, config.nonce_cache_capacity),
+            slots: Arc::new(Semaphore::new(config.max_connections)),
+            config,
+            peers: Mutex::new(HashMap::new()),
+            buckets: Mutex::new(HashMap::new()),
+            next_token: AtomicU64::new(1),
+            cancel: CancellationToken::new(),
+        });
+        Ok(Self {
+            endpoint,
+            state,
+            cert,
+        })
     }
 
-    /// 自定义速率限制参数。
-    ///
-    /// # 参数
-    /// - `burst_bytes`: 桶容量（最大突发字节数）
-    /// - `rate_bytes_per_sec`: 持续补充速率（字节/秒）
-    pub fn with_rate_limit(mut self, burst_bytes: f64, rate_bytes_per_sec: f64) -> Self {
-        self.rate_burst_bytes = burst_bytes;
-        self.rate_bytes_per_sec = rate_bytes_per_sec;
-        self
+    /// 生成临时自签证书并绑定（测试 / 局域网临时 relay）。
+    pub fn bind_ephemeral(config: RelayServerConfig) -> CoreResult<Self> {
+        let (cert, key) = tacit_transport_quic::generate_self_signed_cert()?;
+        Self::bind(config, cert, key)
     }
 
-    /// 处理注册请求。
-    ///
-    /// 返回分配的 session_id。
-    pub fn handle_register(&self, proof: &crate::AdmissionProof) -> CoreResult<String> {
-        // 验证 proof
-        verify_proof(proof, &self.secret, self.proof_max_age.as_secs())?;
-
-        let peer_id = PeerId::new(&proof.peer_id);
-        let session_id = self.generate_session_id();
-
-        // 注册 session
-        let now = Instant::now();
-        {
-            let mut sessions = self.sessions.lock();
-            sessions.insert(
-                session_id.clone(),
-                SessionEntry {
-                    peer_id: peer_id.clone(),
-                    created_at: now,
-                    last_active: now,
-                },
-            );
-        }
-        {
-            let mut p2s = self.peer_to_session.lock();
-            p2s.insert(peer_id.clone(), session_id.clone());
-        }
-        // 为 peer 初始化 token bucket（仅在首次注册时创建，重注册时保留现有 bucket 防止限流绕过）
-        {
-            let mut limiters = self.rate_limiters.lock();
-            limiters.entry(peer_id.clone()).or_insert_with(|| {
-                TokenBucket::new(self.rate_burst_bytes, self.rate_bytes_per_sec)
-            });
-        }
-
-        debug!(peer_id = %proof.peer_id, session_id = %session_id, "注册成功");
-        Ok(session_id)
+    /// 服务端证书（客户端用它做证书固定）。
+    pub fn certificate(&self) -> CertificateDer<'static> {
+        self.cert.clone()
     }
 
-    /// 处理转发请求。
-    ///
-    /// 返回要推送给目标客户端的消息。
-    pub fn handle_forward(&self, req: &ForwardRequest) -> CoreResult<RelayMessage> {
-        // 验证 session
-        let from_peer_id = {
-            let sessions = self.sessions.lock();
-            let entry = sessions
-                .get(&req.session_id)
-                .ok_or_else(|| CoreError::Transport("session 不存在".into()))?;
-            entry.peer_id.clone()
-        };
-
-        // 更新活跃时间
-        {
-            let mut sessions = self.sessions.lock();
-            if let Some(entry) = sessions.get_mut(&req.session_id) {
-                entry.last_active = Instant::now();
-            }
-        }
-
-        // 速率限制检查
-        let cost = req.data.len() as f64;
-        let allowed = {
-            let mut limiters = self.rate_limiters.lock();
-            let bucket = limiters.entry(from_peer_id.clone()).or_insert_with(|| {
-                TokenBucket::new(self.rate_burst_bytes, self.rate_bytes_per_sec)
-            });
-            bucket.try_consume(cost)
-        };
-        if !allowed {
-            warn!(peer = %from_peer_id, bytes = req.data.len(), "relay 转发被限流");
-            return Ok(RelayMessage::ForwardFailed {
-                reason: "rate limited".into(),
-            });
-        }
-
-        // 查找目标 peer 的 session
-        let target_session = {
-            let p2s = self.peer_to_session.lock();
-            p2s.get(&PeerId::new(&req.target_peer_id)).cloned()
-        };
-
-        match target_session {
-            Some(_target_session) => {
-                // 目标在线，返回 Incoming 消息（由传输层推送给目标）
-                debug!(
-                    from = %from_peer_id,
-                    to = %req.target_peer_id,
-                    bytes = req.data.len(),
-                    "转发数据"
-                );
-                Ok(RelayMessage::Incoming {
-                    from_peer_id: from_peer_id.as_str().to_string(),
-                    data: req.data.clone(),
-                })
-            }
-            None => {
-                warn!(target = %req.target_peer_id, "目标 peer 不在线");
-                Ok(RelayMessage::ForwardFailed {
-                    reason: "目标 peer 不在线".into(),
-                })
-            }
-        }
+    /// 本地监听地址。
+    pub fn local_addr(&self) -> CoreResult<SocketAddr> {
+        self.endpoint
+            .local_addr()
+            .map_err(|e| CoreError::Transport(format!("获取本地地址失败: {e}")))
     }
 
-    /// 清理过期 session。
-    pub fn cleanup_expired(&self) {
-        let now = Instant::now();
-        let mut sessions = self.sessions.lock();
-        let mut p2s = self.peer_to_session.lock();
-
-        let expired: Vec<String> = sessions
-            .iter()
-            .filter(|(_, entry)| now.duration_since(entry.last_active) > self.session_ttl)
-            .map(|(sid, _)| sid.clone())
-            .collect();
-
-        for sid in expired {
-            if let Some(entry) = sessions.remove(&sid) {
-                // 仅当 p2s 仍映射到此过期 sid 时才清理，避免误删已重注册的新 session
-                if p2s.get(&entry.peer_id) == Some(&sid) {
-                    p2s.remove(&entry.peer_id);
-                    let mut limiters = self.rate_limiters.lock();
-                    limiters.remove(&entry.peer_id);
-                }
-                debug!(session_id = %sid, "清理过期 session");
-            }
-        }
-    }
-
-    /// 获取在线 peer 数。
+    /// 当前在线（已注册）peer 数。
     pub fn online_count(&self) -> usize {
-        self.sessions.lock().len()
+        self.state.peers.lock().len()
     }
 
-    /// 根据 session_id 查询对应的 peer_id。
-    ///
-    /// 用于网络传输层在收到 Forward 请求时验证发送方身份。
-    pub fn get_session_peer(&self, session_id: &str) -> Option<PeerId> {
-        self.sessions
-            .lock()
-            .get(session_id)
-            .map(|e| e.peer_id.clone())
+    /// 当前 admission nonce 缓存条目数（监控用）。
+    pub fn nonce_cache_len(&self) -> usize {
+        self.state.nonces.len()
     }
 
-    /// 获取 session 的存活时长（从创建到现在）。
-    ///
-    /// 用于监控和诊断：长时间存活的 session 可能需要关注。
-    pub fn session_age(&self, session_id: &str) -> Option<Duration> {
-        self.sessions
-            .lock()
-            .get(session_id)
-            .map(|e| Instant::now().duration_since(e.created_at))
+    /// 运行接受循环直到 [`close`](Self::close)。
+    pub async fn run(&self) {
+        let cleanup = tokio::spawn(cleanup_loop(self.state.clone()));
+        loop {
+            let incoming = tokio::select! {
+                _ = self.state.cancel.cancelled() => break,
+                i = self.endpoint.accept() => i,
+            };
+            let Some(incoming) = incoming else { break };
+            let Ok(permit) = self.state.slots.clone().try_acquire_owned() else {
+                warn!("relay 连接数已达上限，拒绝新连接");
+                incoming.refuse();
+                continue;
+            };
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                match incoming.await {
+                    Ok(conn) => handle_connection(state, conn).await,
+                    Err(e) => debug!(error = %e, "relay 客户端握手失败"),
+                }
+            });
+        }
+        cleanup.abort();
+        debug!("relay 接受循环退出");
     }
 
-    /// 生成不可预测的 session_id。
-    ///
-    /// 使用 UUID v4（CSPRNG 随机），防止攻击者猜测其他 session_id。
-    fn generate_session_id(&self) -> String {
-        format!("relay_session_{}", uuid::Uuid::new_v4())
+    /// 关闭服务端。
+    pub fn close(&self) {
+        self.state.cancel.cancel();
+        self.endpoint.close(0u32.into(), b"relay closing");
+        self.state.peers.lock().clear();
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::admission::generate_proof;
+impl Drop for RelayServer {
+    fn drop(&mut self) {
+        self.state.cancel.cancel();
+    }
+}
 
-    #[test]
-    fn register_and_forward() {
-        let secret = b"relay_secret".to_vec();
-        let server = RelayServer::new(secret.clone());
+async fn cleanup_loop(state: Arc<State>) {
+    let mut tick = tokio::time::interval(state.config.cleanup_interval);
+    loop {
+        tokio::select! {
+            _ = state.cancel.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        state.nonces.cleanup();
+        let online: Vec<PeerId> = state.peers.lock().keys().cloned().collect();
+        let idle = Duration::from_secs(600);
+        state
+            .buckets
+            .lock()
+            .retain(|p, b| online.contains(p) || b.last.elapsed() < idle);
+    }
+}
 
-        // 注册 peer1
-        let proof1 = generate_proof(&PeerId::new("1"), &secret).unwrap();
-        let session1 = server.handle_register(&proof1).unwrap();
+async fn handle_connection(state: Arc<State>, conn: Connection) {
+    let remote = conn.remote_address();
+    let accepted = tokio::time::timeout(state.config.register_timeout, async {
+        let (mut send, mut recv) = conn.accept_bi().await.ok()?;
+        let first = read_message(&mut recv).await.ok()??;
+        Some((send_first(&state, &mut send, first).await?, send, recv))
+    })
+    .await;
+    let Ok(Some((peer, send, recv))) = accepted else {
+        debug!(%remote, "relay 注册失败或超时");
+        conn.close(1u32.into(), b"register failed");
+        return;
+    };
+    serve_peer(state, conn, peer, send, recv).await;
+}
 
-        // 注册 peer2
-        let proof2 = generate_proof(&PeerId::new("2"), &secret).unwrap();
-        let session2 = server.handle_register(&proof2).unwrap();
+/// 处理第一条消息（必须是 Register）。成功返回注册身份。
+async fn send_first(
+    state: &State,
+    send: &mut quinn::SendStream,
+    first: RelayMessage,
+) -> Option<PeerId> {
+    let RelayMessage::Register(proof) = first else {
+        return None;
+    };
+    match verify_proof_with_replay(
+        &proof,
+        &state.config.secret,
+        state.config.proof_max_age_secs,
+        &state.nonces,
+    ) {
+        Ok(peer) => Some(peer),
+        Err(e) => {
+            warn!(error = %e, "relay 拒绝注册");
+            let _ = write_message(
+                send,
+                &RelayMessage::RegisterDenied {
+                    reason: "admission denied".into(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            None
+        }
+    }
+}
 
-        assert_eq!(server.online_count(), 2);
-
-        // peer1 转发数据给 peer2
-        let req = ForwardRequest {
-            session_id: session1,
-            target_peer_id: "2".into(),
-            data: vec![1, 2, 3],
-        };
-        let result = server.handle_forward(&req).unwrap();
-        match result {
-            RelayMessage::Incoming { from_peer_id, data } => {
-                assert_eq!(from_peer_id, "1");
-                assert_eq!(data, vec![1, 2, 3]);
+async fn serve_peer(
+    state: Arc<State>,
+    conn: Connection,
+    peer: PeerId,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+) {
+    let (tx, mut rx) = mpsc::channel::<RelayMessage>(state.config.push_queue);
+    let token = state.next_token.fetch_add(1, Ordering::Relaxed);
+    // 先把 RegisterOk 与当前在线列表放进本连接队列，再公开本连接，保证顺序。
+    let _ = tx.try_send(RelayMessage::RegisterOk);
+    let others: Vec<PeerId> = {
+        let mut peers = state.peers.lock();
+        let others: Vec<PeerId> = peers.keys().filter(|p| **p != peer).cloned().collect();
+        if let Some(old) = peers.insert(
+            peer.clone(),
+            PeerConn {
+                tx: tx.clone(),
+                token,
+                conn: conn.clone(),
+            },
+        ) {
+            debug!(peer = %peer, "同一设备重新注册，关闭旧连接");
+            old.conn.close(2u32.into(), b"superseded");
+        }
+        for p in &others {
+            if let Some(pc) = peers.get(p) {
+                let _ = pc.tx.try_send(RelayMessage::PeerOnline {
+                    peer_id: peer.clone(),
+                });
             }
-            _ => panic!("期望 Incoming"),
         }
-
-        let _ = session2;
+        others
+    };
+    for p in others {
+        let _ = tx.try_send(RelayMessage::PeerOnline { peer_id: p });
     }
+    info!(peer = %peer, "relay peer 已注册");
 
-    #[test]
-    fn forward_to_offline_fails() {
-        let secret = b"relay_secret".to_vec();
-        let server = RelayServer::new(secret.clone());
-
-        let proof = generate_proof(&PeerId::new("1"), &secret).unwrap();
-        let session = server.handle_register(&proof).unwrap();
-
-        let req = ForwardRequest {
-            session_id: session,
-            target_peer_id: "999".into(), // 不在线
-            data: vec![],
-        };
-        let result = server.handle_forward(&req).unwrap();
-        match result {
-            RelayMessage::ForwardFailed { .. } => {}
-            _ => panic!("期望 ForwardFailed"),
-        }
-    }
-
-    #[test]
-    fn invalid_session_rejected() {
-        let secret = b"relay_secret".to_vec();
-        let server = RelayServer::new(secret);
-
-        let req = ForwardRequest {
-            session_id: "fake_session".into(),
-            target_peer_id: "2".into(),
-            data: vec![],
-        };
-        assert!(server.handle_forward(&req).is_err());
-    }
-
-    #[test]
-    fn invalid_proof_rejected() {
-        let secret = b"relay_secret".to_vec();
-        let server = RelayServer::new(b"wrong_secret".to_vec());
-
-        let proof = generate_proof(&PeerId::new("1"), &secret).unwrap();
-        assert!(server.handle_register(&proof).is_err());
-    }
-
-    #[test]
-    fn rate_limit_blocks_excessive_traffic() {
-        let secret = b"relay_secret".to_vec();
-        // 桶容量 100 字节，速率 10 字节/秒
-        let server = RelayServer::new(secret.clone()).with_rate_limit(100.0, 10.0);
-
-        let proof = generate_proof(&PeerId::new("1"), &secret).unwrap();
-        let session1 = server.handle_register(&proof).unwrap();
-        let proof2 = generate_proof(&PeerId::new("2"), &secret).unwrap();
-        let session2 = server.handle_register(&proof2).unwrap();
-
-        // 发送 50 字节：应通过（桶有 100 token）
-        let req = ForwardRequest {
-            session_id: session1.clone(),
-            target_peer_id: "2".into(),
-            data: vec![0u8; 50],
-        };
-        match server.handle_forward(&req).unwrap() {
-            RelayMessage::Incoming { .. } => {}
-            other => panic!("期望 Incoming，得到 {:?}", other),
-        }
-
-        // 再发送 60 字节：应被限流（剩余 50 token < 60）
-        let req = ForwardRequest {
-            session_id: session1,
-            target_peer_id: "2".into(),
-            data: vec![0u8; 60],
-        };
-        match server.handle_forward(&req).unwrap() {
-            RelayMessage::ForwardFailed { reason } => {
-                assert!(
-                    reason.contains("rate limited"),
-                    "原因应包含 rate limited: {reason}"
-                );
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if write_message(&mut send, &msg).await.is_err() {
+                break;
             }
-            other => panic!("期望 ForwardFailed，得到 {:?}", other),
         }
+        let _ = send.finish();
+    });
 
-        let _ = session2;
+    loop {
+        let msg = tokio::select! {
+            _ = state.cancel.cancelled() => break,
+            m = read_message(&mut recv) => m,
+        };
+        match msg {
+            Ok(Some(RelayMessage::Forward { id, target, data })) => {
+                let status = route(&state, &peer, &target, data);
+                if tx
+                    .send(RelayMessage::ForwardResult { id, status })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(Some(RelayMessage::Ping(n))) => {
+                if tx.send(RelayMessage::Pong(n)).await.is_err() {
+                    break;
+                }
+            }
+            Ok(Some(other)) => {
+                debug!(peer = %peer, msg = ?std::mem::discriminant(&other), "relay 收到非法消息，断开");
+                conn.close(1u32.into(), b"protocol violation");
+                break;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                debug!(peer = %peer, error = %e, "relay 读取失败");
+                conn.close(1u32.into(), b"protocol error");
+                break;
+            }
+        }
+    }
+    drop(tx);
+    writer.abort();
+    let removed = {
+        let mut peers = state.peers.lock();
+        if peers.get(&peer).is_some_and(|pc| pc.token == token) {
+            peers.remove(&peer);
+            for pc in peers.values() {
+                let _ = pc.tx.try_send(RelayMessage::PeerOffline {
+                    peer_id: peer.clone(),
+                });
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if removed {
+        info!(peer = %peer, "relay peer 已下线");
+    }
+}
+
+fn route(state: &State, from: &PeerId, target: &PeerId, data: Vec<u8>) -> ForwardStatus {
+    if from == target {
+        return ForwardStatus::Rejected;
+    }
+    let allowed = {
+        let mut buckets = state.buckets.lock();
+        buckets
+            .entry(from.clone())
+            .or_insert_with(|| {
+                TokenBucket::new(
+                    state.config.rate_burst_bytes,
+                    state.config.rate_bytes_per_sec,
+                )
+            })
+            .try_consume(data.len().max(1) as f64)
+    };
+    if !allowed {
+        return ForwardStatus::RateLimited;
+    }
+    let peers = state.peers.lock();
+    let Some(pc) = peers.get(target) else {
+        return ForwardStatus::Offline;
+    };
+    match pc.tx.try_send(RelayMessage::Incoming {
+        from: from.clone(),
+        data,
+    }) {
+        Ok(()) => ForwardStatus::Ok,
+        Err(mpsc::error::TrySendError::Full(_)) => ForwardStatus::Congested,
+        Err(mpsc::error::TrySendError::Closed(_)) => ForwardStatus::Offline,
     }
 }

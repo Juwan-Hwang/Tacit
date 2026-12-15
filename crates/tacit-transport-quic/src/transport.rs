@@ -1,8 +1,31 @@
-//! QuicTransport：QUIC 传输实现。
+//! QuicTransport：经过设备双向认证的 QUIC 传输。
 //!
-//! 实现 [`tacit_transport::SyncTransport`] trait。
-//! 管理 endpoint、peer 连接池、health check。
-//! network path 变化时主动断开并 fast-resume。
+//! # 连接模型
+//!
+//! - 每个节点只有一个 QUIC endpoint（一个 UDP socket），同时用于监听与拨号。
+//!   因此对端看到的源地址就是本端的监听地址，可直接用于回拨。
+//! - 连接建立后先在第一条双向流上做 Noise_XX 认证（见 [`crate::auth`]），
+//!   **认证通过前不读取任何数据流**，也不上报 `PeerOnline`。
+//! - 同一对设备同时互相拨号时会出现两条连接；双方按确定性规则
+//!   （保留 PeerId 较小一方发起的连接）收敛到同一条，另一条以
+//!   [`CLOSE_DUPLICATE`] 关闭。
+//! - 每个帧占用一条单向流：`u32 BE 长度 || frame`，帧为
+//!   [`tacit_transport::frame_codec`] 定义的 Data/Control 帧。
+//!
+//! # 资源边界（入站方向，均在认证之后生效）
+//!
+//! | 资源 | 上限 |
+//! |------|------|
+//! | 并发入站连接（含握手中） | `max_concurrent_inbound` |
+//! | 未验证源地址 | 一律先发 QUIC Retry（防伪造源地址放大） |
+//! | 认证握手时长 | `auth_timeout` |
+//! | 单连接并发单向流 | `max_concurrent_streams` |
+//! | 单帧大小 | [`tacit_transport::MAX_FRAME_SIZE`] |
+//! | 全部在途入站帧字节 | `inbound_buffer_bytes`（字节级信号量，处理完才归还） |
+//! | 单帧读取时长 | `stream_op_timeout_secs` |
+//!
+//! 入站事件经有界通道交给上层；上层处理慢时，读取任务在 `send().await` 处阻塞，
+//! QUIC 流控随之反压对端，内存不会无界增长。
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -10,511 +33,653 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use quinn::{Connection, Endpoint};
-use sha2::{Digest, Sha256};
 use tacit_core::{CoreError, CoreResult, DataFrame, NetworkType, PeerId, Priority};
+use tacit_crypto::DeviceIdentity;
 use tacit_transport::{
     encode_control, encode_data, ControlMsg, PathPreference, SyncTransport, TransportEvent,
+    MAX_FRAME_SIZE,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::config::{
-    generate_self_signed_cert, make_client_config, make_server_config, make_transport_config,
+use crate::auth::{
+    authenticate_inbound, authenticate_outbound, LocalAuth, PeerAuthorizer, CLOSE_DUPLICATE,
+    CLOSE_NORMAL, CLOSE_PROTOCOL, CLOSE_SHUTDOWN, CLOSE_UNAUTHORIZED,
 };
-
-/// 接收数据回调类型。
-type DataHandler = Arc<RwLock<Option<Box<dyn Fn(TransportEvent) + Send + Sync>>>>;
+use crate::config::{build_transport_config, make_peer_client_config, make_peer_server_config};
 
 /// QuicTransport 配置。
 #[derive(Debug, Clone)]
 pub struct QuicTransportConfig {
-    /// 监听地址。
+    /// 监听地址（`0.0.0.0:0` 表示任意地址、随机端口）。
     pub listen_addr: SocketAddr,
-    /// 是否作为 server（监听）。
-    pub is_server: bool,
-    /// 连接超时（秒）。
+    /// 群组标识：写入 Noise prologue，不同群组的设备无法互相认证。
+    pub group_id: String,
+    /// 连接（含 QUIC 握手）超时（秒）。
     pub connect_timeout_secs: u64,
-    /// 空闲超时（秒），传入 Quinn TransportConfig。
+    /// 设备认证握手超时（秒）。
+    pub auth_timeout_secs: u64,
+    /// 空闲超时（秒）。
     pub idle_timeout_secs: u64,
-    /// keep-alive 探测间隔（秒），传入 Quinn TransportConfig。
+    /// keep-alive 间隔（秒），必须小于 `idle_timeout_secs`。
     pub keep_alive_interval_secs: u64,
-    /// 单个 stream 操作（open_uni/write_all/read_exact）超时（秒）。
+    /// 单个流操作（打开/读/写）超时（秒）。
     pub stream_op_timeout_secs: u64,
-    /// 最大并发入站连接数。
-    pub max_concurrent_inbound: u64,
+    /// 最大并发入站连接（含尚在认证中的连接）。
+    pub max_concurrent_inbound: usize,
+    /// 每条连接允许对端并发打开的单向流数。
+    pub max_concurrent_streams: u32,
+    /// 所有连接在途入站帧的总字节上限。
+    pub inbound_buffer_bytes: usize,
+    /// 入站事件通道容量。
+    pub event_queue_capacity: usize,
 }
 
 impl Default for QuicTransportConfig {
     fn default() -> Self {
         Self {
-            listen_addr: "0.0.0.0:0".parse().unwrap(),
-            is_server: false,
+            listen_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            group_id: "tacit-default".to_string(),
             connect_timeout_secs: 5,
+            auth_timeout_secs: 10,
             idle_timeout_secs: 30,
-            keep_alive_interval_secs: 15,
+            keep_alive_interval_secs: 10,
             stream_op_timeout_secs: 30,
             max_concurrent_inbound: 64,
+            max_concurrent_streams: 32,
+            inbound_buffer_bytes: 64 * 1024 * 1024,
+            event_queue_capacity: 256,
         }
     }
 }
 
-/// QUIC 传输实现。
-pub struct QuicTransport {
+impl QuicTransportConfig {
+    fn validate(&self) -> CoreResult<()> {
+        if self.keep_alive_interval_secs == 0
+            || self.keep_alive_interval_secs >= self.idle_timeout_secs
+        {
+            return Err(CoreError::Config(
+                "keep_alive_interval_secs 必须大于 0 且小于 idle_timeout_secs".into(),
+            ));
+        }
+        if self.inbound_buffer_bytes < MAX_FRAME_SIZE {
+            return Err(CoreError::Config(format!(
+                "inbound_buffer_bytes 至少为单帧上限 {MAX_FRAME_SIZE}"
+            )));
+        }
+        if self.max_concurrent_inbound == 0
+            || self.max_concurrent_streams == 0
+            || self.event_queue_capacity == 0
+        {
+            return Err(CoreError::Config("并发/队列上限必须大于 0".into()));
+        }
+        if self.group_id.is_empty() || self.group_id.len() > 128 {
+            return Err(CoreError::Config("group_id 长度必须在 1..=128".into()));
+        }
+        Ok(())
+    }
+}
+
+/// 上报给上层的入站事件。
+///
+/// 持有该帧占用的入站缓冲额度；**处理完毕后 drop**，额度才会归还。
+#[derive(Debug)]
+pub struct InboundEvent {
+    /// 传输事件。
+    pub event: TransportEvent,
+    _budget: Option<OwnedSemaphorePermit>,
+}
+
+impl InboundEvent {
+    fn control(event: TransportEvent) -> Self {
+        Self {
+            event,
+            _budget: None,
+        }
+    }
+}
+
+/// 重复连接被关闭前的宽限期，让已经在途的帧有机会送达。
+const DUPLICATE_GRACE: Duration = Duration::from_secs(2);
+
+struct ConnEntry {
+    conn: Connection,
+    /// 本端是否为拨号方。
+    we_dialed: bool,
+}
+
+struct Inner {
     endpoint: Endpoint,
-    /// peer -> 连接
-    connections: Arc<Mutex<HashMap<PeerId, Connection>>>,
-    /// peer -> 远端地址
-    peer_addrs: Arc<Mutex<HashMap<PeerId, SocketAddr>>>,
-    /// 远端地址 -> peer_id（反向映射，用于入站连接识别 peer 身份）
-    addr_to_peer: Arc<Mutex<HashMap<SocketAddr, PeerId>>>,
-    /// peer -> Noise 会话 ID（握手完成后由集成层注入）
-    sessions: Arc<Mutex<HashMap<PeerId, u64>>>,
-    /// 本端证书（用于让对端信任）
-    cert: rustls::pki_types::CertificateDer<'static>,
-    /// 可更新的 client config（trust_cert 时更新）
-    client_config: Arc<parking_lot::RwLock<quinn::ClientConfig>>,
-    /// Quinn TransportConfig（idle_timeout / keep_alive），trust_cert 时需重新应用
-    transport_config: Arc<quinn::TransportConfig>,
-    /// 接收数据回调（由集成层注入）。
-    data_handler: DataHandler,
+    auth: LocalAuth,
+    local_peer_id: PeerId,
+    authorizer: Arc<dyn PeerAuthorizer>,
+    client_config: quinn::ClientConfig,
     config: QuicTransportConfig,
+    conns: Mutex<HashMap<PeerId, ConnEntry>>,
+    addrs: Mutex<HashMap<PeerId, SocketAddr>>,
+    /// 每个 peer 一把拨号锁，避免并发拨号同一 peer。
+    dial_locks: Mutex<HashMap<PeerId, Arc<tokio::sync::Mutex<()>>>>,
+    events: mpsc::Sender<InboundEvent>,
+    inbound_conns: Arc<Semaphore>,
+    inbound_bytes: Arc<Semaphore>,
+    cancel: CancellationToken,
+}
+
+/// 经设备认证的 QUIC 传输。实现 [`SyncTransport`]。
+#[derive(Clone)]
+pub struct QuicTransport {
+    inner: Arc<Inner>,
 }
 
 impl QuicTransport {
-    /// 创建 QuicTransport。
+    /// 绑定端点并开始接受连接。
     ///
-    /// 如果 `config.is_server`，会生成自签名证书并监听。
-    /// 否则仅创建 client endpoint。
-    pub async fn new(config: QuicTransportConfig) -> CoreResult<Self> {
-        // 构建 Quinn TransportConfig：应用 idle_timeout 与 keep_alive_interval
-        let transport_config =
-            make_transport_config(config.idle_timeout_secs, config.keep_alive_interval_secs)?;
+    /// 返回传输实例与入站事件接收端。接收端必须被持续消费（通常由
+    /// `tacit-session` 的 `SyncNode` 负责），否则入站流会因反压而停顿。
+    pub async fn bind(
+        config: QuicTransportConfig,
+        identity: Arc<DeviceIdentity>,
+        authorizer: Arc<dyn PeerAuthorizer>,
+    ) -> CoreResult<(Self, mpsc::Receiver<InboundEvent>)> {
+        config.validate()?;
+        let mut transport =
+            build_transport_config(config.idle_timeout_secs, config.keep_alive_interval_secs)?;
+        transport
+            .max_concurrent_uni_streams(quinn::VarInt::from_u32(config.max_concurrent_streams));
+        // 只允许一条入站双向流（认证流）。
+        transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
+        let transport = Arc::new(transport);
 
-        let (endpoint, cert, client_config) = if config.is_server {
-            // server 模式：生成证书，监听
-            let (cert, key) = generate_self_signed_cert()?;
-            let mut server_config = make_server_config(cert.clone(), key)?;
-            // 将 TransportConfig 应用到 server（影响入站连接）
-            server_config.transport_config(transport_config.clone());
-            let endpoint = Endpoint::server(server_config, config.listen_addr)
-                .map_err(|e| CoreError::Transport(format!("创建 endpoint 失败: {e}")))?;
-            // server 也能主动发起连接，用自身证书作为信任根
-            let mut client_config = make_client_config(cert.clone())?;
-            // 出站连接同样应用 TransportConfig
-            client_config.transport_config(transport_config.clone());
-            (endpoint, cert, client_config)
-        } else {
-            // client 模式：仅创建 endpoint
-            let endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap())
-                .map_err(|e| CoreError::Transport(format!("创建 endpoint 失败: {e}")))?;
-            // client 模式下生成自签名证书作为身份（实际信任由 trust_cert 设置）
-            let (cert, _) = generate_self_signed_cert()?;
-            let mut client_config = make_client_config(cert.clone())?;
-            client_config.transport_config(transport_config.clone());
-            (endpoint, cert, client_config)
-        };
+        let server_config = make_peer_server_config(transport.clone())?;
+        let client_config = make_peer_client_config(transport)?;
+        let endpoint = Endpoint::server(server_config, config.listen_addr)
+            .map_err(|e| CoreError::Transport(format!("绑定 QUIC endpoint 失败: {e}")))?;
 
-        Ok(Self {
+        let (tx, rx) = mpsc::channel(config.event_queue_capacity);
+        let local_peer_id = identity.peer_id();
+        let inner = Arc::new(Inner {
             endpoint,
-            connections: Arc::new(Mutex::new(HashMap::new())),
-            peer_addrs: Arc::new(Mutex::new(HashMap::new())),
-            addr_to_peer: Arc::new(Mutex::new(HashMap::new())),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            cert,
-            client_config: Arc::new(parking_lot::RwLock::new(client_config)),
-            transport_config,
-            data_handler: Arc::new(RwLock::new(None)),
+            auth: LocalAuth {
+                identity,
+                group_id: config.group_id.as_bytes().to_vec(),
+                timeout: Duration::from_secs(config.auth_timeout_secs),
+            },
+            local_peer_id,
+            authorizer,
+            client_config,
+            conns: Mutex::new(HashMap::new()),
+            addrs: Mutex::new(HashMap::new()),
+            dial_locks: Mutex::new(HashMap::new()),
+            events: tx,
+            inbound_conns: Arc::new(Semaphore::new(config.max_concurrent_inbound)),
+            inbound_bytes: Arc::new(Semaphore::new(config.inbound_buffer_bytes)),
+            cancel: CancellationToken::new(),
             config,
-        })
+        });
+        tokio::spawn(accept_loop(inner.clone()));
+        info!(addr = ?inner.endpoint.local_addr().ok(), peer = %inner.local_peer_id, "QUIC 传输已启动");
+        Ok((Self { inner }, rx))
     }
 
-    /// 设置 peer 的 Noise 会话 ID（握手完成后由集成层调用）。
-    ///
-    /// 控制帧编码时会使用此 session_id 标识会话。
-    pub fn set_session(&self, peer_id: &PeerId, session_id: u64) {
-        self.sessions.lock().insert(peer_id.clone(), session_id);
-    }
-
-    /// 获取 peer 的会话 ID，未设置则返回 0（未握手状态）。
-    fn get_session(&self, peer_id: &PeerId) -> u64 {
-        self.sessions.lock().get(peer_id).copied().unwrap_or(0)
-    }
-
-    /// 清除 peer 的会话 ID（断开连接时调用）。
-    fn clear_session(&self, peer_id: &PeerId) {
-        self.sessions.lock().remove(peer_id);
-    }
-
-    /// 设置接收数据回调。
-    ///
-    /// 收到的 DataFrame / ControlMsg 会通过此回调上报给集成层（如 SyncEngine）。
-    pub fn set_data_handler(&self, handler: impl Fn(TransportEvent) + Send + Sync + 'static) {
-        *self.data_handler.write() = Some(Box::new(handler));
-    }
-
-    /// 获取本端证书（用于让对端信任）。
-    pub fn cert(&self) -> &rustls::pki_types::CertificateDer<'static> {
-        &self.cert
-    }
-
-    /// 信任对端证书（更新 client config）。
-    ///
-    /// Phase 0/1：直接替换为单一信任证书。
-    /// 更新后需重新应用 TransportConfig，避免 idle_timeout/keep_alive 丢失。
-    pub fn trust_cert(&self, cert: rustls::pki_types::CertificateDer<'static>) -> CoreResult<()> {
-        let mut client_config = make_client_config(cert)?;
-        client_config.transport_config(self.transport_config.clone());
-        *self.client_config.write() = client_config;
-        Ok(())
-    }
-
-    /// 获取本地监听地址。
+    /// 本地监听地址。
     pub fn local_addr(&self) -> CoreResult<SocketAddr> {
-        self.endpoint
+        self.inner
+            .endpoint
             .local_addr()
             .map_err(|e| CoreError::Transport(format!("获取本地地址失败: {e}")))
     }
 
-    /// 注册 peer 的远端地址，同时建立反向映射。
-    pub fn register_peer(&self, peer_id: PeerId, addr: SocketAddr) {
-        self.peer_addrs.lock().insert(peer_id.clone(), addr);
-        self.addr_to_peer.lock().insert(addr, peer_id);
+    /// 本机 PeerId（由设备身份派生）。
+    pub fn local_peer_id(&self) -> &PeerId {
+        &self.inner.local_peer_id
     }
 
-    /// 注册入站连接的 peer 身份（握手完成后由集成层调用）。
-    ///
-    /// 用于将远端地址映射到真实的 peer_id（由 Noise 公钥派生），
-    /// 避免用 socket 地址冒充 peer 身份。
-    pub fn register_incoming_peer(&self, addr: SocketAddr, peer_id: PeerId) {
-        self.addr_to_peer.lock().insert(addr, peer_id.clone());
-        self.peer_addrs.lock().insert(peer_id, addr);
+    /// 记录 peer 的可拨号地址（拨号时会校验对端身份确为该 peer）。
+    pub fn set_peer_addr(&self, peer_id: PeerId, addr: SocketAddr) {
+        self.inner.addrs.lock().insert(peer_id, addr);
     }
 
-    /// 连接到 peer。
+    /// 移除 peer 的拨号地址。
+    pub fn remove_peer_addr(&self, peer_id: &PeerId) {
+        self.inner.addrs.lock().remove(peer_id);
+    }
+
+    /// peer 的已知地址（配置的或从入站连接学到的）。
+    pub fn peer_addr(&self, peer_id: &PeerId) -> Option<SocketAddr> {
+        self.inner.addrs.lock().get(peer_id).copied()
+    }
+
+    /// 是否已与 peer 建立经认证的连接。
+    pub fn is_connected(&self, peer_id: &PeerId) -> bool {
+        self.inner
+            .conns
+            .lock()
+            .get(peer_id)
+            .is_some_and(|e| e.conn.close_reason().is_none())
+    }
+
+    /// 当前已认证连接的 peer 列表。
+    pub fn connected_peers(&self) -> Vec<PeerId> {
+        self.inner
+            .conns
+            .lock()
+            .iter()
+            .filter(|(_, e)| e.conn.close_reason().is_none())
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
+    /// 拨号并认证指定 peer。对端认证出的身份必须正是 `peer_id`，否则断开。
     pub async fn connect(&self, peer_id: &PeerId, addr: SocketAddr) -> CoreResult<()> {
-        debug!(peer_id = %peer_id, addr = %addr, "连接 peer");
-        let client_config = self.client_config.read().clone();
-        let connect = self
-            .endpoint
-            .connect_with(client_config, addr, "tacit")
-            .map_err(|e| CoreError::Transport(format!("发起连接失败: {e}")))?;
-        let conn = tokio::time::timeout(
-            std::time::Duration::from_secs(self.config.connect_timeout_secs),
-            connect,
-        )
-        .await
-        .map_err(|_| CoreError::Transport("连接超时".into()))?
-        .map_err(|e| CoreError::Transport(format!("连接失败: {e}")))?;
-        self.connections.lock().insert(peer_id.clone(), conn);
-        self.peer_addrs.lock().insert(peer_id.clone(), addr);
-        self.addr_to_peer.lock().insert(addr, peer_id.clone());
+        let lock = {
+            let mut locks = self.inner.dial_locks.lock();
+            locks
+                .entry(peer_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+        if self.is_connected(peer_id) {
+            return Ok(());
+        }
+        let authed = dial(&self.inner, addr).await?;
+        if authed != *peer_id {
+            return Err(CoreError::Crypto(format!(
+                "地址 {addr} 上的设备是 {authed}，而不是期望的 {peer_id}"
+            )));
+        }
+        self.inner.addrs.lock().insert(peer_id.clone(), addr);
         Ok(())
     }
 
-    /// 获取或建立到 peer 的连接。
-    ///
-    /// 检查缓存连接的存活性，失效则移除并重连。
-    async fn get_or_connect(&self, peer_id: &PeerId) -> CoreResult<Connection> {
-        // 先查缓存，同时检查连接存活性
-        {
-            let mut conns = self.connections.lock();
-            if let Some(conn) = conns.get(peer_id).cloned() {
-                if conn.close_reason().is_none() {
-                    return Ok(conn);
-                }
-                // 连接已失效，移除
-                debug!(peer_id = %peer_id, "缓存连接已失效，移除并重连");
-                conns.remove(peer_id);
-            }
-        }
-        // 查地址并连接
-        let addr = self
-            .peer_addrs
-            .lock()
-            .get(peer_id)
-            .cloned()
-            .ok_or_else(|| CoreError::Transport(format!("peer 地址未知: {peer_id}")))?;
-        self.connect(peer_id, addr).await?;
-        self.connections
-            .lock()
-            .get(peer_id)
-            .cloned()
-            .ok_or_else(|| CoreError::Transport("连接建立后未找到".into()))
+    /// 拨号任意已授权设备，返回其 PeerId（用于只知道地址的场景）。
+    pub async fn connect_addr(&self, addr: SocketAddr) -> CoreResult<PeerId> {
+        let peer = dial(&self.inner, addr).await?;
+        self.inner.addrs.lock().insert(peer.clone(), addr);
+        Ok(peer)
     }
 
-    /// 关闭到 peer 的连接。
+    /// 关闭与 peer 的连接（不删除其地址）。读循环随后会上报 `PeerOffline`。
     pub fn close_peer(&self, peer_id: &PeerId) {
-        if let Some(conn) = self.connections.lock().remove(peer_id) {
-            conn.close(0u32.into(), b"close_peer");
-            self.clear_session(peer_id);
-            // 清理反向映射
-            if let Some(addr) = self.peer_addrs.lock().get(peer_id).cloned() {
-                self.addr_to_peer.lock().remove(&addr);
-            }
-            debug!(peer_id = %peer_id, "已关闭连接并清除会话");
+        if let Some(entry) = self.inner.conns.lock().get(peer_id) {
+            entry.conn.close(CLOSE_NORMAL.into(), b"close_peer");
         }
     }
 
-    /// 关闭所有连接（用于 fast-resume）。
+    /// 关闭全部连接（网络切换时使用），保留地址以便重连。
     pub fn close_all(&self) {
-        let mut conns = self.connections.lock();
-        let peer_ids: Vec<PeerId> = conns.keys().cloned().collect();
-        for peer_id in &peer_ids {
-            self.clear_session(peer_id);
+        for entry in self.inner.conns.lock().values() {
+            entry.conn.close(CLOSE_NORMAL.into(), b"close_all");
         }
-        for (peer_id, conn) in conns.drain() {
-            conn.close(0u32.into(), b"close_all");
-            debug!(peer_id = %peer_id, "已关闭连接");
-        }
-        // 清理反向映射
-        self.addr_to_peer.lock().clear();
     }
 
-    /// 启动接收循环（后台 task）。
-    ///
-    /// 接收到的数据通过 [`set_data_handler`](Self::set_data_handler) 注入的回调处理。
-    /// 若未设置回调，数据将被丢弃并记录警告。
-    ///
-    /// 使用 `Semaphore` 限制最大并发入站连接数（`max_concurrent_inbound`），
-    /// 超过限制时拒绝新连接并记录 warn 日志。
-    pub fn start_accept_loop(&self) {
-        let endpoint = self.endpoint.clone();
-        let data_handler = self.data_handler.clone();
-        let addr_to_peer = self.addr_to_peer.clone();
-        let max_concurrent = self.config.max_concurrent_inbound as usize;
-        let semaphore = Arc::new(Semaphore::new(max_concurrent));
-        tokio::spawn(async move {
-            while let Some(incoming) = endpoint.accept().await {
-                debug!(remote = %incoming.remote_address(), "收到入站连接");
-                // 尝试获取许可：超过并发上限则拒绝新连接
-                let permit = match semaphore.clone().try_acquire_owned() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        warn!(
-                            remote = %incoming.remote_address(),
-                            max = max_concurrent,
-                            "并发入站连接数超限，拒绝新连接"
-                        );
-                        // incoming drop 时 Quinn 会发送 CONNECTION_CLOSE，
-                        // 对端将收到连接拒绝
-                        continue;
-                    }
-                };
-                let handler = data_handler.clone();
-                let addr_map = addr_to_peer.clone();
-                // 每个连接独立 task，持有 permit 直到连接结束
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let conn = match incoming.await {
-                        Ok(c) => c,
-                        Err(e) => {
-                            warn!(error = %e, "连接握手失败");
-                            return;
-                        }
-                    };
-                    let remote_addr = conn.remote_address();
-                    debug!(remote = %remote_addr, "握手完成");
-                    // 通过反向映射查找 peer_id；未注册则用地址派生的稳定 ID 兜底，
-                    // 集成层握手后可调用 register_incoming_peer 覆盖为真实 peer_id
-                    let remote_peer = {
-                        let map = addr_map.lock();
-                        map.get(&remote_addr).cloned().unwrap_or_else(|| {
-                            PeerId::new(format!("peer_{}", stable_addr_hash(&remote_addr)))
-                        })
-                    };
-                    loop {
-                        match conn.accept_uni().await {
-                            Ok(mut stream) => {
-                                let handler = handler.clone();
-                                let peer_id = remote_peer.clone();
-                                tokio::spawn(async move {
-                                    // 读取长度前缀 + 载荷，防止粘包/拆包
-                                    let mut len_buf = [0u8; 4];
-                                    if stream.read_exact(&mut len_buf).await.is_err() {
-                                        return;
-                                    }
-                                    let frame_len = u32::from_be_bytes(len_buf) as usize;
-                                    // 限制最大帧大小，防止恶意大帧耗尽内存
-                                    if frame_len > tacit_transport::MAX_FRAME_SIZE {
-                                        warn!(frame_len, "帧过大，丢弃");
-                                        return;
-                                    }
-                                    let mut buf = vec![0u8; frame_len];
-                                    if stream.read_exact(&mut buf).await.is_err() {
-                                        return;
-                                    }
-                                    // 尝试解码为 DataFrame 或 ControlMsg
-                                    let event = if let Ok(wire) = tacit_transport::decode_data(&buf)
-                                    {
-                                        Some(TransportEvent::Data {
-                                            peer_id,
-                                            frame: wire.to_data_frame(),
-                                        })
-                                    } else if let Ok((msg, _sid)) =
-                                        tacit_transport::decode_control(&buf)
-                                    {
-                                        Some(TransportEvent::Control { peer_id, msg })
-                                    } else {
-                                        warn!(len = buf.len(), "无法解码收到的数据帧，丢弃");
-                                        None
-                                    };
-                                    // 调用回调
-                                    if let Some(event) = event {
-                                        let handler = handler.read();
-                                        if let Some(h) = handler.as_ref() {
-                                            h(event);
-                                        } else {
-                                            debug!("未设置 data_handler，丢弃收到的数据");
-                                        }
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                debug!(error = %e, "连接关闭");
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-        });
+    /// 优雅关闭：停止接受新连接，关闭所有连接并等待对端确认（最多 `grace`）。
+    pub async fn shutdown(&self, grace: Duration) {
+        self.inner.cancel.cancel();
+        self.inner
+            .endpoint
+            .close(CLOSE_SHUTDOWN.into(), b"shutdown");
+        self.inner.conns.lock().clear();
+        if tokio::time::timeout(grace, self.inner.endpoint.wait_idle())
+            .await
+            .is_err()
+        {
+            warn!("QUIC endpoint 未在宽限期内空闲，强制退出");
+        }
     }
 
-    /// 发送原始字节到 peer，并设置 stream 优先级。
-    ///
-    /// 使用长度前缀（4 字节大端）+ 载荷的帧格式，防止粘包/拆包。
-    /// 所有 stream 操作（open_uni / write_all / finish）均带超时，
-    /// 超时返回 `CoreError::Transport("QUIC stream operation timed out")`。
-    async fn send_bytes(
+    async fn send_frame(
         &self,
         peer_id: &PeerId,
-        bytes: &[u8],
+        bytes: Vec<u8>,
         priority: Priority,
     ) -> CoreResult<()> {
-        let conn = self.get_or_connect(peer_id).await?;
-        let op_timeout = Duration::from_secs(self.config.stream_op_timeout_secs);
-        // open_uni 带超时
-        let mut stream = tokio::time::timeout(op_timeout, conn.open_uni())
-            .await
-            .map_err(|_| CoreError::Transport("QUIC stream operation timed out".into()))?
-            .map_err(|e| CoreError::Transport(format!("打开 stream 失败: {e}")))?;
-        // 映射 Priority 到 QUIC stream 优先级（0=最高, 255=最低）
-        let quic_priority = match priority {
-            Priority::High => 0,
-            Priority::Medium => 128,
-            Priority::Low => 255,
+        if bytes.len() > MAX_FRAME_SIZE {
+            return Err(CoreError::Transport(format!(
+                "帧大小 {} 超过上限 {MAX_FRAME_SIZE}",
+                bytes.len()
+            )));
+        }
+        let conn = self.connection_for(peer_id).await?;
+        let op_timeout = Duration::from_secs(self.inner.config.stream_op_timeout_secs);
+        let fut = async {
+            let mut stream = conn
+                .open_uni()
+                .await
+                .map_err(|e| CoreError::Transport(format!("打开流失败: {e}")))?;
+            let quic_priority = match priority {
+                Priority::High => 2,
+                Priority::Medium => 1,
+                Priority::Low => 0,
+            };
+            // 优先级只是调度提示，设置失败（流已重置）由后续写入报告。
+            let _ = stream.set_priority(quic_priority);
+            let len =
+                u32::try_from(bytes.len()).map_err(|_| CoreError::Transport("帧过大".into()))?;
+            stream
+                .write_all(&len.to_be_bytes())
+                .await
+                .map_err(|e| CoreError::Transport(format!("写入失败: {e}")))?;
+            stream
+                .write_all(&bytes)
+                .await
+                .map_err(|e| CoreError::Transport(format!("写入失败: {e}")))?;
+            stream
+                .finish()
+                .map_err(|e| CoreError::Transport(format!("finish 失败: {e}")))
         };
-        stream
-            .set_priority(quic_priority)
-            .map_err(|e| CoreError::Transport(format!("设置 stream 优先级失败: {e}")))?;
-        // 写入长度前缀 + 载荷，write_all 带超时
-        let len = (bytes.len() as u32).to_be_bytes();
-        tokio::time::timeout(op_timeout, stream.write_all(&len))
+        tokio::time::timeout(op_timeout, fut)
             .await
-            .map_err(|_| CoreError::Transport("QUIC stream operation timed out".into()))?
-            .map_err(|e| CoreError::Transport(format!("写入长度前缀失败: {e}")))?;
-        tokio::time::timeout(op_timeout, stream.write_all(bytes))
-            .await
-            .map_err(|_| CoreError::Transport("QUIC stream operation timed out".into()))?
-            .map_err(|e| CoreError::Transport(format!("写入失败: {e}")))?;
-        // finish 为同步操作，无需超时
-        stream
-            .finish()
-            .map_err(|e| CoreError::Transport(format!("finish 失败: {e}")))?;
-        Ok(())
+            .map_err(|_| CoreError::Transport("QUIC 流操作超时".into()))?
     }
 
-    /// 健康检查：验证所有已连接 peer 的连接存活性（被动检查）。
-    ///
-    /// 返回不可用 peer 列表（连接已关闭或不可达）。
-    /// 除 `close_reason` 外，还会读取 `connection.stats()` 记录诊断信息，
-    /// 用于发现长时间无数据传输的潜在死连接。
-    pub async fn health_check(&self) -> Vec<PeerId> {
-        let conns = self.connections.lock().clone();
-        let mut dead = Vec::new();
-        for (peer_id, conn) in &conns {
-            // 被动检查：close_reason 判断存活性
-            if conn.close_reason().is_some() {
-                dead.push(peer_id.clone());
-                continue;
-            }
-            // stats 检查：记录收发统计，便于诊断长时间无数据传输的连接
-            let stats = conn.stats();
-            debug!(
-                peer_id = %peer_id,
-                udp_rx = ?stats.udp_rx,
-                udp_tx = ?stats.udp_tx,
-                "连接统计"
-            );
-        }
-        // 清理失效连接并清除会话
-        if !dead.is_empty() {
-            let mut conns = self.connections.lock();
-            for p in &dead {
-                if conns.remove(p).is_some() {
-                    self.clear_session(p);
-                }
-            }
-        }
-        dead
+    /// 发送路径只使用已建立的连接，**不**在这里拨号：拨号由上层带退避的调度器负责，
+    /// 否则一个离线 peer 会让每个待发动作都卡满连接超时。
+    async fn connection_for(&self, peer_id: &PeerId) -> CoreResult<Connection> {
+        self.live_connection(peer_id)
+            .ok_or_else(|| CoreError::Transport(format!("peer {peer_id} 未连接")))
     }
 
-    /// 主动健康探测：对连接池中的每个连接发起轻量 ping，检测死连接。
-    ///
-    /// 通过打开一个空 uni-stream 并立即 finish 来探测连接存活性。
-    /// 若 `open_uni` 失败或超时，则判定连接已死。
-    /// 相比 [`health_check`](Self::health_check)（仅被动检查 close_reason），
-    /// 此方法能主动发现处于半开/僵尸状态的连接。
-    ///
-    /// 返回探测失败的 peer 列表。
-    pub async fn health_probe(&self) -> Vec<PeerId> {
-        let conns = self.connections.lock().clone();
-        let mut dead = Vec::new();
-        let op_timeout = Duration::from_secs(self.config.stream_op_timeout_secs);
-        for (peer_id, conn) in &conns {
-            // 快速路径：close_reason 已判定死亡
-            if conn.close_reason().is_some() {
-                dead.push(peer_id.clone());
-                continue;
-            }
-            // 主动探测：打开空 uni-stream 并 finish（轻量 ping）
-            let probe = conn.open_uni();
-            match tokio::time::timeout(op_timeout, probe).await {
-                Ok(Ok(mut stream)) => {
-                    // 立即 finish，发送空 stream 作为 ping
-                    let _ = stream.finish();
-                }
-                Ok(Err(e)) => {
-                    debug!(peer_id = %peer_id, error = %e, "健康探测失败，标记为死连接");
-                    dead.push(peer_id.clone());
-                }
-                Err(_) => {
-                    debug!(peer_id = %peer_id, "健康探测超时，标记为死连接");
-                    dead.push(peer_id.clone());
-                }
-            }
-        }
-        // 清理失效连接并清除会话
-        if !dead.is_empty() {
-            let mut conns = self.connections.lock();
-            for p in &dead {
-                if conns.remove(p).is_some() {
-                    self.clear_session(p);
-                }
-            }
-        }
-        dead
+    fn live_connection(&self, peer_id: &PeerId) -> Option<Connection> {
+        self.inner
+            .conns
+            .lock()
+            .get(peer_id)
+            .filter(|e| e.conn.close_reason().is_none())
+            .map(|e| e.conn.clone())
     }
 }
 
-/// 从 SocketAddr 派生稳定的 hash（用于未注册 peer 的兜底 ID）。
-fn stable_addr_hash(addr: &SocketAddr) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(addr.to_string().as_bytes());
-    let hash = hasher.finalize();
-    hex::encode(&hash[..8])
+/// 拨号 + 认证 + 注册，返回对端 PeerId。
+async fn dial(inner: &Arc<Inner>, addr: SocketAddr) -> CoreResult<PeerId> {
+    if inner.cancel.is_cancelled() {
+        return Err(CoreError::Transport("传输已关闭".into()));
+    }
+    let connecting = inner
+        .endpoint
+        .connect_with(inner.client_config.clone(), addr, "tacit")
+        .map_err(|e| CoreError::Transport(format!("发起连接失败: {e}")))?;
+    let conn = tokio::time::timeout(
+        Duration::from_secs(inner.config.connect_timeout_secs),
+        connecting,
+    )
+    .await
+    .map_err(|_| CoreError::Transport(format!("连接 {addr} 超时")))?
+    .map_err(|e| CoreError::Transport(format!("连接 {addr} 失败: {e}")))?;
+    match authenticate_outbound(&conn, &inner.auth, inner.authorizer.as_ref()).await {
+        Ok(peer) => {
+            debug!(peer = %peer.peer_id, %addr, "出站连接认证成功");
+            register(inner, conn, peer.peer_id.clone(), true);
+            Ok(peer.peer_id)
+        }
+        Err(e) => {
+            conn.close(CLOSE_UNAUTHORIZED.into(), b"unauthorized");
+            Err(e)
+        }
+    }
+}
+
+async fn accept_loop(inner: Arc<Inner>) {
+    loop {
+        let incoming = tokio::select! {
+            _ = inner.cancel.cancelled() => break,
+            incoming = inner.endpoint.accept() => match incoming {
+                Some(i) => i,
+                None => break,
+            },
+        };
+        // 未验证源地址的连接先走 Retry，防止伪造源地址的放大/耗尽攻击。
+        if !incoming.remote_address_validated() {
+            if let Err(e) = incoming.retry() {
+                debug!(error = %e, "发送 QUIC Retry 失败");
+            }
+            continue;
+        }
+        let permit = match inner.inbound_conns.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                warn!(remote = %incoming.remote_address(), "入站连接数达到上限，拒绝");
+                incoming.refuse();
+                continue;
+            }
+        };
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let conn = match tokio::time::timeout(
+                Duration::from_secs(inner.config.connect_timeout_secs),
+                incoming,
+            )
+            .await
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    debug!(error = %e, "入站 QUIC 握手失败");
+                    return;
+                }
+                Err(_) => {
+                    debug!("入站 QUIC 握手超时");
+                    return;
+                }
+            };
+            let remote = conn.remote_address();
+            match authenticate_inbound(&conn, &inner.auth, inner.authorizer.as_ref()).await {
+                Ok(peer) => {
+                    debug!(peer = %peer.peer_id, %remote, "入站连接认证成功");
+                    // 单 socket 模型下对端源地址即其监听地址，记下来供断线后回拨。
+                    inner
+                        .addrs
+                        .lock()
+                        .entry(peer.peer_id.clone())
+                        .or_insert(remote);
+                    register(&inner, conn.clone(), peer.peer_id, false);
+                    // 持有并发许可直到连接结束，限制同时存活的入站连接数。
+                    conn.closed().await;
+                }
+                Err(e) => {
+                    warn!(%remote, error = %e, "入站连接认证失败，断开");
+                    let code = if matches!(e, CoreError::Crypto(_)) {
+                        CLOSE_UNAUTHORIZED
+                    } else {
+                        CLOSE_PROTOCOL
+                    };
+                    conn.close(code.into(), b"unauthorized");
+                }
+            }
+        });
+    }
+    debug!("QUIC accept 循环退出");
+}
+
+/// 确定性去重：同一对设备的两条连接中，保留 PeerId 较小一方拨出的那条。
+fn preferred(local: &PeerId, remote: &PeerId, we_dialed: bool) -> bool {
+    if we_dialed {
+        local < remote
+    } else {
+        remote < local
+    }
+}
+
+/// 注册已认证连接并启动其读循环。
+fn register(inner: &Arc<Inner>, conn: Connection, peer: PeerId, we_dialed: bool) {
+    let became_online = {
+        let mut conns = inner.conns.lock();
+        match conns.get(&peer) {
+            Some(existing) if existing.conn.close_reason().is_none() => {
+                if existing.conn.stable_id() == conn.stable_id() {
+                    return;
+                }
+                let new_wins = if existing.we_dialed == we_dialed {
+                    // 同方向的重连：新连接取代旧连接。
+                    true
+                } else {
+                    preferred(&inner.local_peer_id, &peer, we_dialed)
+                };
+                if new_wins {
+                    let old = conns.insert(
+                        peer.clone(),
+                        ConnEntry {
+                            conn: conn.clone(),
+                            we_dialed,
+                        },
+                    );
+                    if let Some(old) = old {
+                        if old.we_dialed == we_dialed {
+                            old.conn.close(CLOSE_DUPLICATE.into(), b"superseded");
+                        } else {
+                            // 同时互拨：对端可能还没登记胜出的那条连接，立刻关闭
+                            // 会让对端短暂认为我们下线。宽限期后再关。
+                            let c = old.conn;
+                            tokio::spawn(async move {
+                                tokio::time::sleep(DUPLICATE_GRACE).await;
+                                c.close(CLOSE_DUPLICATE.into(), b"duplicate");
+                            });
+                        }
+                    }
+                } else {
+                    // 新连接落败：继续读完对端可能已经发出的帧，宽限期后关闭。
+                    debug!(peer = %peer, "重复连接，保留既有连接");
+                    tokio::spawn(read_loop(inner.clone(), conn.clone(), peer, false));
+                    tokio::spawn(async move {
+                        tokio::time::sleep(DUPLICATE_GRACE).await;
+                        conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+                    });
+                    return;
+                }
+                false
+            }
+            _ => {
+                conns.insert(
+                    peer.clone(),
+                    ConnEntry {
+                        conn: conn.clone(),
+                        we_dialed,
+                    },
+                );
+                true
+            }
+        }
+    };
+    if became_online {
+        info!(peer = %peer, we_dialed, "peer 已连接");
+        if inner
+            .events
+            .try_send(InboundEvent::control(TransportEvent::PeerOnline {
+                peer_id: peer.clone(),
+            }))
+            .is_err()
+        {
+            // 通道满：异步投递，保证 PeerOnline 不丢失。
+            let tx = inner.events.clone();
+            let p = peer.clone();
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(InboundEvent::control(TransportEvent::PeerOnline {
+                        peer_id: p,
+                    }))
+                    .await;
+            });
+        }
+    }
+    tokio::spawn(read_loop(inner.clone(), conn, peer, true));
+}
+
+async fn read_loop(inner: Arc<Inner>, conn: Connection, peer: PeerId, tracked: bool) {
+    loop {
+        let stream = tokio::select! {
+            _ = inner.cancel.cancelled() => break,
+            s = conn.accept_uni() => s,
+        };
+        match stream {
+            Ok(stream) => {
+                tokio::spawn(read_frame(inner.clone(), stream, peer.clone()));
+            }
+            Err(e) => {
+                debug!(peer = %peer, error = %e, "连接结束");
+                break;
+            }
+        }
+    }
+    if !tracked {
+        return;
+    }
+    // 只有当前登记的仍是这条连接时才算下线（被替换的旧连接关闭不影响在线状态）。
+    let went_offline = {
+        let mut conns = inner.conns.lock();
+        match conns.get(&peer) {
+            Some(e) if e.conn.stable_id() == conn.stable_id() => {
+                conns.remove(&peer);
+                true
+            }
+            _ => false,
+        }
+    };
+    if went_offline && !inner.cancel.is_cancelled() {
+        info!(peer = %peer, "peer 已断开");
+        let _ = inner
+            .events
+            .send(InboundEvent::control(TransportEvent::PeerOffline {
+                peer_id: peer,
+            }))
+            .await;
+    }
+}
+
+async fn read_frame(inner: Arc<Inner>, mut stream: quinn::RecvStream, peer: PeerId) {
+    let op_timeout = Duration::from_secs(inner.config.stream_op_timeout_secs);
+    let result = tokio::time::timeout(op_timeout, async {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await.ok()?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_FRAME_SIZE {
+            warn!(peer = %peer, len, "入站帧长度非法，丢弃");
+            let _ = stream.stop(quinn::VarInt::from_u32(CLOSE_PROTOCOL));
+            return None;
+        }
+        // 先申请字节额度再分配缓冲，保证所有在途入站帧的总内存有界。
+        let permits = u32::try_from(len).ok()?;
+        let budget = inner
+            .inbound_bytes
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .ok()?;
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await.ok()?;
+        Some((buf, budget))
+    })
+    .await;
+    let Ok(Some((buf, budget))) = result else {
+        return;
+    };
+    let event = if let Ok(wire) = tacit_transport::decode_data(&buf) {
+        let mut frame = wire.to_data_frame();
+        // actor_id 来自对端自述，不可信；以认证出的 PeerId 为准。
+        frame.actor_id = peer.clone();
+        TransportEvent::Data {
+            peer_id: peer,
+            frame,
+        }
+    } else {
+        match tacit_transport::decode_control(&buf) {
+            Ok((msg, _sid)) => TransportEvent::Control { peer_id: peer, msg },
+            Err(e) => {
+                warn!(peer = %peer, error = %e, len = buf.len(), "无法解码入站帧，丢弃");
+                return;
+            }
+        }
+    };
+    drop(buf);
+    let _ = inner
+        .events
+        .send(InboundEvent {
+            event,
+            _budget: Some(budget),
+        })
+        .await;
 }
 
 #[async_trait]
@@ -526,10 +691,6 @@ impl SyncTransport for QuicTransport {
         priority: Priority,
         _preferred_path: PathPreference,
     ) -> CoreResult<()> {
-        // 使用 frame_codec 二进制编码（v1.0 规范第 13.3 节）
-        // 单帧模式：使用 BatchFlag::Single 和零 ref_id。
-        // 批次模式由集成层通过 start_batch/end_batch API 显式管理，
-        // 此处保持单帧默认行为，确保每帧可独立解码。
         let bytes = encode_data(
             &frame.doc_id,
             &frame.actor_id,
@@ -538,8 +699,9 @@ impl SyncTransport for QuicTransport {
             &frame.payload,
             tacit_core::BatchFlag::Single,
             [0u8; 8],
-        );
-        self.send_bytes(peer_id, &bytes, priority).await
+        )
+        .map_err(|e| CoreError::Serialize(format!("数据帧编码失败: {e}")))?;
+        self.send_frame(peer_id, bytes, priority).await
     }
 
     async fn send_control(
@@ -548,170 +710,25 @@ impl SyncTransport for QuicTransport {
         msg: ControlMsg,
         priority: Priority,
     ) -> CoreResult<()> {
-        // 使用 frame_codec 二进制编码（v1.0 规范第 13.2 节）
-        let session_id = self.get_session(peer_id);
-        let bytes = encode_control(&msg, session_id)
+        let bytes = encode_control(&msg, 0)
             .map_err(|e| CoreError::Serialize(format!("控制帧编码失败: {e}")))?;
-        self.send_bytes(peer_id, &bytes, priority).await
+        self.send_frame(peer_id, bytes, priority).await
     }
 
     async fn reconnect_peer(&self, peer_id: &PeerId) -> CoreResult<()> {
-        // 关闭旧连接
         self.close_peer(peer_id);
-        // 重新连接
         let addr = self
-            .peer_addrs
-            .lock()
-            .get(peer_id)
-            .cloned()
-            .ok_or_else(|| CoreError::Transport(format!("peer 地址未知: {peer_id}")))?;
-        self.connect(peer_id, addr).await?;
-        Ok(())
+            .peer_addr(peer_id)
+            .ok_or_else(|| CoreError::Transport(format!("peer {peer_id} 地址未知")))?;
+        self.connect(peer_id, addr).await
     }
 
     async fn notify_network_changed(&self, online: bool, _net_type: NetworkType) -> CoreResult<()> {
-        if !online {
-            warn!("网络离线，关闭所有连接");
-            self.close_all();
-            return Ok(());
-        }
-        // 网络恢复：fast-resume
-        // 1. 收集所有已注册 peer 地址（close_all 不清理 peer_addrs，但提前收集更安全）
-        let peers: Vec<(PeerId, SocketAddr)> = self
-            .peer_addrs
-            .lock()
-            .iter()
-            .map(|(p, a)| (p.clone(), *a))
-            .collect();
-        if peers.is_empty() {
-            info!("网络恢复，无已注册 peer，无需 fast-resume");
-            return Ok(());
-        }
-        // 2. 关闭所有旧连接（保留 peer_addrs 用于重连）
+        // 网络切换后旧路径通常已失效：关闭全部连接，由上层的重连调度立即重拨。
         self.close_all();
-        info!(peer_count = peers.len(), "网络恢复，发起 fast-resume 重连");
-        // 3. 对每个 peer 异步发起重连（不阻塞），失败用指数退避重试（最多 3 次：1s, 2s, 4s）
-        let endpoint = self.endpoint.clone();
-        let client_config = self.client_config.read().clone();
-        let connections = self.connections.clone();
-        let addr_to_peer = self.addr_to_peer.clone();
-        let connect_timeout = self.config.connect_timeout_secs;
-        for (peer_id, addr) in peers {
-            let endpoint = endpoint.clone();
-            let client_config = client_config.clone();
-            let connections = connections.clone();
-            let addr_to_peer = addr_to_peer.clone();
-            tokio::spawn(async move {
-                // 指数退避延迟：1s, 2s, 4s（对应 3 次重试）
-                let backoffs = [
-                    Duration::from_secs(1),
-                    Duration::from_secs(2),
-                    Duration::from_secs(4),
-                ];
-                // attempt 0 为立即尝试，attempt 1..=3 在退避后重试
-                for attempt in 0..=backoffs.len() {
-                    if attempt > 0 {
-                        let delay = backoffs[attempt - 1];
-                        debug!(peer_id = %peer_id, attempt, ?delay, "fast-resume 等待退避后重试");
-                        tokio::time::sleep(delay).await;
-                    }
-                    let connect = match endpoint.connect_with(client_config.clone(), addr, "tacit")
-                    {
-                        Ok(c) => c,
-                        Err(e) => {
-                            warn!(peer_id = %peer_id, attempt, error = %e, "fast-resume 发起连接失败");
-                            continue;
-                        }
-                    };
-                    match tokio::time::timeout(Duration::from_secs(connect_timeout), connect).await
-                    {
-                        Ok(Ok(conn)) => {
-                            connections.lock().insert(peer_id.clone(), conn);
-                            addr_to_peer.lock().insert(addr, peer_id.clone());
-                            info!(peer_id = %peer_id, attempt, "fast-resume 重连成功");
-                            return;
-                        }
-                        Ok(Err(e)) => {
-                            warn!(peer_id = %peer_id, attempt, error = %e, "fast-resume 连接失败，将重试");
-                        }
-                        Err(_) => {
-                            warn!(peer_id = %peer_id, attempt, "fast-resume 连接超时，将重试");
-                        }
-                    }
-                }
-                warn!(peer_id = %peer_id, "fast-resume 重连失败，已用尽 3 次重试");
-            });
+        if !online {
+            info!("网络离线，已关闭全部 QUIC 连接");
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn create_transport() {
-        let config = QuicTransportConfig {
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-            is_server: true,
-            ..Default::default()
-        };
-        let transport = QuicTransport::new(config).await.unwrap();
-        let addr = transport.local_addr().unwrap();
-        assert!(addr.port() > 0);
-    }
-
-    #[tokio::test]
-    async fn connect_and_send() {
-        // 启动 server
-        let server_config = QuicTransportConfig {
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-            is_server: true,
-            ..Default::default()
-        };
-        let server = QuicTransport::new(server_config).await.unwrap();
-        let server_addr = server.local_addr().unwrap();
-        let server_cert = server.cert().clone();
-        server.start_accept_loop();
-
-        // 启动 client
-        let client_config = QuicTransportConfig {
-            is_server: false,
-            ..Default::default()
-        };
-        let client = QuicTransport::new(client_config).await.unwrap();
-        // 信任 server 的证书
-        client.trust_cert(server_cert).unwrap();
-
-        // 注册并连接
-        let peer_id = PeerId::new("server");
-        client.register_peer(peer_id.clone(), server_addr);
-        client.connect(&peer_id, server_addr).await.unwrap();
-
-        // 发送数据
-        let frame = DataFrame {
-            doc_id: tacit_core::DocId::new("d1"),
-            actor_id: PeerId::new("client"),
-            seq: 1,
-            kind: tacit_core::DataFrameKind::Delta,
-            payload: bytes::Bytes::from_static(b"hello"),
-            session_id: tacit_core::SessionId::new(1),
-        };
-        client
-            .send_data(&peer_id, frame, Priority::High, PathPreference::Any)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn close_all_connections() {
-        let config = QuicTransportConfig {
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-            is_server: true,
-            ..Default::default()
-        };
-        let transport = QuicTransport::new(config).await.unwrap();
-        transport.close_all();
     }
 }

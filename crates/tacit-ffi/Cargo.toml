@@ -8,8 +8,18 @@ authors.workspace = true
 repository.workspace = true
 description = "UniFFI API、命令总线、回调事件桥接"
 
+[features]
+default = ["keyring"]
+# 桌面平台默认使用系统钥匙串保存设备私钥（macOS/Windows/Linux）。
+keyring = ["tacit-crypto/keyring"]
+
 [dependencies]
 tacit-core.workspace = true
+tacit-session.workspace = true
+tacit-transport-quic.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rand.workspace = true
+hex.workspace = true
 tacit-crdt.workspace = true
 tacit-crypto.workspace = true
 tacit-store.workspace = true
@@ -29,7 +39,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-hex = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi"] }
 
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]

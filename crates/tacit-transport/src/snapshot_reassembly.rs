@@ -13,9 +13,19 @@ use parking_lot::Mutex;
 use tacit_core::{CheckpointId, CoreError, CoreResult, SnapshotChunk};
 use tracing::{debug, info};
 
+/// 同时进行重组的 checkpoint 上限（超过时淘汰最早开始的一个）。
+pub const MAX_PENDING_CHECKPOINTS: usize = 16;
+/// 单个 snapshot 的最大分片数。
+pub const MAX_CHUNKS_PER_SNAPSHOT: u32 = 16 * 1024;
+/// 所有未完成重组缓冲的总字节上限。
+pub const MAX_REASSEMBLY_BYTES: usize = 256 * 1024 * 1024;
+
 /// 分片重组器：按 checkpoint_id 聚合分片，收齐后合并。
+///
+/// 分片来自网络，因此所有资源都有上限：并发重组数、每个 snapshot 的分片数、
+/// 缓冲总字节数。越界的分片返回错误而不是无界增长。
 pub struct SnapshotReassembler {
-    /// checkpoint_id -> (已收到的分片, 总分片数)
+    /// checkpoint_id -> 重组状态
     pending: Mutex<HashMap<String, ReassemblyState>>,
 }
 
@@ -23,8 +33,12 @@ pub struct SnapshotReassembler {
 struct ReassemblyState {
     /// 已收到的分片：index -> chunk。
     chunks: HashMap<u32, SnapshotChunk>,
-    /// 总分片数（收到第一个分片后确定）。
-    total: Option<u32>,
+    /// 总分片数（第一个分片确定）。
+    total: u32,
+    /// 已缓冲字节数。
+    bytes: usize,
+    /// 开始顺序（用于淘汰最早的未完成重组）。
+    started: u64,
 }
 
 impl SnapshotReassembler {
@@ -39,83 +53,102 @@ impl SnapshotReassembler {
     /// 返回 `Ok(Some(complete_snapshot))` 表示已收齐所有分片并合并完成。
     /// 返回 `Ok(None)` 表示还需要更多分片。
     pub fn receive_chunk(&self, chunk: SnapshotChunk) -> CoreResult<Option<Vec<u8>>> {
-        let checkpoint_id_str = chunk.checkpoint_id.as_str().to_string();
-        let mut pending = self.pending.lock();
-
-        let state = pending
-            .entry(checkpoint_id_str.clone())
-            .or_insert_with(|| ReassemblyState {
-                chunks: HashMap::new(),
-                total: None,
-            });
-
-        // 更新总分片数
-        if state.total.is_none() {
-            state.total = Some(chunk.total);
-        } else if state.total != Some(chunk.total) {
+        if chunk.total == 0 || chunk.total > MAX_CHUNKS_PER_SNAPSHOT {
             return Err(CoreError::Store(format!(
-                "分片总数不匹配: 期望 {:?}, 实际 {}",
-                state.total, chunk.total
+                "分片总数非法: total={} (上限 {MAX_CHUNKS_PER_SNAPSHOT})",
+                chunk.total
             )));
         }
-
-        // 检查 index 是否越界
         if chunk.index >= chunk.total {
             return Err(CoreError::Store(format!(
                 "分片 index 越界: index={}, total={}",
                 chunk.index, chunk.total
             )));
         }
+        let checkpoint_id_str = chunk.checkpoint_id.as_str().to_string();
+        let mut pending = self.pending.lock();
+
+        if !pending.contains_key(&checkpoint_id_str) {
+            if pending.len() >= MAX_PENDING_CHECKPOINTS {
+                if let Some(oldest) = pending
+                    .iter()
+                    .min_by_key(|(_, st)| st.started)
+                    .map(|(k, _)| k.clone())
+                {
+                    debug!(checkpoint_id = %oldest, "重组槽位已满，淘汰最早的未完成重组");
+                    pending.remove(&oldest);
+                }
+            }
+            let started = pending.values().map(|st| st.started + 1).max().unwrap_or(0);
+            pending.insert(
+                checkpoint_id_str.clone(),
+                ReassemblyState {
+                    chunks: HashMap::new(),
+                    total: chunk.total,
+                    bytes: 0,
+                    started,
+                },
+            );
+        }
+        let buffered_total: usize = pending.values().map(|st| st.bytes).sum();
+        let Some(state) = pending.get_mut(&checkpoint_id_str) else {
+            return Ok(None);
+        };
+
+        if state.total != chunk.total {
+            return Err(CoreError::Store(format!(
+                "分片总数不匹配: 期望 {}, 实际 {}",
+                state.total, chunk.total
+            )));
+        }
 
         // 存入分片（幂等：重复分片忽略）
-        let is_duplicate = state.chunks.contains_key(&chunk.index);
-        state.chunks.insert(chunk.index, chunk);
-
-        if is_duplicate {
-            debug!(
-                checkpoint_id = %checkpoint_id_str,
-                index = state.chunks.len(),
-                "收到重复分片，已忽略"
-            );
-        } else {
-            debug!(
-                checkpoint_id = %checkpoint_id_str,
-                received = state.chunks.len(),
-                total = state.total.unwrap(),
-                "收到分片"
-            );
+        if state.chunks.contains_key(&chunk.index) {
+            debug!(checkpoint_id = %checkpoint_id_str, index = chunk.index, "收到重复分片，已忽略");
+            return Ok(None);
         }
+        if buffered_total.saturating_add(chunk.data.len()) > MAX_REASSEMBLY_BYTES {
+            pending.remove(&checkpoint_id_str);
+            return Err(CoreError::Store(format!(
+                "snapshot 重组缓冲超过上限 {MAX_REASSEMBLY_BYTES} 字节"
+            )));
+        }
+        state.bytes += chunk.data.len();
+        state.chunks.insert(chunk.index, chunk);
+        debug!(
+            checkpoint_id = %checkpoint_id_str,
+            received = state.chunks.len(),
+            total = state.total,
+            "收到分片"
+        );
 
         // 检查是否收齐
-        let total = state.total.unwrap();
-        if state.chunks.len() as u32 == total {
-            // 收齐，合并
-            let mut complete = Vec::new();
-            for i in 0..total {
-                let chunk = state
-                    .chunks
-                    .get(&i)
-                    .ok_or_else(|| CoreError::Store(format!("缺少分片: index={}", i)))?;
-                complete.extend_from_slice(&chunk.data);
-            }
-            // 从 pending 移除
-            pending.remove(&checkpoint_id_str);
-            info!(
-                checkpoint_id = %checkpoint_id_str,
-                size = complete.len(),
-                "snapshot 分片重组完成"
-            );
-            Ok(Some(complete))
-        } else {
-            Ok(None)
+        let total = state.total;
+        if state.chunks.len() as u32 != total {
+            return Ok(None);
         }
+        let mut complete = Vec::with_capacity(state.bytes);
+        for i in 0..total {
+            let chunk = state
+                .chunks
+                .get(&i)
+                .ok_or_else(|| CoreError::Store(format!("缺少分片: index={}", i)))?;
+            complete.extend_from_slice(&chunk.data);
+        }
+        pending.remove(&checkpoint_id_str);
+        info!(
+            checkpoint_id = %checkpoint_id_str,
+            size = complete.len(),
+            "snapshot 分片重组完成"
+        );
+        Ok(Some(complete))
     }
 
     /// 获取指定 checkpoint 的重组进度。
     pub fn progress(&self, checkpoint_id: &CheckpointId) -> (u32, u32) {
         let pending = self.pending.lock();
         if let Some(state) = pending.get(checkpoint_id.as_str()) {
-            (state.chunks.len() as u32, state.total.unwrap_or(0))
+            (state.chunks.len() as u32, state.total)
         } else {
             (0, 0)
         }
@@ -150,6 +183,31 @@ mod tests {
             total,
             data: Bytes::copy_from_slice(data),
         }
+    }
+
+    #[test]
+    fn rejects_hostile_totals() {
+        let r = SnapshotReassembler::new();
+        assert!(r.receive_chunk(make_chunk("c", 0, 0, b"x")).is_err());
+        assert!(r
+            .receive_chunk(make_chunk("c", 0, MAX_CHUNKS_PER_SNAPSHOT + 1, b"x"))
+            .is_err());
+    }
+
+    #[test]
+    fn bounds_concurrent_reassemblies() {
+        let r = SnapshotReassembler::new();
+        for i in 0..(MAX_PENDING_CHECKPOINTS + 5) {
+            assert!(r
+                .receive_chunk(make_chunk(&format!("c{i}"), 0, 2, b"x"))
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(r.pending.lock().len(), MAX_PENDING_CHECKPOINTS);
+        // 最早的已被淘汰，最新的仍在
+        assert_eq!(r.progress(&CheckpointId::new("c0")), (0, 0));
+        let last = format!("c{}", MAX_PENDING_CHECKPOINTS + 4);
+        assert_eq!(r.progress(&CheckpointId::new(&last)), (1, 2));
     }
 
     #[test]
