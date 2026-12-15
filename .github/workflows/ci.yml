@@ -38,7 +38,11 @@ jobs:
         with:
           components: clippy
       - name: System dependencies
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+        run: |
+          # Third-party apt sources on the runner image occasionally return 403;
+          # that must not fail the job as long as the Ubuntu archive works.
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update reported errors"
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
       - uses: Swatinem/rust-cache@v2
       - name: clippy (default features)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -57,7 +61,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: System dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+        run: |
+          # Third-party apt sources on the runner image occasionally return 403;
+          # that must not fail the job as long as the Ubuntu archive works.
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update reported errors"
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
       - uses: Swatinem/rust-cache@v2
       - name: Build tests
         run: cargo test --workspace --locked --no-run
@@ -71,7 +79,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.89.0
       - name: System dependencies
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+        run: |
+          # Third-party apt sources on the runner image occasionally return 403;
+          # that must not fail the job as long as the Ubuntu archive works.
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update reported errors"
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
       - uses: Swatinem/rust-cache@v2
       # rust-toolchain.toml pins `stable`; the explicit `+1.89.0` overrides it.
       - name: cargo check (libraries, binaries, examples)
