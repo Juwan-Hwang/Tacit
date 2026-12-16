@@ -14,11 +14,13 @@
 //! 宿主 App 仍负责传输选择/配置、平台密钥存储、进程生命周期。
 
 mod codec;
+pub mod discovery;
 mod loopback;
 pub mod multipath;
 pub mod node;
 
 pub use codec::{decode_payload, encode_payload};
+pub use discovery::LanDiscoveryConfig;
 pub use loopback::LoopbackTransport;
 pub use multipath::{MultiPathTransport, PathKind, PathTracker};
 pub use node::{EventCallback, NodeConfig, NodeStatus, SyncNode};

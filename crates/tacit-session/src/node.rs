@@ -54,6 +54,9 @@ pub struct NodeConfig {
     /// relay 回退配置（`None` 表示只用直连）。其 `group_id` 会被覆盖为
     /// `quic.group_id`，保证两条路径属于同一设备群组。
     pub relay: Option<RelayClientConfig>,
+    /// LAN discovery over mDNS (`None` = off). Only already-paired devices are
+    /// ever dialled; see [`crate::discovery`].
+    pub lan_discovery: Option<crate::discovery::LanDiscoveryConfig>,
 }
 
 impl Default for NodeConfig {
@@ -65,6 +68,7 @@ impl Default for NodeConfig {
             reconnect_max: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(3),
             relay: None,
+            lan_discovery: None,
         }
     }
 }
@@ -152,6 +156,7 @@ impl SyncNode {
                 "reconnect_min 必须 > 0 且 ≤ reconnect_max".into(),
             ));
         }
+        let identity_pubkey = identity.public_key();
         let authorizer = Arc::new(EngineAuthorizer(engine.clone()));
         let (transport, events) =
             QuicTransport::bind(config.quic.clone(), identity.clone(), authorizer.clone()).await?;
@@ -197,10 +202,17 @@ impl SyncNode {
                 .spawn(move || inbound_loop(inner, events, relay_events, handle))
                 .map_err(|e| CoreError::Internal(format!("启动入站线程失败: {e}")))?
         };
-        let tasks = vec![
+        let mut tasks = vec![
             tokio::spawn(outbound_loop(inner.clone())),
             tokio::spawn(dialer_loop(inner.clone())),
         ];
+        if let Some(cfg) = inner.config.lan_discovery.clone() {
+            tasks.push(tokio::spawn(lan_discovery_loop(
+                inner.clone(),
+                identity_pubkey,
+                cfg,
+            )));
+        }
         info!(
             peer = %engine.peer_id(),
             addr = ?inner.transport.local_addr().ok(),
@@ -562,4 +574,128 @@ async fn dialer_loop(inner: Arc<NodeInner>) {
         }
     }
     debug!("拨号循环退出");
+}
+
+/// LAN discovery: advertise a rotating keyed tag over mDNS and dial trusted peers
+/// whose tag we recognise. Best effort: if the mDNS daemon cannot start (no
+/// multicast on this network), the node keeps working without it.
+async fn lan_discovery_loop(
+    inner: Arc<NodeInner>,
+    my_key: [u8; 32],
+    cfg: crate::discovery::LanDiscoveryConfig,
+) {
+    use crate::discovery::{
+        epoch_at, match_tag, pick_address, random_label, tag, SERVICE_TYPE, TAG_KEY,
+    };
+    use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+
+    let daemon = match ServiceDaemon::new_with_port(cfg.mdns_port) {
+        Ok(d) => d,
+        Err(e) => {
+            warn!(error = %e, "LAN discovery unavailable (mDNS daemon failed to start)");
+            return;
+        }
+    };
+    let local = match inner.transport.local_addr() {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let events = match daemon.browse(SERVICE_TYPE) {
+        Ok(rx) => rx,
+        Err(e) => {
+            warn!(error = %e, "LAN discovery: browse failed");
+            let _ = daemon.shutdown();
+            return;
+        }
+    };
+    let register = |epoch: u64| -> Option<String> {
+        let label = random_label();
+        let props = [("v", "1".to_string()), (TAG_KEY, tag(&my_key, epoch))];
+        let host = format!("{label}.local.");
+        let info = if local.ip().is_unspecified() {
+            ServiceInfo::new(SERVICE_TYPE, &label, &host, (), local.port(), &props[..])
+                .map(|i| i.enable_addr_auto())
+        } else {
+            ServiceInfo::new(
+                SERVICE_TYPE,
+                &label,
+                &host,
+                local.ip(),
+                local.port(),
+                &props[..],
+            )
+        };
+        match info.and_then(|i| {
+            let name = i.get_fullname().to_string();
+            daemon.register(i).map(|_| name)
+        }) {
+            Ok(name) => Some(name),
+            Err(e) => {
+                warn!(error = %e, "LAN discovery: register failed");
+                None
+            }
+        }
+    };
+    let mut current_epoch = epoch_at(std::time::SystemTime::now(), cfg.epoch);
+    let mut registered = register(current_epoch);
+    let mut tick = tokio::time::interval(
+        (cfg.epoch / 4).clamp(Duration::from_secs(1), Duration::from_secs(30)),
+    );
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = inner.cancel.cancelled() => break,
+            _ = tick.tick() => {
+                let e = epoch_at(std::time::SystemTime::now(), cfg.epoch);
+                if e != current_epoch {
+                    // Rotate tag and instance name together.
+                    if let Some(old) = registered.take() {
+                        let _ = daemon.unregister(&old);
+                    }
+                    current_epoch = e;
+                    registered = register(e);
+                }
+            }
+            ev = events.recv_async() => {
+                let Ok(ev) = ev else { break };
+                let ServiceEvent::ServiceResolved(info) = ev else { continue };
+                if registered.as_deref() == Some(info.get_fullname()) {
+                    continue;
+                }
+                let Some(advertised) = info.get_property_val_str(TAG_KEY) else { continue };
+                let engine = inner.session.engine();
+                let trusted: Vec<(PeerId, [u8; 32])> = match engine.trusted_peers() {
+                    Ok(peers) => peers
+                        .into_iter()
+                        .filter_map(|p| {
+                            let raw = hex::decode(&p.device_pubkey).ok()?;
+                            let key: [u8; 32] = raw.try_into().ok()?;
+                            Some((p.peer_id, key))
+                        })
+                        .collect(),
+                    Err(_) => continue,
+                };
+                let epoch = epoch_at(std::time::SystemTime::now(), cfg.epoch);
+                let Some(peer) = match_tag(advertised, &trusted, epoch).cloned() else {
+                    continue;
+                };
+                if inner.transport.is_connected(&peer) {
+                    continue;
+                }
+                let ips = info.get_addresses().iter().map(|a| a.to_ip_addr());
+                let Some(addr) = pick_address(ips, info.get_port()) else { continue };
+                let known = inner.dial.lock().get(&peer).map(|d| d.addr);
+                if known == Some(addr) {
+                    continue; // already dialling it; let the backoff do its job
+                }
+                info!(peer = %peer, %addr, "LAN discovery found a paired device");
+                inner.add_dial_target(peer, addr);
+            }
+        }
+    }
+    if let Some(name) = registered {
+        let _ = daemon.unregister(&name);
+    }
+    let _ = daemon.shutdown();
+    debug!("LAN discovery stopped");
 }

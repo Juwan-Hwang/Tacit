@@ -524,3 +524,57 @@ fn pairing_rejected_by_one_side_trusts_nobody() {
         "未受信任的设备不能被拨号"
     );
 }
+
+/// LAN discovery: two paired devices that were never given each other's address
+/// find each other over mDNS and sync; an unpaired device on the same network is
+/// never dialled. Uses a private mDNS port so the host's responder is not involved.
+#[test]
+fn paired_devices_discover_each_other_on_the_lan() {
+    use tacit_session::{LanDiscoveryConfig, NodeConfig};
+    let mdns_port = 30_000 + (std::process::id() % 20_000) as u16;
+    let start_lan = |e: &TacitEngine| {
+        e.start_network(NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            group_id: "test-group".into(),
+            relay: None,
+            node: Some(NodeConfig {
+                lan_discovery: Some(LanDiscoveryConfig {
+                    mdns_port,
+                    epoch: Duration::from_secs(600),
+                }),
+                ..Default::default()
+            }),
+        })
+        .unwrap()
+    };
+    let a = mem_engine();
+    let b = mem_engine();
+    let stranger = mem_engine();
+    pair(&a, &b);
+    start_lan(&a);
+    start_lan(&b);
+    start_lan(&stranger);
+    wait_connected(&a, &b);
+
+    a.create_document("lan".into(), "note".into()).unwrap();
+    a.create_block("lan".into(), "x".into(), "text".into())
+        .unwrap();
+    a.apply_user_edit("lan".into(), "x".into(), b"found you".to_vec())
+        .unwrap();
+    wait_until("B receives A's edit over the discovered path", || {
+        text(&b, "lan", "x").as_deref() == Some("found you")
+    });
+    // The unpaired device advertised on the same network but was never dialled
+    // and never connected to anybody.
+    std::thread::sleep(Duration::from_millis(500));
+    let sa = a.network_status().unwrap().unwrap();
+    assert!(!sa.known_peers.contains(stranger.peer_id()));
+    assert!(!sa.connected_peers.contains(stranger.peer_id()));
+    let ss = stranger.network_status().unwrap().unwrap();
+    assert!(ss.connected_peers.is_empty(), "{ss:?}");
+    assert!(ss.known_peers.is_empty(), "{ss:?}");
+    assert!(text(&stranger, "lan", "x").is_none());
+    for e in [&a, &b, &stranger] {
+        e.stop_network().unwrap();
+    }
+}
