@@ -1,8 +1,8 @@
-//! 真实网络 QUIC 集成测试（localhost + 真实端口，经设备认证的 0.2 传输 API）。
+//! 真实网络 QUIC 集成测试（localhost + 真实端口，经设备认证的传输 API）。
 //!
 //! - 连接建立与数据/控制帧双向传输
 //! - 网络变化后连接关闭、显式重连恢复
-//! - 连接状态查询（取代 0.1 的 health_check/health_probe）
+//! - 连接状态查询
 //! - 多帧全部送达（注意：每帧独立 QUIC 流，**不保证帧间顺序**；CRDT 导入与顺序无关）
 
 use std::collections::{BTreeSet, HashMap};

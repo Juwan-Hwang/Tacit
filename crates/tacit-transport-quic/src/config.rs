@@ -118,7 +118,7 @@ pub fn peer_id_to_server_name(peer_id: &PeerId) -> CoreResult<ServerName<'static
 
 /// ALPN 协议标识。版本号随 [`tacit_core::frame::PROTOCOL_VERSION`] 变化，
 /// 不兼容的对端会在 TLS 握手阶段就因 ALPN 不匹配而失败，而不是在应用层误解析。
-pub const ALPN_TACIT: &[u8] = b"tacit/2";
+pub const ALPN_TACIT: &[u8] = b"tacit/1";
 
 /// The rustls crypto provider used for every Tacit TLS endpoint (peer, pairing, relay).
 ///
@@ -190,7 +190,7 @@ impl rustls::client::danger::ServerCertVerifier for ChannelBoundServerVerifier {
     }
 }
 
-/// 对等链路的 QUIC 客户端配置：TLS 1.3 only、ALPN `tacit/2`、通道绑定校验器。
+/// 对等链路的 QUIC 客户端配置：TLS 1.3 only、ALPN `tacit/1`、通道绑定校验器。
 pub fn make_peer_client_config(
     transport: Arc<quinn::TransportConfig>,
 ) -> CoreResult<quinn::ClientConfig> {
@@ -217,7 +217,7 @@ pub fn make_peer_client_config_alpn(
     Ok(cfg)
 }
 
-/// 对等链路的 QUIC 服务端配置：每个进程一张临时自签证书，TLS 1.3 only、ALPN `tacit/2`。
+/// 对等链路的 QUIC 服务端配置：每个进程一张临时自签证书，TLS 1.3 only、ALPN `tacit/1`。
 pub fn make_peer_server_config(
     transport: Arc<quinn::TransportConfig>,
 ) -> CoreResult<quinn::ServerConfig> {

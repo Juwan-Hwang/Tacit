@@ -2,7 +2,7 @@
 //!
 //! - [`QuicTransport`]：实现 [`tacit_transport::SyncTransport`]，单 endpoint 同时监听与拨号。
 //! - [`auth`]：TLS 1.3 之上、通过 TLS exporter 通道绑定的 Noise_XX 设备认证。
-//! - [`config`]：rustls/quinn 配置（ALPN `tacit/2`、TLS 1.3 only）。
+//! - [`config`]：rustls/quinn 配置（ALPN `tacit/1`、TLS 1.3 only）。
 //!
 //! 安全模型见仓库根目录的 `SECURITY.md` 与 `docs/THREAT_MODEL.md`。
 

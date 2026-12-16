@@ -1,4 +1,4 @@
-//! Admission proof：relay 准入证明（v2）。
+//! Admission proof：relay 准入证明。
 //!
 //! 一个 proof 同时证明两件事：
 //!
@@ -10,15 +10,12 @@
 //!    劫持别人的转发流量。
 //!
 //! ```text
-//! msg = "tacit-relay-admission-v2" || device_pubkey(32) || timestamp_ms(i64 BE) || nonce(16)
+//! msg = "tacit-relay-admission" || device_pubkey(32) || timestamp_ms(i64 BE) || nonce(16)
 //! ```
 //!
 //! 防重放：服务端校验时间戳窗口（允许双向 `max_age` 的时钟误差），并在窗口内用
 //! [`AdmissionNonceCache`] 记住见过的 nonce；同一 proof 第二次出现即拒绝。
 //! 缓存有容量上限，满时拒绝新注册（fail-closed），不会无界增长。
-//!
-//! 这些设计吸收了 PR #159 / #171 中“nonce 防重放 + 周期清理”的思路，并额外加入
-//! 设备签名绑定。
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,7 +29,7 @@ use tacit_crypto::{DeviceIdentity, PeerPubkey};
 
 type HmacSha256 = Hmac<Sha256>;
 
-const DOMAIN: &[u8] = b"tacit-relay-admission-v2";
+const DOMAIN: &[u8] = b"tacit-relay-admission";
 /// nonce 长度。
 pub const NONCE_LEN: usize = 16;
 /// 编码后的 proof 长度：pubkey 32 + ts 8 + nonce 16 + tag 32 + sig 64。

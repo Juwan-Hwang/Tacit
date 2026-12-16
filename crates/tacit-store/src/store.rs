@@ -133,8 +133,7 @@ impl Store {
         F: FnOnce(&Connection) -> CoreResult<T>,
     {
         // 死锁检测：parking_lot::Mutex 不可重入。只有**当前线程**已持锁时才报错；
-        // 其他线程持锁时正常阻塞等待。（0.1.x 使用 try_lock，导致多线程并发写入时
-        // 事务会随机以“锁已被占用”失败。）
+        // 其他线程持锁时正常阻塞等待（不能用 try_lock，否则并发写入时事务会随机失败）。
         if self.inner.owner.load(Ordering::Acquire) == thread_marker() {
             return Err(CoreError::Store(
                 "transaction() 在同一线程重入：当前线程已持有 conn() 锁（会死锁）。请改用 transaction_with_conn()".into(),
@@ -529,7 +528,7 @@ CREATE INDEX IF NOT EXISTS idx_sync_log_ack ON sync_log(acknowledged_at);
 -- 引用名（secret_ref）。只有显式选择不安全模式时私钥列才非空。
 CREATE TABLE IF NOT EXISTS device_identity (
     id              TEXT PRIMARY KEY DEFAULT 'default',
-    verifying_key   BLOB,
+    verifying_key   BLOB NOT NULL,
     signing_key     BLOB,
     static_private  BLOB,
     secret_ref      TEXT,
@@ -727,7 +726,7 @@ mod tests {
 
     #[test]
     fn transaction_waits_for_other_threads_instead_of_failing() {
-        // 回归：0.1.x 用 try_lock，其他线程持锁时 transaction() 会直接失败。
+        // 其他线程持锁时 transaction() 必须等待而不是失败。
         let store = Store::open_memory().unwrap();
         let holder = store.clone();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
@@ -974,7 +973,7 @@ mod tests {
 
     fn plaintext_identity_rec(seed: u8) -> dao::DeviceIdentityRecord {
         dao::DeviceIdentityRecord {
-            verifying_key: None,
+            verifying_key: [0x02; 32],
             plaintext: Some(dao::PlaintextIdentityKeys {
                 signing_key: zeroize::Zeroizing::new([seed; 32]),
                 static_private: zeroize::Zeroizing::new([seed.wrapping_add(1); 32]),
@@ -1029,27 +1028,6 @@ mod tests {
         let mut neither = plaintext_identity_rec(1);
         neither.plaintext = None;
         assert!(dao::save_device_identity(&conn, &neither).is_err());
-    }
-
-    #[test]
-    fn dao_device_identity_scrub_removes_private_keys() {
-        let store = Store::open_memory().unwrap();
-        let conn = store.conn();
-        dao::save_device_identity(&conn, &plaintext_identity_rec(7)).unwrap();
-        dao::scrub_plaintext_identity(&conn, "tacit/device-identity/abc", &[9u8; 32]).unwrap();
-        let loaded = dao::load_device_identity(&conn).unwrap().unwrap();
-        assert!(loaded.plaintext.is_none());
-        assert_eq!(
-            loaded.secret_ref.as_deref(),
-            Some("tacit/device-identity/abc")
-        );
-        assert_eq!(loaded.verifying_key, Some([9u8; 32]));
-        let raw: Option<Vec<u8>> = conn
-            .query_row("SELECT signing_key FROM device_identity", [], |r| r.get(0))
-            .unwrap();
-        assert!(raw.is_none(), "私钥列必须被置空");
-        // 第二次 scrub 没有明文行可迁移，必须报错而不是静默成功
-        assert!(dao::scrub_plaintext_identity(&conn, "x", &[0u8; 32]).is_err());
     }
 
     #[test]

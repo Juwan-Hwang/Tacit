@@ -30,8 +30,8 @@ fn fresh() -> Pair {
         let ia = Arc::new(DeviceIdentity::generate().expect("id"));
         let ib = Arc::new(DeviceIdentity::generate().expect("id"));
         let (pa, pb) = (ia.peer_id(), ib.peer_id());
-        let a = E2eManager::new(ia.clone(), Arc::new(Allow(vec![ib.public_key()])), "g")
-            .expect("a");
+        let a =
+            E2eManager::new(ia.clone(), Arc::new(Allow(vec![ib.public_key()])), "g").expect("a");
         let b = E2eManager::new(ib, Arc::new(Allow(vec![ia.public_key()])), "g").expect("b");
         // Handshake.
         let mut to_b = vec![a.start_handshake(&pb).expect("hs").expect("hs1")];

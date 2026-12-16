@@ -1,4 +1,4 @@
-//! Fuzz the relay v2 binary protocol and admission-proof decoders.
+//! Fuzz the relay binary protocol and admission-proof decoders.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

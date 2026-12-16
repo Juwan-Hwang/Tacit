@@ -5,9 +5,6 @@
 //!
 //! 设计模式与 [`ForeignEventListener`](crate::listener::ForeignEventListener) 一致：
 //! 通过 UniFFI foreign trait 让宿主平台提供原生安全存储实现。
-//!
-//! 接口设计取自未合并的 PR #159 / #171（security/audit-hardening-v2 / v6），
-//! 在 0.2.0 中接入 `TacitEngine::open_with_secret_storage`。
 
 use std::sync::Arc;
 use tacit_core::CoreResult;

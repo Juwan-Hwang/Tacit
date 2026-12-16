@@ -1170,7 +1170,7 @@ pub fn update_transport_ema(
 
 // ===== 设备身份持久化（#4）=====
 
-/// 明文私钥（仅在显式选择 `InsecurePlaintextDatabase` 或旧版数据库迁移前存在）。
+/// 明文私钥（仅在宿主显式选择 `InsecurePlaintextDatabase` 时存在）。
 pub struct PlaintextIdentityKeys {
     pub signing_key: zeroize::Zeroizing<[u8; 32]>,
     pub static_private: zeroize::Zeroizing<[u8; 32]>,
@@ -1183,10 +1183,10 @@ pub struct PlaintextIdentityKeys {
 ///   安全存储（Keychain / Credential Manager / Secret Service / 宿主注入的
 ///   Keystore），数据库只保存公钥信息与密钥引用名。
 /// - **明文（不安全）**：`secret_ref = None`，`plaintext = Some(..)`。仅当宿主
-///   显式选择不安全模式，或是 0.1.x 旧库尚未迁移时出现。
+///   显式选择不安全模式时出现。
 pub struct DeviceIdentityRecord {
-    /// Ed25519 公钥（0.1.x 旧库为 `None`，可由明文私钥推导）。
-    pub verifying_key: Option<[u8; 32]>,
+    /// Ed25519 公钥。
+    pub verifying_key: [u8; 32],
     pub plaintext: Option<PlaintextIdentityKeys>,
     /// 私钥在安全存储中的键名。
     pub secret_ref: Option<String>,
@@ -1218,7 +1218,7 @@ pub fn save_device_identity(conn: &Connection, rec: &DeviceIdentityRecord) -> Co
         "INSERT INTO device_identity (id, verifying_key, signing_key, static_private, secret_ref, static_public, binding_proof, created_at)
          VALUES ('default', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
-            rec.verifying_key.as_ref().map(|k| &k[..]),
+            &rec.verifying_key[..],
             sk,
             sp,
             rec.secret_ref,
@@ -1228,37 +1228,6 @@ pub fn save_device_identity(conn: &Connection, rec: &DeviceIdentityRecord) -> Co
         ],
     )
     .map_err(store_err)?;
-    Ok(())
-}
-
-/// 把明文身份行原子地切换为安全存储形态：写入 `secret_ref`/`verifying_key`，
-/// 并把两列私钥置 NULL。
-///
-/// 调用前必须已确认私钥成功写入安全存储并读回校验。为降低残留风险，本函数会
-/// 临时开启 `secure_delete`（覆盖被释放页）并在提交后截断 WAL。数据库文件以外
-/// 的残留（文件系统快照、SSD 磨损均衡、备份）无法在应用层消除，见 SECURITY.md。
-pub fn scrub_plaintext_identity(
-    conn: &Connection,
-    secret_ref: &str,
-    verifying_key: &[u8; 32],
-) -> CoreResult<()> {
-    conn.execute_batch("PRAGMA secure_delete=ON;")
-        .map_err(store_err)?;
-    let changed = conn
-        .execute(
-            "UPDATE device_identity
-                SET secret_ref = ?1, verifying_key = ?2, signing_key = NULL, static_private = NULL
-              WHERE id = 'default' AND signing_key IS NOT NULL",
-            params![secret_ref, &verifying_key[..]],
-        )
-        .map_err(store_err)?;
-    // 尽力而为：内存数据库没有 WAL，checkpoint 失败不影响正确性。
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-    if changed != 1 {
-        return Err(CoreError::Store(
-            "迁移身份失败：未找到待迁移的明文身份行".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -1306,7 +1275,13 @@ pub fn load_device_identity(conn: &Connection) -> CoreResult<Option<DeviceIdenti
          FROM device_identity WHERE id = 'default'",
         [],
         |row| {
-            let verifying_key = blob_32(row, 0)?.map(|k| *k);
+            let verifying_key = blob_32(row, 0)?.map(|k| *k).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Null,
+                    "device_identity.verifying_key is NULL".into(),
+                )
+            })?;
             let signing_key = blob_32(row, 1)?;
             let static_private = blob_32(row, 2)?;
             let plaintext = match (signing_key, static_private) {

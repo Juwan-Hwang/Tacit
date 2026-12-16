@@ -188,12 +188,8 @@ impl DeviceIdentity {
         let signing_key = SigningKey::from_bytes(&sk);
         sk.zeroize();
 
-        // 绑定证明：空→重新计算（向后兼容），64 字节→使用传入值，其他→报错
-        let proof = if binding_proof.is_empty() {
-            let msg = binding_message(&static_kp.public);
-            let sig: Signature = signing_key.sign(&msg);
-            sig.to_bytes()
-        } else if binding_proof.len() == 64 {
+        // 绑定证明必须是 64 字节且与密钥对匹配
+        let proof = if binding_proof.len() == 64 {
             let mut arr = [0u8; 64];
             arr.copy_from_slice(binding_proof);
             // 验证传入的绑定证明与密钥对匹配，防止损坏或篡改的 proof 导致后续握手失败
@@ -332,13 +328,11 @@ mod tests {
     }
 
     #[test]
-    fn restore_from_keys_recomputes_binding() {
+    fn restore_from_keys_requires_binding_proof() {
         let id = DeviceIdentity::generate().unwrap();
         let sk = id.signing_key_bytes();
         let static_kp = id.static_keypair().clone();
-        // 传入空 binding_proof，应自动重新计算
-        let restored = DeviceIdentity::from_keys(&sk, static_kp, &[]).unwrap();
-        assert_eq!(id.binding_proof(), restored.binding_proof());
+        assert!(DeviceIdentity::from_keys(&sk, static_kp, &[]).is_err());
     }
 
     // #1: 绑定证明验证测试

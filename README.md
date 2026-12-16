@@ -11,15 +11,13 @@ Conflicts are resolved by CRDTs ([Loro](https://github.com/loro-dev/loro)).
 
 ## Status
 
-**0.3.0 — pre-1.0, suitable for integration and evaluation.** Devices sync
-over a real network with end-to-end tests over real sockets on Linux, macOS
-and Windows, and the FFI crate builds for Android and iOS in CI (also with
-SQLCipher). Wire protocols and on-disk formats may still change before 1.0,
-and the code has not had an external security audit. The frame format is
-unchanged from 0.2 and 0.2 peers ignore the new control messages, but mixed
-0.2/0.3 groups are not tested (0.3 reconnect catch-up relies on digests a 0.2
-peer never answers): upgrade all devices of a group together. 0.1.x is not
-wire-compatible (see [CHANGELOG](CHANGELOG.md)).
+Tacit has no releases and no version history; `main` is the code. Devices
+sync over a real network, with end-to-end tests over real sockets on Linux,
+macOS and Windows, and the core crates' tests also run on an Android emulator
+and an iOS simulator in CI (including SQLCipher). Wire formats and the
+on-disk schema are fixed identifiers with no negotiation and no migrations:
+when they change, all devices change together and databases start fresh. The
+protocol is specified in [docs/protocol.md](docs/protocol.md).
 
 What works:
 
@@ -29,7 +27,10 @@ What works:
   `flush()`, on `stop_network` and when the engine is dropped.
 - Pairing: QR code + 6-digit SAS confirmed on both devices, over a dedicated
   QUIC endpoint.
-- Direct sync over QUIC with mutual device authentication (Noise_XX bound to
+- **Hybrid post-quantum key exchange everywhere**: TLS 1.3 restricted to
+  X25519MLKEM768, and every Noise handshake (direct, pairing, relay E2E) is
+  `XXpsk3` with an ML-KEM-768 secret as the PSK.
+- Direct sync over QUIC with mutual device authentication (Noise bound to
   the TLS session); only paired devices are accepted.
 - **Delta sync**: on reconnect devices exchange version-vector digests and
   send only the operations the other side lacks; periodic **anti-entropy**
@@ -39,27 +40,36 @@ What works:
   find each other over mDNS with a rotating keyed tag; unpaired devices are
   never dialled.
 - Relay fallback with device-to-device end-to-end encryption; the relay
-  forwards ciphertext and cannot impersonate devices. Direct ↔ relay path
-  switches are transparent. Standalone **`tacit-relay`** server binary and
-  Dockerfile.
+  forwards padded ciphertext (optional cover traffic) and cannot impersonate
+  devices. Direct ↔ relay path switches are transparent. Standalone
+  **`tacit-relay`** server binary and Dockerfile.
 - **Revocation sync**: `revoke_device` signs a revocation that spreads to all
   paired devices (also across hops and to devices that were offline), which
-  disconnect the revoked device and reject it from then on; conflict rules
-  cover mutual revocation and re-pairing.
+  disconnect the revoked device and reject it from then on. Ordering uses
+  Lamport clocks; conflict rules cover mutual revocation and re-pairing.
+- **Group key rotation** after a revocation: a new key reaches only the
+  remaining devices, the relay admission secret derived from it replaces the
+  old one (the relay evicts connections that used the retired secret), and
+  remaining links are re-keyed.
 - Device private keys in the OS keychain (macOS, Windows, Linux Secret
   Service) or a host-provided store on iOS/Android.
 - **Database encryption at rest** (opt-in `sqlcipher` feature): SQLCipher
-  with a random key kept in secure storage; plaintext databases are migrated.
+  with a random key kept in secure storage.
 - Compaction with Loro shallow snapshots and a dual-watermark GC.
 
-Not yet (see [threat model](docs/threat-model.md) for the security side):
+Limits (details in the [threat model](docs/threat-model.md)):
 
-- BLE is not a data path: only the presence/OOB codec and a BlueZ presence
-  backend exist; they are not wired into the sync runtime.
-- No post-quantum cryptography; the relay sees routing metadata.
-- Revocation does not take back data a device already has and is honoured
-  only by devices that know the revoking device (details in the threat model).
-- The SMS transport is an experimental codec only.
+- Revocation cannot take back data a device already synced, and is honoured
+  only by devices that know the revoking device. Excluding a revoked device
+  from the relay needs the relay operator to retire the old admission secret.
+- The relay still sees stable per-device routing IDs, padded sizes, timing and
+  online state; hiding them would need relay identity rotation with anonymous
+  credentials, which Tacit does not have.
+- Authentication is classical (Ed25519 / X25519); only key exchange is
+  post-quantum.
+- **Out of scope:** BLE as a data path (`btleplug` has no peripheral role, so
+  two devices cannot connect to each other through it; only a presence codec
+  exists) and SMS (experimental codec only).
 
 ## Quick start
 
@@ -133,8 +143,15 @@ IPHONEOS_DEPLOYMENT_TARGET=13.0 cargo build -p tacit-ffi --target aarch64-apple-
 cargo install --path crates/tacit-relay      # or: docker build -f crates/tacit-relay/Dockerfile .
 tacit-relay init --cert relay-cert.der --key relay-key.der
 tacit-relay print-cert --cert relay-cert.der # certificate clients pin
-TACIT_RELAY_SECRET=<hex group secret> tacit-relay --listen 0.0.0.0:4433
+echo <hex admission secret> > secrets.txt     # ffi_relay_admission_secret_hex()
+tacit-relay --listen 0.0.0.0:4433 --secret-file secrets.txt
 ```
+
+The secret file holds one hex secret per line and is re-read when it changes.
+After a revocation the devices emit `GroupKeyRotated`: add the new secret as a
+line, and remove the old one once the relay's log ("connections per admission
+secret") shows no connection left on it — the relay then evicts whoever still
+uses it.
 
 `tacit-relay --help` lists all options (limits, timeouts; each also settable
 through a `TACIT_RELAY_*` environment variable).
@@ -147,39 +164,40 @@ resume the network with the app lifecycle.
 
 | Crate | Role |
 |---|---|
-| `tacit-core` | IDs, wire frames (v2), Frontier, HLC, events, errors |
+| `tacit-core` | IDs, wire frames, Frontier, HLC, events, errors |
 | `tacit-crdt` | Loro wrapper, Meta-Document, BlockDoc, version vectors, LRU cache |
 | `tacit-store` | SQLite (WAL): identity, peers, acks, snapshots, checkpoints, revocations; optional SQLCipher |
-| `tacit-crypto` | Ed25519 identity, Noise, pairing v2 / SAS, secret storage |
+| `tacit-crypto` | Ed25519 identity, hybrid Noise + ML-KEM-768, pairing / SAS, secret storage |
 | `tacit-transport` | `SyncTransport` trait, frame codec, multiplexer, reassembly |
 | `tacit-transport-quic` | Authenticated QUIC transport and pairing endpoint |
-| `tacit-transport-relay` | Relay v2 server and client, device-to-device E2E |
+| `tacit-transport-relay` | Relay server and client, device-to-device E2E, padding, cover traffic |
 | `tacit-relay` | Standalone relay server binary |
 | `tacit-transport-ble` | BLE presence hints (mock and BlueZ backends) |
 | `tacit-transport-sms` | Data-SMS codec (experimental) |
-| `tacit-sync` | SyncEngine, DocStore, digests / anti-entropy, store-and-forward, revocation rules, GC |
+| `tacit-sync` | SyncEngine, DocStore, digests / anti-entropy, store-and-forward, revocation rules, group key rotation, GC |
 | `tacit-session` | `SyncSession`, `SyncNode` runtime, multipath transport, LAN discovery |
 | `tacit-ffi` | `TacitEngine` API, UniFFI exports |
 | `tacit-bindgen` | UniFFI binding generator CLI |
 | `tacit-tests` | Integration, network end-to-end, convergence, security, stress tests |
 
-Design details: [docs/architecture.md](docs/architecture.md).
+Design details: [docs/architecture.md](docs/architecture.md); wire protocol:
+[docs/protocol.md](docs/protocol.md).
 
 ## Security summary
 
 - Device identity is an Ed25519 key; trust is established only by pairing
   with a 6-digit SAS that covers both devices' keys.
-- Direct links: QUIC/TLS 1.3 plus Noise_XX with TLS-exporter channel binding;
-  unpaired or revoked devices are rejected. Revocations are signed and
-  synced to every paired device.
+- Direct links: QUIC/TLS 1.3 (X25519MLKEM768 only) plus hybrid Noise with
+  TLS-exporter channel binding; unpaired or revoked devices are rejected.
+  Revocations are signed and synced to every paired device, and trigger a
+  group key rotation.
 - Data at rest is plaintext SQLite unless the `sqlcipher` feature is on.
 - Relay links: the relay is untrusted. Admission needs the group secret and a
   device signature (with anti-replay); content is end-to-end encrypted between
   devices with a replay window.
-- The relay does see routing metadata (who talks to whom, sizes, timing,
-  online state), relay paths assume clocks within ±60 s, and there is no
-  post-quantum protection. Read [docs/threat-model.md](docs/threat-model.md)
-  before relying on Tacit.
+- The relay does see routing metadata (who talks to whom, padded sizes,
+  timing, online state) and relay paths assume clocks within ±60 s. Read
+  [docs/threat-model.md](docs/threat-model.md) before relying on Tacit.
 - All wire decoders are bounds-checked and fuzzed (`fuzz/`); `cargo deny`
   runs in CI.
 
@@ -198,8 +216,9 @@ cargo bench -p tacit-sync                # criterion benchmarks (not gated)
 
 CI runs fmt, clippy (default and all features), tests on Linux, Windows and
 macOS, SQLCipher tests, an MSRV check, Android/iOS builds of `tacit-ffi`
-(with and without SQLCipher), `cargo deny`, a relay Docker image smoke test
-and a fuzz smoke run.
+(with and without SQLCipher), test binaries on an Android emulator and an iOS
+simulator, `cargo deny`, a relay Docker image smoke test and a 60 s fuzz smoke
+run per target; a nightly workflow fuzzes longer.
 
 ## License
 

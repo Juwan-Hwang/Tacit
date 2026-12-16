@@ -14,7 +14,7 @@
 //!   [`NoiseHandshake::responder`] 抵御握手重放（依赖双方时钟误差在窗口内）。
 //! - 传输阶段使用**显式 nonce** 的无状态 Noise 传输：每条消息携带
 //!   `session_id(8) || counter(8)`，接收方用滑动窗口拒绝重放；乱序、丢包不会让
-//!   会话“失步”（旧实现使用有状态 Noise 计数器，任一消息丢失即永久解密失败）。
+//!   会话“失步”。
 //! - 大帧按 [`MAX_CHUNK`] 分片，接收方按 `msg_id` 重组，重组缓冲有上限。
 //!
 //! 线格式（relay `Forward.data` / `Incoming.data` 的内容）：

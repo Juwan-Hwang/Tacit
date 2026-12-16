@@ -20,7 +20,6 @@ pub mod event;
 pub mod frame_codec;
 pub mod mdns;
 pub mod multiplexer;
-pub mod negotiation;
 pub mod snapshot_reassembly;
 pub mod store_forward;
 pub mod transport;
@@ -38,7 +37,6 @@ pub use frame_codec::{
 };
 pub use mdns::{DiscoveredPeer, MdnsDiscovery, MDNS_SERVICE_TYPE};
 pub use multiplexer::{ChannelKind, TransportMultiplexer};
-pub use negotiation::CapabilityNegotiator;
 pub use snapshot_reassembly::SnapshotReassembler;
 pub use store_forward::StoreAndForward;
 pub use transport::{PathPreference, SyncTransport, TransportManager};

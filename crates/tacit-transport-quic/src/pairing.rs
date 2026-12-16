@@ -2,12 +2,12 @@
 //!
 //! 配对时双方还不互相信任，因此不能走同步链路（同步链路只接受已配对设备）。
 //! 发起方（展示二维码的已有设备）临时监听一个**独立**的配对端点
-//! （ALPN `tacit-pair/2`），把地址放进二维码的 `bootstrap_hints`；响应方（扫码的新
+//! （ALPN `tacit-pair/1`），把地址放进二维码的 `bootstrap_hints`；响应方（扫码的新
 //! 设备）连接它：
 //!
 //! ```text
 //! TLS 1.3（临时证书，仅机密性）
-//!   └─ Noise_XX，prologue = "tacit-pair-noise-v2" || group || TLS-Exporter(32)
+//!   └─ Noise_XX，prologue = "tacit-pair-noise-v1" || group || TLS-Exporter(32)
 //!        → 双方得到对方经身份绑定证明的 Ed25519 公钥
 //!        → 响应方核对：发起方公钥 == 二维码里的公钥（光学信道，可信）
 //! R → I : PROOF(32) || R 的同步地址(可选)          # 证明 R 扫过二维码（知道盐）
@@ -34,8 +34,8 @@ use crate::config::{
 };
 
 /// 配对端点 ALPN。
-pub const ALPN_PAIRING: &[u8] = b"tacit-pair/2";
-const PROLOGUE_LABEL: &[u8] = b"tacit-pair-noise-v2";
+pub const ALPN_PAIRING: &[u8] = b"tacit-pair/1";
+const PROLOGUE_LABEL: &[u8] = b"tacit-pair-noise-v1";
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-tacit-pair-binding";
 const MAX_MSG: usize = 512;
 const MSG_PROOF: u8 = 1;

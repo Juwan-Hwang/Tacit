@@ -1,4 +1,4 @@
-//! Relay 线协议（v2，二进制）。
+//! Relay 线协议（二进制）。
 //!
 //! 客户端与 relay 之间只有**一条**双向 QUIC 流：
 //!
@@ -19,7 +19,7 @@ use tacit_core::{CoreError, CoreResult, PeerId};
 use crate::admission::{AdmissionProof, PROOF_LEN};
 
 /// relay 连接的 ALPN。
-pub const ALPN_RELAY: &[u8] = b"tacit-relay/2";
+pub const ALPN_RELAY: &[u8] = b"tacit-relay/1";
 
 /// 单条 relay 消息（tag + body）上限：足够容纳一个最大帧的 E2E 密文分片。
 pub const MAX_RELAY_MESSAGE: usize = 80 * 1024;

@@ -26,8 +26,9 @@ fn valid_key_id(id: &str) -> bool {
         .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Open the database at `path` encrypted, creating (or migrating to) an encrypted
-/// database and its key when needed.
+/// Open the database at `path` encrypted, creating the database and its key on
+/// first use. An existing database without a key-id sidecar is refused (it is
+/// either a plaintext database or an encrypted one whose key name was lost).
 pub fn open_encrypted_store(path: &str, storage: &Arc<dyn SecretStorage>) -> CoreResult<Store> {
     let side = sidecar(path);
     let key_id = match std::fs::read_to_string(&side) {
@@ -42,12 +43,14 @@ pub fn open_encrypted_store(path: &str, storage: &Arc<dyn SecretStorage>) -> Cor
             let non_empty = std::fs::metadata(path)
                 .map(|m| m.len() > 0)
                 .unwrap_or(false);
-            let plaintext = tacit_store::is_plaintext_sqlite(Path::new(path))
-                .map_err(|e| CoreError::Store(format!("读取数据库头失败: {e}")))?;
-            if non_empty && !plaintext {
-                return Err(CoreError::Config(format!(
-                    "{path} 已加密，但缺少密钥标识文件 {side}；无法解锁"
-                )));
+            if non_empty {
+                let plaintext = tacit_store::is_plaintext_sqlite(Path::new(path))
+                    .map_err(|e| CoreError::Store(format!("读取数据库头失败: {e}")))?;
+                return Err(CoreError::Config(if plaintext {
+                    format!("{path} 是明文数据库，不能以加密模式打开")
+                } else {
+                    format!("{path} 已加密，但缺少密钥标识文件 {side}；无法解锁")
+                }));
             }
             create_key(storage, &side)?
         }

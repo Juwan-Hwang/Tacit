@@ -1,4 +1,4 @@
-//! Benchmarks for the 0.3 sync and storage paths (informational; not a CI gate).
+//! Benchmarks for the sync and storage paths (informational; not a CI gate).
 //!
 //! - `sync/catch_up`: bringing a peer up to date after the last N of M edits, as a
 //!   version-vector delta (delta-on-reconnect) vs. a full snapshot, export + import.

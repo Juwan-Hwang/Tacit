@@ -1,4 +1,6 @@
-# Tacit architecture (v0.3)
+# Tacit architecture
+
+Wire formats are specified in [protocol.md](protocol.md).
 
 Tacit is a library: the host application (desktop, iOS, Android) embeds it
 through `tacit-ffi` (Rust API + UniFFI bindings for Kotlin/Swift/Python).
@@ -22,22 +24,22 @@ host app (UI, OS permissions, lifecycle)
 │                digests / anti-entropy, revocation rules           │
 ├───────────────┬──────────────────┬───────────────────────────────┤
 │ tacit-crdt    │ tacit-store      │ tacit-crypto                  │
-│ Loro wrapper, │ SQLite (WAL):    │ identity, Noise, pairing v2,  │
-│ MetaDoc,      │ identity, peers, │ secret storage (keyring /     │
-│ BlockDoc, LRU,│ acks, snapshots, │ host-injected)                │
+│ Loro wrapper, │ SQLite (WAL):    │ identity, hybrid Noise (ML-KEM│
+│ MetaDoc,      │ identity, peers, │ -768), pairing, secret storage│
+│ BlockDoc, LRU,│ acks, snapshots, │ (keyring / host-injected)     │
 │ version vecs  │ revocations;     │                               │
 │               │ opt. SQLCipher   │                               │
 ├───────────────┴──────────────────┴───────────────────────────────┤
 │ tacit-transport        SyncTransport trait, frame codec,          │
 │                        multiplexer, snapshot reassembly           │
 │ tacit-transport-quic   authenticated QUIC + pairing endpoint      │
-│ tacit-transport-relay  relay v2 server/client + device E2E        │
+│ tacit-transport-relay  relay server/client + device E2E           │
 │ tacit-relay            standalone relay binary (+ Dockerfile)     │
 │ tacit-transport-ble    presence hints (mock, BlueZ) — not a data  │
 │                        path                                       │
 │ tacit-transport-sms    experimental codec — not a data path       │
 ├──────────────────────────────────────────────────────────────────┤
-│ tacit-core     IDs, frames (v2), Frontier, HLC, events, errors    │
+│ tacit-core     IDs, frames, Frontier, HLC, events, errors         │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -55,8 +57,11 @@ host app (UI, OS permissions, lifecycle)
   is dropped.
 - With the opt-in `sqlcipher` feature and `KeyStorage::Secure`, the database
   is SQLCipher-encrypted with a random 256-bit key kept in secure storage
-  (only the key's name is stored next to the database, in `<db>.keyid`);
-  plaintext databases are migrated on open.
+  (only the key's name is stored next to the database, in `<db>.keyid`).
+  The database is created encrypted; an existing plaintext database is
+  refused in this mode, and there is no conversion in either direction.
+- The schema has a single version (`PRAGMA user_version = 1`); a database
+  with any other version is refused. There are no migrations.
 - Compaction uses Loro shallow snapshots gated by a **dual watermark**: the
   hard frontier (intersection of all active devices' acks) and the soft
   frontier (ignoring devices that have been stale for longer than the
@@ -69,11 +74,12 @@ host app (UI, OS permissions, lifecycle)
 - Private keys live in a `SecretStorage` (`KeyStorage::Secure`): the OS
   keychain on desktop (`keyring` feature, on by default) or a host-provided
   `ForeignSecretStorage` on mobile. SQLite keeps only the public identity and
-  a per-database `secret_ref`. Opening a 0.1.x database migrates plaintext
-  keys into secure storage (write → read back → verify → delete).
-- The trusted set is stored in the peer registry. Pairing v2 adds a device
-  after both users confirm the 6-digit SAS and records the **trust start**
-  time for it.
+  a per-database `secret_ref`. `KeyStorage::InsecurePlaintextDatabase`
+  (explicit opt-in) keeps the keys in SQLite instead; the mode is fixed when
+  the database is created.
+- The trusted set is stored in the peer registry. Pairing adds a device
+  after both users confirm the 6-digit SAS and records its **trust start**
+  as a Lamport timestamp.
 - `revoke_device` signs a `SignedRevocation` and gossips it (see
   *Revocation sync* below); `trusted_devices()` lists the current set.
 
@@ -81,9 +87,10 @@ host app (UI, OS permissions, lifecycle)
 
 `TacitEngine::start_network(NetworkConfig)` starts a `SyncNode`:
 
-1. One UDP socket / QUIC endpoint (ALPN `tacit/2`) listens and dials.
-2. Each connection runs TLS 1.3 with an ephemeral certificate, then Noise_XX
-   on its first bidirectional stream with the TLS exporter in the prologue.
+1. One UDP socket / QUIC endpoint (ALPN `tacit/1`) listens and dials.
+2. Each connection runs TLS 1.3 (X25519MLKEM768 only) with an ephemeral
+   certificate, then the hybrid Noise handshake (XXpsk3 + ML-KEM-768) on its
+   first bidirectional stream with the TLS exporter in the prologue.
    The responder checks the peer's full Ed25519 key against the trusted set
    and acknowledges with one byte; duplicate connections to the same device
    are resolved deterministically.
@@ -123,10 +130,10 @@ Decoding is strict (version must match, no trailing bytes) and never panics.
 The receiver overrides the self-declared `actor_id` with the authenticated
 peer identity.
 
-Flow when two devices connect (0.3):
+Flow when two devices connect:
 
 1. Both sides mark the peer online, re-announce every stored revocation
-   record and send a **SyncDigest** per document: the MetaDoc's and every
+   record and the current group key, and send a **SyncDigest** per document: the MetaDoc's and every
    block's complete version vector (split so each part fits one control
    frame).
 2. Each side compares the peer's digest with its own and pushes exactly the
@@ -154,7 +161,7 @@ checkpoints, 16K chunks, 256 MiB).
 ## Revocation sync
 
 `revoke_device(peer)` creates a `SignedRevocation` (signer id and key, target
-id and key, issue time in ms, reason; Ed25519 over a domain-separated message),
+id and key, Lamport timestamp, reason; Ed25519 over a domain-separated message),
 stores it, applies it and sends it to every online trusted peer. Every device
 that accepts a new record forwards it to its other online peers, and every
 device re-announces all stored records whenever a trusted peer connects, so
@@ -169,8 +176,12 @@ Which records take effect is decided by a pure function of the record set
 (`tacit_sync::revocation::effective_edges`), so devices holding the same
 records agree regardless of arrival order:
 
-1. a record issued before this device (re)started trusting the target is void
-   (re-pairing restores a device);
+Every device keeps a persistent Lamport clock for trust events (issuing a
+record or starting to trust a peer ticks it; verifying a record merges the
+record's timestamp), so "before" and "after" below never depend on wall clocks.
+
+1. a record with a timestamp below this device's trust start for the target
+   is void (re-pairing restores a device);
 2. a record signed by a device that was itself effectively revoked earlier is
    void, **except** that revocations by the record's own target are ignored
    when checking this — so mutual revocation (A revokes B, B revokes A) revokes
@@ -183,11 +194,25 @@ closes their connections after `revocation_grace` (2 s), during which only
 signed revocation records from them are processed. Peers revoked only by
 records that turn out to be void are trusted again (`PeerTrustRestored`).
 Records about this device itself are stored and forwarded but never applied
-to it.
+to it. Data the revoked device already received stays with it.
 
-## Relay v2
+## Group key rotation
 
-- Server (`RelayServer`): QUIC, ALPN `tacit-relay/2`, one bidirectional stream
+After revoking a device, the revoker generates a new 32-byte group key at the
+next epoch and sends it (`ControlType::GroupKey`) only to devices it still
+trusts, with the list of revoked devices that must never receive it. Devices
+forward and re-announce it like revocation records; concurrent rotations
+converge on the highest `(epoch, SHA-256(key))`. The relay admission secret is
+derived from the key: each node re-registers with it (keeping the previous
+secret as a fallback), re-keys its relay E2E sessions and forces a QUIC key
+update on its direct links, and the host gets `CoreEvent::GroupKeyRotated`
+(`ffi_group_key_epoch`, `ffi_relay_admission_secret_hex`). The relay accepts a
+list of secrets (`tacit-relay` re-reads a multi-line secret file every 2 s);
+removing the old one evicts every connection admitted with it.
+
+## Relay
+
+- Server (`RelayServer`): QUIC, ALPN `tacit-relay/1`, one bidirectional stream
   per client, binary length-prefixed protocol (`RelayMessage`: Register,
   Forward, Incoming, PeerOnline/Offline, Ping/Pong…), message size limits,
   connection limit, per-connection token-bucket rate limit and periodic
@@ -200,11 +225,13 @@ to it.
   environment variables, `init` / `print-cert` subcommands, graceful shutdown
   on SIGINT/SIGTERM) with a Dockerfile.
 - Client (`RelayTransport`): pins the relay certificate; runs `E2eManager`
-  for each peer: Noise_XX handshake carried in relay messages, then a
+  for each peer: hybrid Noise handshake carried in relay messages, then a
   stateless transport with explicit `session_id ‖ counter` nonces and a
   128-message replay window, so loss and reordering never desynchronise the
   channel. Messages larger than one relay frame are fragmented (60 KiB
-  chunks, at most 4 partial messages per peer).
+  chunks, at most 4 partial messages per session). Every fragment is padded to
+  a size bucket; optional cover traffic sends empty padded messages at a fixed
+  interval.
 
 ## Testing
 
@@ -219,8 +246,12 @@ to it.
   re-pairing),
   `tacit-transport-quic/tests/auth_transport.rs`,
   `tacit-transport-relay/tests/relay_e2e.rs`, stress tests for the relay.
-- cargo-fuzz targets in `fuzz/` for frame decoding, relay protocol, relay E2E
-  input and pairing payloads.
+- cargo-fuzz targets in `fuzz/`: frame decoding, pairing payloads, relay
+  protocol, relay E2E input, a full relay E2E session, and the hybrid Noise
+  handshake. Each runs 60 s on every push and longer in the nightly workflow.
+- Android emulator (x86_64) and iOS simulator CI jobs run the test binaries of
+  the crypto, store (with SQLCipher), QUIC, relay and FFI crates on the
+  device.
 - Criterion benchmarks (`cargo bench -p tacit-sync`): `sync_benchmarks`
   (queues, watermarks, CRDT edits) and `sync_store` (delta vs snapshot catch-up,
   digests, flush, cold reopen, revocation rules). Not gated in CI.

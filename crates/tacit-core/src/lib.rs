@@ -14,7 +14,6 @@ pub mod ids;
 pub mod model;
 pub mod presence;
 pub mod telemetry;
-pub mod version;
 
 pub use config::TacitConfig;
 pub use error::{CoreError, CoreResult};
@@ -36,8 +35,4 @@ pub use model::{
 pub use presence::{PresenceEntry, PresenceRegistry, PresenceState, DEFAULT_PRESENCE_TTL};
 pub use telemetry::{
     ChannelStats, QueueBacklog, SyncLag, TelemetryCollector, TelemetrySnapshot, DEFAULT_EMA_ALPHA,
-};
-pub use version::{
-    negotiate, NegotiatedCapabilities, NegotiationResult, ProtocolVersion, MAJOR_VERSION,
-    MINOR_VERSION,
 };

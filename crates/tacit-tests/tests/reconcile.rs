@@ -60,9 +60,7 @@ fn reconnect_sends_only_missing_operations() {
     assert!(m.node(1).text("doc", "b7").ends_with("[edit from 2]"));
     assert!(m.node(2).text("doc", "b3").ends_with("[edit from 1]"));
     assert_eq!(m.node(1).text("doc", "new-on-2"), "fresh block");
-    // v0.2 re-sent every changed block as a full snapshot on reconnect (and every
-    // block on the runtime path). The digest exchange must send far less than one
-    // full copy of the document.
+    // The digest exchange must send far less than one full copy of the document.
     assert!(
         sent * 10 < full,
         "reconnect sent {sent} data bytes, a full copy is {full}"
@@ -307,9 +305,8 @@ fn run_random(seed: u64) {
     }
 }
 
-/// Regression (0.2): after a restart the MetaDoc was restored from the *latest*
-/// snapshot row of the document, which is usually a block snapshot, so the block
-/// list vanished until a peer re-sent the MetaDoc.
+/// After a restart the MetaDoc must be restored from its own snapshot row, not
+/// from the latest snapshot of the document (usually a block snapshot).
 #[test]
 fn meta_doc_survives_restart_after_block_writes() {
     use tacit_core::{BlockKind, PeerId};

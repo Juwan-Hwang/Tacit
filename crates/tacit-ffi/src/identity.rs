@@ -1,4 +1,4 @@
-//! 设备身份生命周期：加载 / 生成 / 迁移 / 重置，私钥默认放在平台安全存储。
+//! 设备身份生命周期：加载 / 生成 / 重置，私钥默认放在平台安全存储。
 //!
 //! # 存储形态
 //!
@@ -11,14 +11,10 @@
 //! | [`KeyStorage::Secure`] | 平台钥匙串 / 宿主注入的 Keystore | **默认、生产** |
 //! | [`KeyStorage::InsecurePlaintextDatabase`] | SQLite 明文 | 只有宿主显式选择时 |
 //!
-//! # 迁移
-//!
-//! 0.1.x 的数据库把私钥明文存在 SQLite 中。选择安全存储打开这样的数据库时：
-//! 1. 把私钥写入安全存储；
-//! 2. 读回并逐字节校验；
-//! 3. 在一条 `UPDATE` 中写入引用名并把两列私钥置 NULL（`secure_delete` + WAL 截断）。
-//!
-//! 任一步失败都不会删除明文副本，下次启动重试。崩溃最多留下一个孤立的钥匙串条目。
+//! A database is bound to the storage mode it was created with: a database whose
+//! key lives in secure storage cannot be opened in insecure mode, and a database
+//! created in insecure mode cannot be opened with secure storage. There is no
+//! conversion between the two.
 //!
 //! # 安全默认
 //!
@@ -110,7 +106,7 @@ fn identity_from_plaintext(rec: &dao::DeviceIdentityRecord) -> CoreResult<Device
 /// 把安全存储里取出的身份与数据库公钥信息交叉校验，防止钥匙串条目被替换/串号。
 fn check_matches_record(id: &DeviceIdentity, rec: &dao::DeviceIdentityRecord) -> CoreResult<()> {
     let static_ok = id.static_keypair().public.as_slice() == rec.static_public.as_slice();
-    let vk_ok = rec.verifying_key.is_none_or(|vk| vk == id.public_key());
+    let vk_ok = rec.verifying_key == id.public_key();
     if static_ok && vk_ok {
         Ok(())
     } else {
@@ -138,7 +134,7 @@ fn store_and_verify(
     Ok(())
 }
 
-/// 加载设备身份；不存在时生成并保存；0.1.x 明文身份按需迁移到安全存储。
+/// 加载设备身份；不存在时生成并保存。
 pub fn load_or_create_identity(store: &Store, storage: &KeyStorage) -> CoreResult<DeviceIdentity> {
     let existing = {
         let conn = store.conn();
@@ -158,16 +154,11 @@ pub fn load_or_create_identity(store: &Store, storage: &KeyStorage) -> CoreResul
                 check_matches_record(&id, &rec)?;
                 Ok(id)
             }
-            (None, Some(_)) => {
-                // 0.1.x 明文身份 → 迁移
-                let id = identity_from_plaintext(&rec)?;
-                let secret_ref = new_secret_ref();
-                store_and_verify(secure.as_ref(), &secret_ref, &id)?;
-                let conn = store.conn();
-                dao::scrub_plaintext_identity(&conn, &secret_ref, &id.public_key())?;
-                tracing::info!("设备私钥已从数据库明文迁移到平台安全存储");
-                Ok(id)
-            }
+            (None, Some(_)) => Err(CoreError::Config(
+                "该数据库以 InsecurePlaintextDatabase 模式创建（私钥明文保存在数据库中），\
+                 不能以安全存储模式打开"
+                    .into(),
+            )),
             _ => Err(CoreError::Store("device_identity 记录形态损坏".into())),
         },
         (Some(rec), KeyStorage::InsecurePlaintextDatabase) => {
@@ -177,7 +168,9 @@ pub fn load_or_create_identity(store: &Store, storage: &KeyStorage) -> CoreResul
                 ));
             }
             tracing::warn!("以 InsecurePlaintextDatabase 模式加载设备身份：私钥明文保存在数据库中");
-            identity_from_plaintext(&rec)
+            let id = identity_from_plaintext(&rec)?;
+            check_matches_record(&id, &rec)?;
+            Ok(id)
         }
         // ---- 首次启动 ----
         (None, KeyStorage::Secure(secure)) => {
@@ -185,7 +178,7 @@ pub fn load_or_create_identity(store: &Store, storage: &KeyStorage) -> CoreResul
             let secret_ref = new_secret_ref();
             store_and_verify(secure.as_ref(), &secret_ref, &id)?;
             let rec = dao::DeviceIdentityRecord {
-                verifying_key: Some(id.public_key()),
+                verifying_key: id.public_key(),
                 plaintext: None,
                 secret_ref: Some(secret_ref.clone()),
                 static_public: id.static_keypair().public.to_vec(),
@@ -206,7 +199,7 @@ pub fn load_or_create_identity(store: &Store, storage: &KeyStorage) -> CoreResul
             );
             let id = DeviceIdentity::generate()?;
             let rec = dao::DeviceIdentityRecord {
-                verifying_key: Some(id.public_key()),
+                verifying_key: id.public_key(),
                 plaintext: Some(dao::PlaintextIdentityKeys {
                     signing_key: Zeroizing::new(id.signing_key_bytes()),
                     static_private: Zeroizing::new(id.static_keypair().private),
@@ -257,7 +250,7 @@ mod tests {
             .secret_ref
             .unwrap()
             .starts_with("tacit/device-identity/"));
-        assert_eq!(rec.verifying_key, Some(id.public_key()));
+        assert_eq!(rec.verifying_key, id.public_key());
         let raw: (Option<Vec<u8>>, Option<Vec<u8>>) = conn
             .query_row(
                 "SELECT signing_key, static_private FROM device_identity",
@@ -279,22 +272,14 @@ mod tests {
     }
 
     #[test]
-    fn legacy_plaintext_identity_is_migrated_and_scrubbed() {
+    fn storage_mode_is_fixed_at_creation() {
         let store = Store::open_memory().unwrap();
-        let legacy =
-            load_or_create_identity(&store, &KeyStorage::InsecurePlaintextDatabase).unwrap();
-        let (mem, ks) = secure();
-        let migrated = load_or_create_identity(&store, &ks).unwrap();
-        assert_eq!(
-            migrated.public_key(),
-            legacy.public_key(),
-            "迁移不能改变身份"
-        );
-        let rec = dao::load_device_identity(&store.conn()).unwrap().unwrap();
-        assert!(rec.plaintext.is_none(), "迁移后数据库不得残留明文私钥");
-        let stored = mem.load_secret(rec.secret_ref.as_deref().unwrap()).unwrap();
-        assert!(stored.is_some());
-        // 迁移后不能再以不安全模式打开
+        load_or_create_identity(&store, &KeyStorage::InsecurePlaintextDatabase).unwrap();
+        let (_mem, ks) = secure();
+        assert!(load_or_create_identity(&store, &ks).is_err());
+
+        let store = Store::open_memory().unwrap();
+        load_or_create_identity(&store, &ks).unwrap();
         assert!(load_or_create_identity(&store, &KeyStorage::InsecurePlaintextDatabase).is_err());
     }
 
@@ -347,10 +332,5 @@ mod tests {
         let ks = KeyStorage::Secure(Arc::new(FailingStorage));
         assert!(load_or_create_identity(&store, &ks).is_err());
         assert!(dao::load_device_identity(&store.conn()).unwrap().is_none());
-        // 迁移失败时明文副本必须保留，等待下次重试
-        load_or_create_identity(&store, &KeyStorage::InsecurePlaintextDatabase).unwrap();
-        assert!(load_or_create_identity(&store, &ks).is_err());
-        let rec = dao::load_device_identity(&store.conn()).unwrap().unwrap();
-        assert!(rec.plaintext.is_some());
     }
 }

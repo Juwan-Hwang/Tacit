@@ -56,29 +56,18 @@ fn engine_database_is_encrypted_and_key_lives_in_secure_storage() {
 }
 
 #[test]
-fn existing_plaintext_database_is_migrated() {
+fn existing_plaintext_database_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("old.db");
+    let path = dir.path().join("plain.db");
     let p = path.to_str().unwrap();
     {
-        // A 0.2-style plaintext database with content.
         let e = TacitEngine::new(p, "77").unwrap();
-        e.create_document("legacy-doc".into(), "note".into())
-            .unwrap();
-        e.create_block("legacy-doc".into(), "b".into(), "text".into())
-            .unwrap();
-        e.apply_user_edit("legacy-doc".into(), "b".into(), b"kept".to_vec())
+        e.create_document("plain-doc".into(), "note".into())
             .unwrap();
         e.request_fast_resume().unwrap();
     }
     assert!(tacit_store::is_plaintext_sqlite(&path).unwrap());
     let keychain: Arc<dyn SecretStorage> = Arc::new(InMemoryStorage::new());
-    let e = TacitEngine::open_with_storage(p, KeyStorage::Secure(keychain)).unwrap();
-    assert!(!tacit_store::is_plaintext_sqlite(&path).unwrap());
-    assert!(!contains(&path, b"legacy-doc"));
-    assert_eq!(
-        e.get_block_content("legacy-doc".into(), "b".into())
-            .unwrap(),
-        b"kept"
-    );
+    assert!(TacitEngine::open_with_storage(p, KeyStorage::Secure(keychain)).is_err());
+    assert!(tacit_store::is_plaintext_sqlite(&path).unwrap());
 }

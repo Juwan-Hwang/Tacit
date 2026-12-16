@@ -182,7 +182,8 @@ async fn run(opts: RelayOptions) -> Result<(), String> {
 }
 
 /// Re-read the secret file when it changes and apply it: new secrets are accepted,
-/// connections admitted with a removed secret are closed.
+/// connections admitted with a removed secret are closed. Also logs per-secret
+/// connection counts while more than one secret is accepted.
 async fn reload_secrets(
     server: std::sync::Arc<RelayServer>,
     path: PathBuf,
@@ -190,8 +191,20 @@ async fn reload_secrets(
 ) {
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_usage = Vec::new();
     loop {
         tick.tick().await;
+        // While several secrets are accepted (a rotation is in progress), log how
+        // many connections use each one, so the operator sees when the old secret
+        // can be removed.
+        let usage = server.admission_secret_usage();
+        if usage.len() > 1 && usage != last_usage {
+            info!(
+                ?usage,
+                "connections per admission secret (secret file order)"
+            );
+        }
+        last_usage = usage;
         match config::read_secret_file(&path) {
             Ok(secrets) if secrets != current => {
                 match server.set_admission_secrets(secrets.clone()) {

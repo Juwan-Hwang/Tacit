@@ -59,8 +59,8 @@ impl DocStore {
 
     /// BlockDoc 缓存键：`<doc_id 字节长度>:<doc_id><block_id>`。
     ///
-    /// 0.1.x 只用 block_id 作键，不同文档里同名 block（例如都叫 `b1`）会在缓存中
-    /// 互相覆盖，导致读写到错误文档的数据。长度前缀保证编码无歧义、可逆。
+    /// 只用 block_id 作键会让不同文档里同名 block（例如都叫 `b1`）在缓存中互相
+    /// 覆盖。长度前缀保证编码无歧义、可逆。
     fn cache_key(doc_id: &DocId, block_id: &BlockId) -> BlockId {
         BlockId::new(format!(
             "{}:{}{}",
@@ -91,8 +91,8 @@ impl DocStore {
 
     /// 插入缓存，并保证**脏 block 不会因 LRU 淘汰而丢失编辑**。
     ///
-    /// 0.1.x 忽略了 `insert` 返回的被淘汰条目，而 `flush_dirty_blocks` 只持久化仍在
-    /// 缓存中的脏 block——一个已编辑但未 flush 的 block 被挤出缓存后，其编辑永久丢失。
+    /// `flush_dirty_blocks` 只持久化仍在缓存中的脏 block，所以被 `insert` 淘汰的脏
+    /// 条目必须在这里落盘，否则其编辑会丢失。
     fn cache_insert(
         &self,
         doc_id: &DocId,
@@ -153,7 +153,7 @@ impl DocStore {
         meta.set_doc_kind(kind)?;
         let frontier = meta.frontier()?;
         let snap = meta.export_snapshot()?;
-        // doc 记录与 meta snapshot 原子落盘（0.1.x 不写 snapshot，重启后丢失 meta）。
+        // doc 记录与 meta snapshot 原子落盘（否则重启后丢失 meta）。
         self.store.transaction(|conn| {
             dao::insert_snapshot(
                 conn,
@@ -189,10 +189,8 @@ impl DocStore {
         let conn = self.store.conn();
         let _doc_rec = dao::get_doc(&conn, doc_id)?
             .ok_or_else(|| CoreError::DocNotFound(doc_id.to_string()))?;
-        // Restore the MetaDoc from *its own* snapshot row ("meta"). 0.2 used the most
-        // recent snapshot of the document regardless of its id, which after a restart
-        // could be a block snapshot: the document then lost its block list until a
-        // peer re-sent the MetaDoc (and a device offline at restart could not render it).
+        // Restore the MetaDoc from *its own* snapshot row ("meta"), never from the most
+        // recent snapshot of the document (that is usually a block snapshot).
         let meta = if let Some((blob, _, _)) =
             dao::get_snapshot(&conn, doc_id, &CheckpointId::new("meta"))?
         {
