@@ -365,14 +365,18 @@ fn dependency_wait_and_retry() {
         )
         .unwrap();
 
-    // 请求同步，应产生 SendData 动作
+    // 请求同步：0.3 起先交换版本向量摘要（delta-on-reconnect），数据由对端按摘要推送
     engine
         .request_sync(pid(2), SyncReason::UserForeground)
         .unwrap();
     let actions = engine.drain_actions();
-    assert!(actions
-        .iter()
-        .any(|a| matches!(a, SyncAction::SendData { .. })));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        SyncAction::SendControl {
+            msg: tacit_transport::ControlMsg::SyncDigest(_),
+            ..
+        }
+    )));
 
     // 模拟依赖等待：入队一个 block fetch
     let now = Instant::now();

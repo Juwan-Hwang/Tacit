@@ -35,6 +35,9 @@ use tracing::{debug, info, warn};
 use crate::multipath::{MultiPathTransport, PathKind, PathTracker};
 use crate::SyncSession;
 
+/// While the network runs, dirty blocks are written at least this often.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
 /// 事件回调（在节点内部线程上调用，实现必须快速返回）。
 pub type EventCallback = Arc<dyn Fn(CoreEvent) + Send + Sync>;
 
@@ -54,6 +57,14 @@ pub struct NodeConfig {
     /// relay 回退配置（`None` 表示只用直连）。其 `group_id` 会被覆盖为
     /// `quic.group_id`，保证两条路径属于同一设备群组。
     pub relay: Option<RelayClientConfig>,
+    /// LAN discovery over mDNS (`None` = off). Only already-paired devices are
+    /// ever dialled; see [`crate::discovery`].
+    pub lan_discovery: Option<crate::discovery::LanDiscoveryConfig>,
+    /// How long the connection of a device revoked by a *gossiped* revocation stays
+    /// open after the revocation. Everything it sends is already rejected except
+    /// signed revocation records, so a concurrent (mutual) revocation it had in
+    /// flight still arrives. Local revocations (`remove_peer`) disconnect at once.
+    pub revocation_grace: Duration,
 }
 
 impl Default for NodeConfig {
@@ -65,6 +76,8 @@ impl Default for NodeConfig {
             reconnect_max: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(3),
             relay: None,
+            lan_discovery: None,
+            revocation_grace: Duration::from_secs(2),
         }
     }
 }
@@ -102,6 +115,8 @@ struct NodeInner {
     multipath: Arc<MultiPathTransport>,
     paths: PathTracker,
     dial: Mutex<HashMap<PeerId, DialState>>,
+    /// Revoked peers whose connections close at the given instant.
+    pending_disconnect: Mutex<HashMap<PeerId, Instant>>,
     wake_outbound: Notify,
     wake_dialer: Notify,
     cancel: CancellationToken,
@@ -152,6 +167,8 @@ impl SyncNode {
                 "reconnect_min 必须 > 0 且 ≤ reconnect_max".into(),
             ));
         }
+        let identity_pubkey = identity.public_key();
+        engine.set_local_pubkey(&identity_pubkey);
         let authorizer = Arc::new(EngineAuthorizer(engine.clone()));
         let (transport, events) =
             QuicTransport::bind(config.quic.clone(), identity.clone(), authorizer.clone()).await?;
@@ -173,6 +190,7 @@ impl SyncNode {
             multipath,
             paths: PathTracker::default(),
             dial: Mutex::new(HashMap::new()),
+            pending_disconnect: Mutex::new(HashMap::new()),
             wake_outbound: Notify::new(),
             wake_dialer: Notify::new(),
             cancel: CancellationToken::new(),
@@ -197,10 +215,17 @@ impl SyncNode {
                 .spawn(move || inbound_loop(inner, events, relay_events, handle))
                 .map_err(|e| CoreError::Internal(format!("启动入站线程失败: {e}")))?
         };
-        let tasks = vec![
+        let mut tasks = vec![
             tokio::spawn(outbound_loop(inner.clone())),
             tokio::spawn(dialer_loop(inner.clone())),
         ];
+        if let Some(cfg) = inner.config.lan_discovery.clone() {
+            tasks.push(tokio::spawn(lan_discovery_loop(
+                inner.clone(),
+                identity_pubkey,
+                cfg,
+            )));
+        }
         info!(
             peer = %engine.peer_id(),
             addr = ?inner.transport.local_addr().ok(),
@@ -261,12 +286,7 @@ impl SyncNode {
 
     /// 停止拨号某 peer 并断开所有路径。
     pub fn remove_peer(&self, peer_id: &PeerId) {
-        self.inner.dial.lock().remove(peer_id);
-        self.inner.transport.remove_peer_addr(peer_id);
-        self.inner.transport.close_peer(peer_id);
-        if let Some(r) = &self.inner.relay {
-            r.close_peer(peer_id);
-        }
+        self.inner.disconnect_peer(peer_id);
     }
 
     /// 通知节点有本地变更待发送（低延迟路径；不调用也会在下个 tick 发送）。
@@ -401,12 +421,55 @@ impl NodeInner {
 
     fn emit_events(&self) {
         let events = self.session.drain_events();
-        if let Some(cb) = &self.on_event {
-            for action in events {
-                if let SyncAction::EmitEvent(ev) = action {
+        for action in events {
+            if let SyncAction::EmitEvent(ev) = action {
+                // A revoked device is no longer dialled and auth already rejects new
+                // connections; its open connections close after the grace period.
+                if let CoreEvent::PeerRevoked { peer_id } = &ev {
+                    self.dial.lock().remove(peer_id);
+                    self.transport.remove_peer_addr(peer_id);
+                    self.pending_disconnect
+                        .lock()
+                        .entry(peer_id.clone())
+                        .or_insert_with(|| Instant::now() + self.config.revocation_grace);
+                }
+                if let Some(cb) = &self.on_event {
                     cb(ev);
                 }
             }
+        }
+    }
+
+    /// Close the connections of revoked peers whose grace period is over.
+    fn close_revoked_due(&self) {
+        let now = Instant::now();
+        let due: Vec<PeerId> = {
+            let mut p = self.pending_disconnect.lock();
+            let due: Vec<PeerId> = p
+                .iter()
+                .filter(|(_, at)| **at <= now)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &due {
+                p.remove(k);
+            }
+            due
+        };
+        for peer in due {
+            // Re-trusted in the meantime (re-pairing, void revocation): keep it.
+            if !self.session.engine().is_peer_trusted(&peer) {
+                self.disconnect_peer(&peer);
+            }
+        }
+    }
+
+    fn disconnect_peer(&self, peer_id: &PeerId) {
+        self.pending_disconnect.lock().remove(peer_id);
+        self.dial.lock().remove(peer_id);
+        self.transport.remove_peer_addr(peer_id);
+        self.transport.close_peer(peer_id);
+        if let Some(r) = &self.relay {
+            r.close_peer(peer_id);
         }
     }
 }
@@ -497,6 +560,7 @@ fn inbound_loop(
 async fn outbound_loop(inner: Arc<NodeInner>) {
     let mut tick = tokio::time::interval(inner.config.tick_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_flush = Instant::now();
     loop {
         tokio::select! {
             _ = inner.cancel.cancelled() => break,
@@ -508,6 +572,15 @@ async fn outbound_loop(inner: Arc<NodeInner>) {
             warn!(error = %e, "驱动出站队列失败");
         }
         inner.emit_events();
+        inner.close_revoked_due();
+        // Bound the window of write-behind local edits that a crash could lose.
+        let ds = inner.session.engine().doc_store();
+        if last_flush.elapsed() >= FLUSH_INTERVAL && ds.has_dirty_blocks() {
+            if let Err(e) = ds.flush_dirty_blocks() {
+                warn!(error = %e, "periodic flush of local edits failed");
+            }
+            last_flush = Instant::now();
+        }
     }
     debug!("出站循环退出");
 }
@@ -562,4 +635,128 @@ async fn dialer_loop(inner: Arc<NodeInner>) {
         }
     }
     debug!("拨号循环退出");
+}
+
+/// LAN discovery: advertise a rotating keyed tag over mDNS and dial trusted peers
+/// whose tag we recognise. Best effort: if the mDNS daemon cannot start (no
+/// multicast on this network), the node keeps working without it.
+async fn lan_discovery_loop(
+    inner: Arc<NodeInner>,
+    my_key: [u8; 32],
+    cfg: crate::discovery::LanDiscoveryConfig,
+) {
+    use crate::discovery::{
+        epoch_at, match_tag, pick_address, random_label, tag, SERVICE_TYPE, TAG_KEY,
+    };
+    use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+
+    let daemon = match ServiceDaemon::new_with_port(cfg.mdns_port) {
+        Ok(d) => d,
+        Err(e) => {
+            warn!(error = %e, "LAN discovery unavailable (mDNS daemon failed to start)");
+            return;
+        }
+    };
+    let local = match inner.transport.local_addr() {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let events = match daemon.browse(SERVICE_TYPE) {
+        Ok(rx) => rx,
+        Err(e) => {
+            warn!(error = %e, "LAN discovery: browse failed");
+            let _ = daemon.shutdown();
+            return;
+        }
+    };
+    let register = |epoch: u64| -> Option<String> {
+        let label = random_label();
+        let props = [("v", "1".to_string()), (TAG_KEY, tag(&my_key, epoch))];
+        let host = format!("{label}.local.");
+        let info = if local.ip().is_unspecified() {
+            ServiceInfo::new(SERVICE_TYPE, &label, &host, (), local.port(), &props[..])
+                .map(|i| i.enable_addr_auto())
+        } else {
+            ServiceInfo::new(
+                SERVICE_TYPE,
+                &label,
+                &host,
+                local.ip(),
+                local.port(),
+                &props[..],
+            )
+        };
+        match info.and_then(|i| {
+            let name = i.get_fullname().to_string();
+            daemon.register(i).map(|_| name)
+        }) {
+            Ok(name) => Some(name),
+            Err(e) => {
+                warn!(error = %e, "LAN discovery: register failed");
+                None
+            }
+        }
+    };
+    let mut current_epoch = epoch_at(std::time::SystemTime::now(), cfg.epoch);
+    let mut registered = register(current_epoch);
+    let mut tick = tokio::time::interval(
+        (cfg.epoch / 4).clamp(Duration::from_secs(1), Duration::from_secs(30)),
+    );
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = inner.cancel.cancelled() => break,
+            _ = tick.tick() => {
+                let e = epoch_at(std::time::SystemTime::now(), cfg.epoch);
+                if e != current_epoch {
+                    // Rotate tag and instance name together.
+                    if let Some(old) = registered.take() {
+                        let _ = daemon.unregister(&old);
+                    }
+                    current_epoch = e;
+                    registered = register(e);
+                }
+            }
+            ev = events.recv_async() => {
+                let Ok(ev) = ev else { break };
+                let ServiceEvent::ServiceResolved(info) = ev else { continue };
+                if registered.as_deref() == Some(info.get_fullname()) {
+                    continue;
+                }
+                let Some(advertised) = info.get_property_val_str(TAG_KEY) else { continue };
+                let engine = inner.session.engine();
+                let trusted: Vec<(PeerId, [u8; 32])> = match engine.trusted_peers() {
+                    Ok(peers) => peers
+                        .into_iter()
+                        .filter_map(|p| {
+                            let raw = hex::decode(&p.device_pubkey).ok()?;
+                            let key: [u8; 32] = raw.try_into().ok()?;
+                            Some((p.peer_id, key))
+                        })
+                        .collect(),
+                    Err(_) => continue,
+                };
+                let epoch = epoch_at(std::time::SystemTime::now(), cfg.epoch);
+                let Some(peer) = match_tag(advertised, &trusted, epoch).cloned() else {
+                    continue;
+                };
+                if inner.transport.is_connected(&peer) {
+                    continue;
+                }
+                let ips = info.get_addresses().iter().map(|a| a.to_ip_addr());
+                let Some(addr) = pick_address(ips, info.get_port()) else { continue };
+                let known = inner.dial.lock().get(&peer).map(|d| d.addr);
+                if known == Some(addr) {
+                    continue; // already dialling it; let the backoff do its job
+                }
+                info!(peer = %peer, %addr, "LAN discovery found a paired device");
+                inner.add_dial_target(peer, addr);
+            }
+        }
+    }
+    if let Some(name) = registered {
+        let _ = daemon.unregister(&name);
+    }
+    let _ = daemon.shutdown();
+    debug!("LAN discovery stopped");
 }

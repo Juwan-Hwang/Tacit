@@ -14,5 +14,7 @@ pub mod meta_doc;
 
 pub use block_doc::BlockDoc;
 pub use cache::BlockDocCache;
-pub use converter::{format_peer_id, parse_peer_id, LoroExport, LoroPeerId};
+pub use converter::{
+    format_peer_id, parse_peer_id, snapshot_version_vector, vv_to_frontier, LoroExport, LoroPeerId,
+};
 pub use meta_doc::MetaDoc;

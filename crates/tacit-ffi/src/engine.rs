@@ -73,6 +73,9 @@ impl TacitEngine {
             ..Default::default()
         };
         let engine = Arc::new(DefaultSyncEngine::new(doc_store.clone(), engine_config));
+        if let Some(id) = &identity {
+            engine.set_local_pubkey(&id.public_key());
+        }
         Self {
             doc_store,
             engine,
@@ -99,7 +102,15 @@ impl TacitEngine {
         let store = if store_path.is_empty() {
             Store::open_memory()?
         } else {
-            Store::open(store_path)?
+            match &key_storage {
+                // With the `sqlcipher` feature the database is encrypted at rest; its
+                // key is kept next to the device keys in secure storage.
+                #[cfg(feature = "sqlcipher")]
+                KeyStorage::Secure(storage) => {
+                    crate::db_key::open_encrypted_store(store_path, storage)?
+                }
+                _ => Store::open(store_path)?,
+            }
         };
         let identity = Arc::new(crate::identity::load_or_create_identity(
             &store,
@@ -506,6 +517,12 @@ impl TacitEngine {
         Ok(result)
     }
 
+    /// Write all dirty (write-behind) blocks to the store now. Returns the
+    /// number of blocks written.
+    pub fn flush(&self) -> CoreResult<usize> {
+        self.doc_store.flush_dirty_blocks()
+    }
+
     /// 处理依赖等待重试。
     pub fn process_pending(&self) -> CoreResult<()> {
         self.engine.process_pending(Instant::now())
@@ -576,6 +593,11 @@ impl Drop for TacitEngine {
             if let Err(e) = self.stop_network() {
                 tracing::warn!(error = %e, "drop 时停止网络失败");
             }
+        }
+        // Local edits are written behind (batched); without this an engine that never
+        // started the network lost every edit since the last flush when dropped.
+        if let Err(e) = self.doc_store.flush_dirty_blocks() {
+            tracing::error!(error = %e, "drop 时落盘本地编辑失败");
         }
     }
 }
@@ -895,6 +917,12 @@ impl TacitEngine {
     /// 集成层应定期调用此方法（如每 1s）。
     pub fn ffi_process_pending(&self) -> Result<(), crate::error::TacitFfiError> {
         Ok(self.process_pending()?)
+    }
+
+    /// Persist all pending local edits now (call when the app moves to the
+    /// background). Returns the number of blocks written.
+    pub fn ffi_flush(&self) -> Result<u64, crate::error::TacitFfiError> {
+        Ok(self.flush()? as u64)
     }
 
     /// 触发 Hot-Path 模式（Apple 设备短暂唤醒）。

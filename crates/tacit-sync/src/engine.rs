@@ -33,6 +33,10 @@ use crate::pending::{PendingBlockFetch, PendingFetchQueue};
 use crate::priority_queue::PriorityQueue;
 use crate::watermarks::WatermarkCalculator;
 
+mod revocation_sync;
+
+mod reconcile;
+
 /// 解析 `host:port` 或 IPv6 端点字符串为 [`tacit_core::Endpoint`]。
 ///
 /// 纯字符串解析，**不执行 DNS 查询**（避免阻塞异步线程 + 保留主机名供 TLS/SNI）。
@@ -119,20 +123,23 @@ pub enum SyncAction {
 /// peer 同步状态。
 #[derive(Debug, Clone)]
 struct PeerSyncState {
-    /// peer 已知的 frontier（按 doc 聚合）。
+    /// Frontier from the peer's summary (aggregated, informational only — never used
+    /// as a delta base because it is not per document).
     known_frontier: Frontier,
+    /// Per-document lower bound of the peer's MetaDoc version vector (same rules as
+    /// `block_frontiers`). Empty / absent → snapshot.
+    meta_frontiers: std::collections::HashMap<DocId, Frontier>,
     /// 最后一次在线时间（用于 stale 判定）。
     last_seen: SystemTime,
     /// 是否在线。
     online: bool,
-    /// per-block 已知 frontier：我们已知该 peer 持有的每个 block 的最新 frontier。
+    /// Per-block lower bound of what the peer holds.
     ///
-    /// 仅在 `apply_remote_block_delta`（收到 peer 发来的 block 数据）时更新，
-    /// 确保只在传输确认成功后才走 delta 路径。
-    ///
-    /// 冷启动 / 首次同步时为空 → `run_push_pull` 走 snapshot 路径（同旧行为）。
-    /// 不做乐观更新——乐观更新在发送失败时会导致 `export_block_delta` 返回空 delta
-    /// （Ok 而非 Err），snapshot 回退不触发，peer 永久缺失基座数据。
+    /// Set from the peer's [`tacit_transport::SyncDigest`] (its complete version
+    /// vector, exact when sent) or from an anti-entropy hash match, and merged with
+    /// the remote entries of data the peer sent us. It is **never** advanced
+    /// optimistically on send: a lost frame must not make us believe the peer has
+    /// data it lacks. Cleared when the peer goes offline. Empty → snapshot.
     block_frontiers: std::collections::HashMap<(DocId, BlockId), Frontier>,
 }
 
@@ -164,8 +171,15 @@ pub struct DefaultSyncEngine {
     /// 当 peer 被 handle_introduce 提升为 Trusted 时，从此集合移除。
     untrusted_cache: Mutex<std::collections::HashSet<PeerId>>,
     actions: PriorityQueue,
+    /// Next anti-entropy round per online peer.
+    anti_entropy_due: Mutex<std::collections::HashMap<PeerId, Instant>>,
+    /// Peers we have sent our full digest to since they (re)connected.
+    digest_sent: Mutex<std::collections::HashSet<PeerId>>,
     telemetry: Arc<TelemetryCollector>,
     hot_path: HotPathController,
+    /// Hex Ed25519 public key of this device (verifies our own revocation records
+    /// when they are gossiped back to us).
+    local_pubkey_hex: Mutex<Option<String>>,
     config: EngineConfig,
 }
 
@@ -176,6 +190,13 @@ pub struct EngineConfig {
     pub soft_watermark_timeout: Duration,
     pub backoff_init: Duration,
     pub backoff_max: Duration,
+    /// Interval between anti-entropy probes per peer (`0` disables anti-entropy).
+    pub anti_entropy_interval: Duration,
+    /// Delay of the first anti-entropy probe after a peer connects.
+    pub anti_entropy_initial_delay: Duration,
+    /// Forward changes imported from one peer to the other online peers
+    /// (multi-hop convergence in non-fully-connected topologies).
+    pub forward_remote_changes: bool,
 }
 
 impl Default for EngineConfig {
@@ -185,6 +206,9 @@ impl Default for EngineConfig {
             soft_watermark_timeout: Duration::from_secs(60 * 60 * 24 * 3),
             backoff_init: Duration::from_millis(200),
             backoff_max: Duration::from_secs(2),
+            anti_entropy_interval: Duration::from_secs(30),
+            anti_entropy_initial_delay: Duration::from_secs(3),
+            forward_remote_changes: true,
         }
     }
 }
@@ -216,6 +240,7 @@ impl DefaultSyncEngine {
                                 last_seen: SystemTime::now(),
                                 online: false,
                                 block_frontiers: std::collections::HashMap::new(),
+                                meta_frontiers: std::collections::HashMap::new(),
                             },
                         );
                     }
@@ -234,8 +259,11 @@ impl DefaultSyncEngine {
             peer_states,
             untrusted_cache: Mutex::new(std::collections::HashSet::new()),
             actions: PriorityQueue::new(),
+            anti_entropy_due: Mutex::new(std::collections::HashMap::new()),
+            digest_sent: Mutex::new(std::collections::HashSet::new()),
             telemetry: Arc::new(TelemetryCollector::default()),
             hot_path: HotPathController::default(),
+            local_pubkey_hex: Mutex::new(None),
             config,
         }
     }
@@ -275,6 +303,14 @@ impl DefaultSyncEngine {
         // 1. 更新 DB 中的 trust_state
         let conn = self.doc_store.store().conn();
         let existing = tacit_store::dao::get_peer(&conn, peer_id)?;
+        // (Re)starting to trust a peer sets its trust-start floor: revocations of it
+        // issued before now are void (see `crate::revocation`).
+        if existing
+            .as_ref()
+            .is_none_or(|r| r.trust_state != tacit_core::TrustState::Trusted)
+        {
+            tacit_store::dao::set_trust_start(&conn, peer_id, revocation_sync::now_ms())?;
+        }
         match existing {
             Some(mut record) => {
                 record.trust_state = tacit_core::TrustState::Trusted;
@@ -326,6 +362,7 @@ impl DefaultSyncEngine {
                 last_seen: SystemTime::now(),
                 online: false,
                 block_frontiers: std::collections::HashMap::new(),
+                meta_frontiers: std::collections::HashMap::new(),
             });
 
         tracing::info!(peer = %peer_id, "peer 信任状态已升级为 Trusted");
@@ -395,7 +432,15 @@ impl DefaultSyncEngine {
         let mut states = self.peer_states.lock();
         if let Some(state) = states.get_mut(peer_id) {
             state.online = false;
+            // Forget what we believed the peer holds: it is re-learnt from its digest on
+            // reconnect, and a stale belief could only ever make deltas larger.
+            state.known_frontier = Frontier::new();
+            state.block_frontiers.clear();
+            state.meta_frontiers.clear();
         }
+        drop(states);
+        self.anti_entropy_due.lock().remove(peer_id);
+        self.digest_sent.lock().remove(peer_id);
     }
 
     /// DocStore 引用（供 session 层导出 delta 响应 NeedRanges）。
@@ -509,11 +554,17 @@ impl DefaultSyncEngine {
                 retries = fetch.retries, "重试拉取缺失 block"
             );
             // 从 observed_frontier 增量拉取，避免每次从头拉取完整 delta
+            // Ask from our *current* complete version vector, so the peer sends exactly
+            // what is still missing (falls back to the recorded observation).
+            let since = self
+                .doc_store
+                .block_vv(&fetch.doc_id, &fetch.block_id)
+                .unwrap_or_else(|_| fetch.observed_frontier.clone());
             self.push_action(SyncAction::RequestDelta {
                 peer_id: fetch.peer_id.clone(),
                 doc_id: fetch.doc_id.clone(),
                 block_id: Some(fetch.block_id.clone()),
-                since: fetch.observed_frontier.clone(),
+                since,
                 priority: Priority::High,
             });
             // 重新入队等待下次重试
@@ -643,6 +694,12 @@ impl DefaultSyncEngine {
                         .or_insert(remote_frontier);
                 }
             }
+            if let Err(e) = self.forward_remote_change(doc_id, Some(block_id), peer_id) {
+                if matches!(e, CoreError::Store(_) | CoreError::Internal(_)) {
+                    return Err(e);
+                }
+                warn!(doc = %doc_id, block = %block_id, error = %e, "forwarding block change failed");
+            }
         }
         Ok(())
     }
@@ -716,8 +773,8 @@ impl DefaultSyncEngine {
     /// （文档/block 本地不存在时请求完整快照）。
     fn request_catch_up(&self, peer_id: &PeerId, doc_id: &DocId, block_id: Option<&BlockId>) {
         let since = match block_id {
-            Some(b) => self.doc_store.block_frontier(doc_id, b).unwrap_or_default(),
-            None => self.doc_store.meta_frontier(doc_id).unwrap_or_default(),
+            Some(b) => self.doc_store.block_vv(doc_id, b).unwrap_or_default(),
+            None => self.doc_store.meta_vv(doc_id).unwrap_or_default(),
         };
         debug!(peer = %peer_id, doc = %doc_id, block = ?block_id, "数据依赖缺失，请求对端增量");
         self.push_action(SyncAction::RequestDelta {
@@ -746,23 +803,39 @@ impl DefaultSyncEngine {
             self.request_catch_up(peer_id, doc_id, None);
         }
         if result.changed {
-            // 获取 peer 已知的 meta frontier，作为 block 的 expected_frontier
-            // （peer 的 meta 到此 frontier 时引用的 block 应可拉取到此版本）
-            let peer_known_frontier = {
+            if let Err(e) = self.forward_remote_change(doc_id, None, peer_id) {
+                if matches!(e, CoreError::Store(_) | CoreError::Internal(_)) {
+                    return Err(e);
+                }
+                warn!(doc = %doc_id, error = %e, "forwarding meta change failed");
+            }
+            // What we know the sender holds for each block (from its digest or from data it
+            // sent). A block we hold less of than that is fetched from it.
+            let peer_block_known: std::collections::HashMap<BlockId, Frontier> = {
                 let states = self.peer_states.lock();
                 states
                     .get(peer_id)
-                    .map(|s| s.known_frontier.clone())
+                    .map(|s| {
+                        s.block_frontiers
+                            .iter()
+                            .filter(|((d, _), _)| d == doc_id)
+                            .map(|((_, b), f)| (b.clone(), f.clone()))
+                            .collect()
+                    })
                     .unwrap_or_default()
             };
 
             // 检查是否有新 block 需要拉取
             let blocks = self.doc_store.list_active_blocks(doc_id)?;
             for block in blocks {
-                let local_frontier = self.doc_store.block_frontier(doc_id, &block.block_id);
-                // 入队条件：block 完全缺失，或本地 block frontier 落后于 peer 已知 frontier
+                let local_frontier = self.doc_store.block_vv(doc_id, &block.block_id);
+                let peer_known_frontier = peer_block_known
+                    .get(&block.block_id)
+                    .cloned()
+                    .unwrap_or_default();
+                // 入队条件：block 完全缺失，或本地 block 版本向量落后于对端已知版本向量。
                 // 本次 meta 新引入、本地尚无内容的 block 也必须拉取：它的数据帧
-                // 可能先于 meta 到达而被丢弃，且 peer 已知 frontier 可能为空。
+                // 可能先于 meta 到达而被丢弃。
                 let newly_registered = !known_before.contains(&block.block_id);
                 let need_fetch = match &local_frontier {
                     Err(_) => true,
@@ -841,7 +914,12 @@ impl DefaultSyncEngine {
                             .cloned()
                     });
                     let since_block = block_frontier.unwrap_or_default();
-                    online.push((peer_id.clone(), state.known_frontier.clone(), since_block));
+                    let since_meta = state
+                        .meta_frontiers
+                        .get(doc_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    online.push((peer_id.clone(), since_meta, since_block));
                 } else {
                     offline.push(peer_id.clone());
                 }
@@ -1243,125 +1321,6 @@ impl DefaultSyncEngine {
         Ok(())
     }
 
-    /// 执行 push/pull 会话。
-    fn run_push_pull(&self, peer_id: &PeerId, doc_id: &DocId) -> CoreResult<()> {
-        let local_meta_frontier = self.doc_store.meta_frontier(doc_id)?;
-        let (peer_frontier, peer_block_frontiers) = {
-            let peer_state = self.peer_states.lock();
-            peer_state
-                .get(peer_id)
-                .map(|s| (s.known_frontier.clone(), s.block_frontiers.clone()))
-                .unwrap_or_default()
-        };
-
-        // 1. 优先同步 MetaDoc：如果本地 meta frontier 不被 peer 覆盖，推送
-        if !peer_frontier.covers(&local_meta_frontier) {
-            let delta = self
-                .doc_store
-                .export_meta_delta(doc_id, &peer_frontier)
-                .or_else(|_| self.doc_store.export_meta_snapshot(doc_id))?;
-            self.push_action(SyncAction::SendData {
-                peer_id: peer_id.clone(),
-                doc_id: doc_id.clone(),
-                block_id: None,
-                bytes: delta,
-                priority: Priority::High,
-                path: PathPreference::Any,
-                entry_id: None,
-            });
-        }
-        // 2. 如果 peer 的 meta frontier 比本地新，请求拉取
-        if !local_meta_frontier.covers(&peer_frontier) {
-            self.push_action(SyncAction::RequestDelta {
-                peer_id: peer_id.clone(),
-                doc_id: doc_id.clone(),
-                block_id: None,
-                since: local_meta_frontier.clone(),
-                priority: Priority::High,
-            });
-        }
-
-        // 3. 检查各 block 的缺口
-        let blocks = self.doc_store.list_active_blocks(doc_id)?;
-        for block in blocks {
-            let local_block_frontier = self.doc_store.block_frontier(doc_id, &block.block_id)?;
-            // 增量 block 同步：若已知 peer 的 block frontier（非空），则导出 delta
-            // （仅发送对端缺失的部分）；否则回退到完整 snapshot。
-            // delta 导出失败时也回退到 snapshot，保证正确性。
-            let peer_bf = peer_block_frontiers
-                .get(&(doc_id.clone(), block.block_id.clone()))
-                .cloned()
-                .unwrap_or_default();
-
-            // 覆盖门控：检查 peer 是否已持有此 block 的全部已知条目。
-            // peer_bf 只含远端条目（不含本地 peer 的），所以：
-            // 1. 非本地条目：直接检查 peer_bf.covers(non_local_frontier)
-            // 2. 本地条目：peer_bf 不包含本地条目（设计决策），无法确认 peer 是否已收到。
-            //    如果 local_block_frontier 有本地条目（即我们编辑过此 block），
-            //    必须推送——peer 可能还没有我们的编辑。
-            // 注意：不能 skip RequestDelta pull——即使 peer 已覆盖非本地条目，
-            // peer 可能有本地缺失的更新需要拉取。
-            let skip_push = if !peer_bf.is_empty() {
-                let local_pid = self.peer_id().0.as_str();
-                let has_local_entries = local_block_frontier
-                    .entries()
-                    .any(|(peer, _)| peer == local_pid);
-                if has_local_entries {
-                    // 我们有本地编辑，但 peer_bf 不含本地条目，
-                    // 无法确认 peer 是否已收到——必须推送。
-                    false
-                } else {
-                    let non_local_frontier = Frontier::from_iter(
-                        local_block_frontier
-                            .entries()
-                            .filter(|(peer, _)| *peer != local_pid)
-                            .map(|(peer, seq)| (PeerId::new(peer), seq)),
-                    );
-                    !non_local_frontier.is_empty() && peer_bf.covers(&non_local_frontier)
-                }
-            } else {
-                false
-            };
-
-            if !skip_push {
-                let delta = if peer_bf.is_empty() {
-                    self.doc_store
-                        .export_block_snapshot(doc_id, &block.block_id)?
-                } else {
-                    self.doc_store
-                        .export_block_delta(doc_id, &block.block_id, &peer_bf)
-                        .or_else(|_| {
-                            self.doc_store
-                                .export_block_snapshot(doc_id, &block.block_id)
-                        })?
-                };
-                self.push_action(SyncAction::SendData {
-                    peer_id: peer_id.clone(),
-                    doc_id: doc_id.clone(),
-                    block_id: Some(block.block_id.clone()),
-                    bytes: delta,
-                    priority: Priority::High,
-                    path: PathPreference::Any,
-                    entry_id: None,
-                });
-                // 不在此处乐观更新 block_frontiers。
-                // block_frontiers 仅在 apply_remote_block_delta（收到对端确认数据）时更新，
-                // 确保只在传输成功后才走 delta 路径。乐观更新会导致发送失败后
-                // export_block_delta 返回空 delta（Ok 而非 Err），snapshot 回退不触发，
-                // peer 永久缺失基座数据。
-            }
-            // 始终拉取 peer 的更新（即使我们跳过了推送）。
-            self.push_action(SyncAction::RequestDelta {
-                peer_id: peer_id.clone(),
-                doc_id: doc_id.clone(),
-                block_id: Some(block.block_id.clone()),
-                since: local_block_frontier,
-                priority: Priority::High,
-            });
-        }
-        Ok(())
-    }
-
     /// 推送动作到优先级队列。
     ///
     /// 公开供 session 层（tacit-session）在响应 NeedRanges 等场景下直接入队。
@@ -1424,6 +1383,7 @@ impl DefaultSyncEngine {
                 last_seen: now,
                 online: true,
                 block_frontiers: Default::default(),
+                meta_frontiers: Default::default(),
             });
         if let Some(s) = states.get_mut(peer_id) {
             s.online = true;
@@ -1512,6 +1472,10 @@ impl SyncEngine for DefaultSyncEngine {
                 .get(&peer_id)
                 .map(|s| s.block_frontiers.clone())
                 .unwrap_or_default();
+            let meta_frontiers = states
+                .get(&peer_id)
+                .map(|s| s.meta_frontiers.clone())
+                .unwrap_or_default();
             // 若 summary.frontier 为空（如 FFI 宿主不携带 frontier 信息），
             // 保留已有的 known_frontier，避免覆盖 delta 优化基线。
             // FFI 路径（ffi_on_peer_summary）总是传空 frontier，
@@ -1533,6 +1497,7 @@ impl SyncEngine for DefaultSyncEngine {
                     last_seen: SystemTime::now(),
                     online: summary.online,
                     block_frontiers,
+                    meta_frontiers,
                 },
             );
             was_offline
@@ -1591,7 +1556,7 @@ impl SyncEngine for DefaultSyncEngine {
                                 let states = self.peer_states.lock();
                                 states
                                     .get(&peer_id)
-                                    .map(|s| s.known_frontier.clone())
+                                    .and_then(|s| s.meta_frontiers.get(&rec.doc_id).cloned())
                                     .unwrap_or_default()
                             };
 
@@ -1712,14 +1677,9 @@ impl SyncEngine for DefaultSyncEngine {
         }));
         // 同步前先刷新脏 block，确保最新编辑已持久化
         self.doc_store.flush_dirty_blocks()?;
-        // 先收集 doc 列表再释放 conn 锁，避免 run_push_pull 内部再次获取 conn 导致死锁
-        let docs = {
-            let conn = self.doc_store.store().conn();
-            tacit_store::dao::list_docs(&conn)?
-        };
-        for doc in docs {
-            self.run_push_pull(&peer_id, &doc.doc_id)?;
-        }
+        // Delta-on-reconnect: exchange complete version vectors; each side pushes
+        // exactly what the other is missing (see `reconcile`).
+        self.send_all_digests(&peer_id)?;
         self.push_action(SyncAction::EmitEvent(
             tacit_core::CoreEvent::SyncCompleted { peer_id },
         ));

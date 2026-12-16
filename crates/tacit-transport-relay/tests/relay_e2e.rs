@@ -261,3 +261,82 @@ async fn reconnects_after_relay_restart_and_reports_offline() {
     ta.ensure_session(&b.peer_id()).await.unwrap();
     server2.close();
 }
+
+async fn register_raw(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    addr: SocketAddr,
+    proof: &tacit_transport_relay::AdmissionProof,
+) -> Option<RelayMessage> {
+    use tacit_transport_relay::protocol::{read_message, write_message};
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(tacit_transport_quic::tls_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![tacit_transport_relay::ALPN_RELAY.to_vec()];
+    let cc = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+    ));
+    let ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let conn = ep.connect_with(cc, addr, "tacit").unwrap().await.unwrap();
+    let (mut s, mut r) = conn.open_bi().await.unwrap();
+    write_message(&mut s, &RelayMessage::Register(proof.clone()))
+        .await
+        .unwrap();
+    read_message(&mut r).await.ok().flatten()
+}
+
+/// The nonce cache is in memory; a proof captured before a relay restart must not
+/// be replayable against the restarted relay (it is still inside its 60 s window).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registration_captured_before_restart_is_rejected_after_restart() {
+    let (cert, key) = tacit_transport_quic::generate_self_signed_cert().unwrap();
+    let cfg = RelayServerConfig::new("127.0.0.1:0".parse().unwrap(), SECRET.to_vec());
+    let first = Arc::new(RelayServer::bind(cfg.clone(), cert.clone(), key.clone_key()).unwrap());
+    let addr1 = first.local_addr().unwrap();
+    let s = first.clone();
+    tokio::spawn(async move { s.run().await });
+
+    let id = DeviceIdentity::generate().unwrap();
+    let proof = generate_proof(&id, SECRET).unwrap();
+    assert_eq!(
+        register_raw(cert.clone(), addr1, &proof).await,
+        Some(RelayMessage::RegisterOk)
+    );
+    first.close();
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // "Restarted" relay: fresh process state, same certificate and secret.
+    let second = Arc::new(RelayServer::bind(cfg.clone(), cert.clone(), key.clone_key()).unwrap());
+    let addr2 = second.local_addr().unwrap();
+    let s = second.clone();
+    tokio::spawn(async move { s.run().await });
+    assert!(matches!(
+        register_raw(cert.clone(), addr2, &proof).await,
+        Some(RelayMessage::RegisterDenied { .. }) | None
+    ));
+    // A fresh proof is fine.
+    let fresh = generate_proof(&id, SECRET).unwrap();
+    assert_eq!(
+        register_raw(cert.clone(), addr2, &fresh).await,
+        Some(RelayMessage::RegisterOk)
+    );
+    second.close();
+
+    // Control: with the floor disabled, the captured proof is accepted again — this
+    // is the window the floor closes.
+    let mut open = cfg.clone();
+    open.reject_proofs_before_start = false;
+    let third = Arc::new(RelayServer::bind(open, cert.clone(), key.clone_key()).unwrap());
+    let addr3 = third.local_addr().unwrap();
+    let s = third.clone();
+    tokio::spawn(async move { s.run().await });
+    assert_eq!(
+        register_raw(cert.clone(), addr3, &proof).await,
+        Some(RelayMessage::RegisterOk)
+    );
+    third.close();
+}

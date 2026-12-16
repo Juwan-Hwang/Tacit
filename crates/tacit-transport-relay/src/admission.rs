@@ -178,10 +178,19 @@ pub fn verify_proof(
 }
 
 /// 服务端 nonce 去重缓存（有界、按时间过期）。
+///
+/// The cache lives in memory. To make a restart safe without persisting it, the
+/// cache also enforces a **floor**: proofs whose timestamp is older than the moment
+/// the cache was created are rejected. Every proof a client could have used before
+/// the restart is therefore dead after it, and the replay window the restart would
+/// otherwise reopen (up to the proof lifetime) is closed. A client whose clock lags
+/// the relay's is refused until its clock passes the floor (at most the skew); it
+/// simply retries with a fresh proof.
 pub struct AdmissionNonceCache {
     inner: Mutex<NonceInner>,
     capacity: usize,
     ttl_ms: i64,
+    floor_ms: Option<i64>,
 }
 
 struct NonceInner {
@@ -199,11 +208,33 @@ impl AdmissionNonceCache {
             }),
             capacity: capacity.max(1),
             ttl_ms: i64::try_from(ttl_secs.saturating_mul(1000)).unwrap_or(i64::MAX),
+            floor_ms: Some(now_ms()),
         }
     }
 
-    /// 首次见到返回 Ok；重放或缓存已满返回错误。
-    pub fn check_and_insert(&self, nonce: &[u8; NONCE_LEN]) -> CoreResult<()> {
+    /// Like [`Self::new`] but without the start-time floor (only safe when the cache
+    /// outlives every proof it could see, e.g. in tests).
+    pub fn without_floor(ttl_secs: u64, capacity: usize) -> Self {
+        Self {
+            floor_ms: None,
+            ..Self::new(ttl_secs, capacity)
+        }
+    }
+
+    /// Proofs issued before this instant (ms since the Unix epoch) are rejected.
+    pub fn floor_ms(&self) -> Option<i64> {
+        self.floor_ms
+    }
+
+    /// 首次见到返回 Ok；重放、早于启动时刻（floor）或缓存已满返回错误。
+    pub fn check_and_insert(&self, nonce: &[u8; NONCE_LEN], timestamp_ms: i64) -> CoreResult<()> {
+        if let Some(floor) = self.floor_ms {
+            if timestamp_ms < floor {
+                return Err(CoreError::Crypto(
+                    "admission proof 早于 relay 启动时刻（可能是重启前截获的重放）".into(),
+                ));
+            }
+        }
         let now = now_ms();
         let mut g = self.inner.lock();
         Self::evict(&mut g, now, self.ttl_ms);
@@ -253,7 +284,7 @@ pub fn verify_proof_with_replay(
     cache: &AdmissionNonceCache,
 ) -> CoreResult<PeerId> {
     let peer = verify_proof(proof, secret, max_age_secs)?;
-    cache.check_and_insert(&proof.nonce)?;
+    cache.check_and_insert(&proof.nonce, proof.timestamp_ms)?;
     Ok(peer)
 }
 
@@ -343,17 +374,42 @@ mod tests {
     #[test]
     fn cache_is_bounded() {
         let cache = AdmissionNonceCache::new(120, 2);
-        cache.check_and_insert(&[1; 16]).unwrap();
-        cache.check_and_insert(&[2; 16]).unwrap();
-        assert!(cache.check_and_insert(&[3; 16]).is_err());
+        let t = now_ms();
+        cache.check_and_insert(&[1; 16], t).unwrap();
+        cache.check_and_insert(&[2; 16], t).unwrap();
+        assert!(cache.check_and_insert(&[3; 16], t).is_err());
     }
 
     #[test]
     fn cache_expires() {
         let cache = AdmissionNonceCache::new(0, 10);
-        cache.check_and_insert(&[1; 16]).unwrap();
+        cache.check_and_insert(&[1; 16], now_ms()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         cache.cleanup();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn proofs_issued_before_restart_are_rejected() {
+        let d = id();
+        // Captured before the relay (re)started: valid signature, fresh nonce for the
+        // new process, inside the 60 s window — but it predates the floor.
+        let captured = generate_proof(&d, b"s").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let restarted = AdmissionNonceCache::new(120, 100);
+        assert!(restarted.floor_ms().unwrap() > captured.timestamp_ms);
+        let err = verify_proof_with_replay(&captured, b"s", 60, &restarted).unwrap_err();
+        assert!(err.to_string().contains("启动"), "{err}");
+        assert!(
+            restarted.is_empty(),
+            "a rejected proof must not consume cache space"
+        );
+        // A proof made after the restart is accepted, once.
+        let fresh = generate_proof(&d, b"s").unwrap();
+        assert!(verify_proof_with_replay(&fresh, b"s", 60, &restarted).is_ok());
+        assert!(verify_proof_with_replay(&fresh, b"s", 60, &restarted).is_err());
+        // Without the floor the captured proof would have been accepted.
+        let no_floor = AdmissionNonceCache::without_floor(120, 100);
+        assert!(verify_proof_with_replay(&captured, b"s", 60, &no_floor).is_ok());
     }
 }

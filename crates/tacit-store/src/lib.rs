@@ -7,7 +7,27 @@
 
 pub mod compression;
 pub mod dao;
+#[cfg(feature = "sqlcipher")]
+pub mod encryption;
 pub mod store;
+
+/// Whether `path` is an existing, non-empty **plaintext** SQLite database
+/// (its first 16 bytes are the SQLite header). An encrypted (SQLCipher) file,
+/// an empty file or a missing file return `false`.
+pub fn is_plaintext_sqlite(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut header = [0u8; 16];
+    match f.read_exact(&mut header) {
+        Ok(()) => Ok(&header == b"SQLite format 3\0"),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 
 pub use dao::{
     best_anchor, cleanup_acknowledged, delete_checkpoint, delete_old_snapshots, delete_snapshot,

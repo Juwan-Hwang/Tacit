@@ -182,6 +182,12 @@ pub enum ControlType {
     Revoke = 8,
     KeyRotate = 9,
     SyncIntent = 10,
+    /// 0.3: per-document version-vector digest (delta-on-reconnect / anti-entropy).
+    SyncDigest = 11,
+    /// 0.3: compact per-document digest hashes (periodic anti-entropy probe).
+    DigestHashes = 12,
+    /// 0.3: signed device revocation record (gossiped to every trusted device).
+    SignedRevocation = 13,
 }
 
 impl ControlType {
@@ -197,6 +203,9 @@ impl ControlType {
             8 => Some(Self::Revoke),
             9 => Some(Self::KeyRotate),
             10 => Some(Self::SyncIntent),
+            11 => Some(Self::SyncDigest),
+            12 => Some(Self::DigestHashes),
+            13 => Some(Self::SignedRevocation),
             _ => None,
         }
     }

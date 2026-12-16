@@ -76,6 +76,11 @@ impl BlockDoc {
         frontiers_to_frontier(&self.doc.state_frontiers())
     }
 
+    /// 完整版本向量（oplog 中每个 peer 的 op 数），用于精确的同步摘要与增量基线。
+    pub fn version_vector(&self) -> Frontier {
+        crate::converter::vv_to_frontier(&self.doc.oplog_vv())
+    }
+
     /// 提交当前未提交事务。
     pub fn commit(&self) {
         self.doc.commit();

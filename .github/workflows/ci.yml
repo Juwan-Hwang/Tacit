@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "overhaul/**"]
+    branches: [main, "overhaul/**", "improve/**"]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -72,6 +72,24 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --locked --no-fail-fast
 
+  sqlcipher:
+    name: test (SQLCipher, Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: System dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update reported errors"
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config libssl-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sqlcipher
+      - name: Encrypted store + engine tests (system libcrypto)
+        run: cargo test -p tacit-store -p tacit-ffi --features tacit-store/sqlcipher,tacit-ffi/sqlcipher --locked --no-fail-fast
+      - name: Encrypted store + engine tests (vendored OpenSSL)
+        run: cargo test -p tacit-store -p tacit-ffi --features tacit-store/sqlcipher-vendored-openssl,tacit-ffi/sqlcipher-vendored-openssl --locked --no-fail-fast
+
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest
@@ -119,6 +137,13 @@ jobs:
           cargo ndk -t ${{ matrix.abi }} --platform 24 build -p tacit-ffi --locked --release
       - name: Check artifact
         run: ls -l target/${{ matrix.target }}/release/libtacit_ffi.so
+      - name: Build tacit-ffi with SQLCipher (vendored OpenSSL)
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:?NDK not found on runner}"
+          # OpenSSL's Configure locates the NDK toolchain through ANDROID_NDK_ROOT.
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          cargo ndk -t ${{ matrix.abi }} --platform 24 build -p tacit-ffi --features sqlcipher-vendored-openssl --locked --release
+          ls -l target/${{ matrix.target }}/release/libtacit_ffi.so
 
   ios:
     name: iOS (${{ matrix.target }})
@@ -144,6 +169,10 @@ jobs:
         run: cargo build -p tacit-ffi --target ${{ matrix.target }} --locked --release
       - name: Check artifact
         run: ls -l target/${{ matrix.target }}/release/libtacit_ffi.a
+      - name: Build tacit-ffi with SQLCipher (CommonCrypto)
+        run: |
+          cargo build -p tacit-ffi --features sqlcipher --target ${{ matrix.target }} --locked --release
+          ls -l target/${{ matrix.target }}/release/libtacit_ffi.a
 
   deny:
     name: cargo-deny
@@ -153,6 +182,18 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories bans licenses sources
+
+  relay-image:
+    name: relay Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f crates/tacit-relay/Dockerfile -t tacit-relay:ci .
+      - name: smoke test the image
+        run: |
+          docker run --rm tacit-relay:ci --version
+          docker run --rm --entrypoint sh tacit-relay:ci -c \
+            'tacit-relay init --cert /data/c.der --key /data/k.der && tacit-relay print-cert --cert /data/c.der'
 
   fuzz:
     name: fuzz (build + 60s smoke per target)

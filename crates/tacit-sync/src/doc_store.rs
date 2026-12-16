@@ -189,8 +189,13 @@ impl DocStore {
         let conn = self.store.conn();
         let _doc_rec = dao::get_doc(&conn, doc_id)?
             .ok_or_else(|| CoreError::DocNotFound(doc_id.to_string()))?;
-        // 尝试从最新 snapshot 恢复 MetaDoc
-        let meta = if let Some((_, blob, _, _)) = dao::get_latest_snapshot(&conn, doc_id)? {
+        // Restore the MetaDoc from *its own* snapshot row ("meta"). 0.2 used the most
+        // recent snapshot of the document regardless of its id, which after a restart
+        // could be a block snapshot: the document then lost its block list until a
+        // peer re-sent the MetaDoc (and a device offline at restart could not render it).
+        let meta = if let Some((blob, _, _)) =
+            dao::get_snapshot(&conn, doc_id, &CheckpointId::new("meta"))?
+        {
             MetaDoc::from_snapshot(doc_id.clone(), &self.peer_id, &blob)?
         } else {
             // 无 snapshot，创建空 MetaDoc
@@ -642,6 +647,74 @@ impl DocStore {
     pub fn meta_frontier(&self, doc_id: &DocId) -> CoreResult<Frontier> {
         let meta = self.open_doc(doc_id)?;
         meta.frontier()
+    }
+
+    /// Complete version vector of the MetaDoc.
+    pub fn meta_vv(&self, doc_id: &DocId) -> CoreResult<Frontier> {
+        Ok(self.open_doc(doc_id)?.version_vector())
+    }
+
+    /// Complete version vector of a block.
+    ///
+    /// Uses the cached `BlockDoc` when present; otherwise decodes only the oplog header
+    /// of the persisted snapshot, so computing digests for every block does not churn
+    /// the LRU cache. (Dirty blocks are always cached: a dirty block is flushed before
+    /// it can be evicted, so the persisted snapshot of an uncached block is current.)
+    /// A block registered in the MetaDoc without any content yields an empty vector.
+    pub fn block_vv(&self, doc_id: &DocId, block_id: &BlockId) -> CoreResult<Frontier> {
+        if let Some(block) = self.cache_get(doc_id, block_id) {
+            return Ok(block.version_vector());
+        }
+        let snapshot = {
+            let conn = self.store.conn();
+            dao::get_snapshot(&conn, doc_id, &CheckpointId::new(block_id.as_str()))?
+        };
+        if let Some((blob, _, _)) = snapshot {
+            if let Ok(vv) = tacit_crdt::snapshot_version_vector(&blob) {
+                return Ok(vv);
+            }
+        }
+        // Not decodable from the header (or no snapshot yet): fall back to loading it.
+        Ok(self.get_block(doc_id, block_id)?.version_vector())
+    }
+
+    /// Version-vector digest of a document: MetaDoc vv and the vv of every active
+    /// block, sorted by block id.
+    pub fn doc_digest(&self, doc_id: &DocId) -> CoreResult<(Frontier, Vec<(BlockId, Frontier)>)> {
+        let meta_vv = self.meta_vv(doc_id)?;
+        let mut blocks = Vec::new();
+        for b in self.list_active_blocks(doc_id)? {
+            let vv = match self.block_vv(doc_id, &b.block_id) {
+                Ok(vv) => vv,
+                Err(CoreError::BlockNotFound { .. }) => Frontier::new(),
+                Err(e) => return Err(e),
+            };
+            blocks.push((b.block_id, vv));
+        }
+        blocks.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        Ok((meta_vv, blocks))
+    }
+
+    /// Hash of [`Self::doc_digest`]: equal hashes mean (up to a 2^-64 collision) that
+    /// both devices hold exactly the same operations for the MetaDoc and every active
+    /// block. Deterministic across devices and platforms.
+    pub fn digest_hash(meta_vv: &Frontier, blocks: &[(BlockId, Frontier)]) -> u64 {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"tacit-digest-v1\0");
+        let canon = meta_vv.to_canonical_string();
+        h.update((canon.len() as u64).to_be_bytes());
+        h.update(canon.as_bytes());
+        h.update((blocks.len() as u64).to_be_bytes());
+        for (id, vv) in blocks {
+            let c = vv.to_canonical_string();
+            h.update((id.as_str().len() as u64).to_be_bytes());
+            h.update(id.as_str().as_bytes());
+            h.update((c.len() as u64).to_be_bytes());
+            h.update(c.as_bytes());
+        }
+        let out = h.finalize();
+        u64::from_be_bytes(out[..8].try_into().unwrap_or([0; 8]))
     }
 
     /// 获取 block 当前 frontier。

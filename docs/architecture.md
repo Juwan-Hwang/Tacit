@@ -1,4 +1,4 @@
-# Tacit architecture (v0.2)
+# Tacit architecture (v0.3)
 
 Tacit is a library: the host application (desktop, iOS, Android) embeds it
 through `tacit-ffi` (Rust API + UniFFI bindings for Kotlin/Swift/Python).
@@ -15,19 +15,24 @@ host app (UI, OS permissions, lifecycle)
 ├──────────────────────────────────────────────────────────────────┤
 │ tacit-session  SyncSession (engine ↔ transport wiring),           │
 │                SyncNode (runtime), MultiPathTransport, PathTracker│
+│                LAN discovery (mDNS, opt-in)                       │
 ├──────────────────────────────────────────────────────────────────┤
 │ tacit-sync     SyncEngine, DocStore, PeerRegistry, store-and-     │
-│                forward, dependency wait queue, dual-watermark GC  │
+│                forward, dependency wait queue, dual-watermark GC, │
+│                digests / anti-entropy, revocation rules           │
 ├───────────────┬──────────────────┬───────────────────────────────┤
 │ tacit-crdt    │ tacit-store      │ tacit-crypto                  │
 │ Loro wrapper, │ SQLite (WAL):    │ identity, Noise, pairing v2,  │
 │ MetaDoc,      │ identity, peers, │ secret storage (keyring /     │
-│ BlockDoc, LRU │ acks, snapshots  │ host-injected)                │
+│ BlockDoc, LRU,│ acks, snapshots, │ host-injected)                │
+│ version vecs  │ revocations;     │                               │
+│               │ opt. SQLCipher   │                               │
 ├───────────────┴──────────────────┴───────────────────────────────┤
 │ tacit-transport        SyncTransport trait, frame codec,          │
 │                        multiplexer, snapshot reassembly           │
 │ tacit-transport-quic   authenticated QUIC + pairing endpoint      │
 │ tacit-transport-relay  relay v2 server/client + device E2E        │
+│ tacit-relay            standalone relay binary (+ Dockerfile)     │
 │ tacit-transport-ble    presence hints (mock, BlueZ) — not a data  │
 │                        path                                       │
 │ tacit-transport-sms    experimental codec — not a data path       │
@@ -44,7 +49,14 @@ host app (UI, OS permissions, lifecycle)
   so a large document does not have to be exchanged as one unit.
 - Every edit lands in the local store first (`apply_user_edit`) and is
   replicated asynchronously; there is no read or write that waits for the
-  network.
+  network. Block snapshots are written behind: dirty blocks are flushed at
+  least every 2 s while the network runs, on `flush()` / `ffi_flush()` (call it
+  when the app goes to the background), on `stop_network` and when the engine
+  is dropped.
+- With the opt-in `sqlcipher` feature and `KeyStorage::Secure`, the database
+  is SQLCipher-encrypted with a random 256-bit key kept in secure storage
+  (only the key's name is stored next to the database, in `<db>.keyid`);
+  plaintext databases are migrated on open.
 - Compaction uses Loro shallow snapshots gated by a **dual watermark**: the
   hard frontier (intersection of all active devices' acks) and the soft
   frontier (ignoring devices that have been stale for longer than the
@@ -60,7 +72,10 @@ host app (UI, OS permissions, lifecycle)
   a per-database `secret_ref`. Opening a 0.1.x database migrates plaintext
   keys into secure storage (write → read back → verify → delete).
 - The trusted set is stored in the peer registry. Pairing v2 adds a device
-  after both users confirm the 6-digit SAS; `revoke_device` removes it.
+  after both users confirm the 6-digit SAS and records the **trust start**
+  time for it.
+- `revoke_device` signs a `SignedRevocation` and gossips it (see
+  *Revocation sync* below); `trusted_devices()` lists the current set.
 
 ## Network runtime
 
@@ -83,6 +98,13 @@ host app (UI, OS permissions, lifecycle)
 6. `shutdown` flushes the outbound queue, closes the endpoint and writes dirty
    blocks to disk.
 
+With `NodeConfig::lan_discovery`, the node also advertises and browses
+`_tacit._udp.local.` over mDNS. The TXT record carries
+HMAC-SHA256(own public key, 10-minute epoch) and the instance name is random
+per epoch; a node that recognises the tag of a *trusted* key adds that address
+as a dial target (preferring addresses on a shared subnet). Unpaired devices
+are never dialled. If the mDNS daemon cannot start, the node runs without it.
+
 If `NetworkConfig.relay` is set, a `RelayTransport` is added and wrapped with
 the QUIC transport in a `MultiPathTransport`: sends go direct when a QUIC
 connection exists and fall back to the relay otherwise. `PathTracker` reports
@@ -101,22 +123,67 @@ Decoding is strict (version must match, no trailing bytes) and never panics.
 The receiver overrides the self-declared `actor_id` with the authenticated
 peer identity.
 
-Flow when two devices connect:
+Flow when two devices connect (0.3):
 
-1. Exchange capabilities / peer summaries (frontiers).
-2. Push/pull the Meta-Document first (delta from the peer's known frontier,
-   snapshot if unknown).
-3. Pull blocks on demand. Block data that arrives before the MetaDoc update
-   that registers it schedules a fetch instead of being dropped; newly
-   registered empty blocks are fetched from every online peer, with a
-   background retry (10 s interval, bounded attempts).
-4. Changes made while a peer was offline are queued in **store-and-forward**
-   and resent when it comes back (changed blocks as full block snapshots,
-   meta-document as delta when possible).
-5. Acks update the watermarks that gate compaction.
+1. Both sides mark the peer online, re-announce every stored revocation
+   record and send a **SyncDigest** per document: the MetaDoc's and every
+   block's complete version vector (split so each part fits one control
+   frame).
+2. Each side compares the peer's digest with its own and pushes exactly the
+   operations the peer lacks (**delta-on-reconnect**); a full snapshot is sent
+   only when the peer has nothing for that document/block or its vector
+   predates a shallow snapshot root. MetaDoc data goes first; block data that
+   arrives before the MetaDoc update that registers it schedules a fetch
+   instead of being dropped.
+3. Live edits are pushed as deltas from the per-document vector recorded for
+   the peer. Recorded vectors are only ever lower bounds (learnt from digests
+   and from data the peer sent), and are forgotten when the peer goes offline.
+4. **Anti-entropy**: every 30 s (jittered) each side sends a `DigestHashes`
+   probe (one 64-bit hash of the digest per document); a mismatch triggers a
+   full digest exchange, so frames lost on a live connection heal without a
+   reconnect.
+5. **Multi-hop**: changes imported from one peer are forwarded to the other
+   online peers, so a line/ring/star of devices converges; anti-entropy is the
+   backstop. Superseded store-and-forward entries are retired after a digest
+   exchange.
+6. Acks update the watermarks that gate compaction.
 
 Large snapshots are chunked and reassembled with hard limits (16 pending
 checkpoints, 16K chunks, 256 MiB).
+
+## Revocation sync
+
+`revoke_device(peer)` creates a `SignedRevocation` (signer id and key, target
+id and key, issue time in ms, reason; Ed25519 over a domain-separated message),
+stores it, applies it and sends it to every online trusted peer. Every device
+that accepts a new record forwards it to its other online peers, and every
+device re-announces all stored records whenever a trusted peer connects, so
+devices that were offline or not directly connected learn about it.
+
+A record is accepted only if its signer is this device or a peer it knows
+(trusted or revoked, not pending) **with the same public key**, the signature
+verifies, and the target key matches the known key. One record per
+(signer, target) is kept, the newest wins; at most 4096 records.
+
+Which records take effect is decided by a pure function of the record set
+(`tacit_sync::revocation::effective_edges`), so devices holding the same
+records agree regardless of arrival order:
+
+1. a record issued before this device (re)started trusting the target is void
+   (re-pairing restores a device);
+2. a record signed by a device that was itself effectively revoked earlier is
+   void, **except** that revocations by the record's own target are ignored
+   when checking this — so mutual revocation (A revokes B, B revokes A) revokes
+   both;
+3. this device's own records always apply locally.
+
+Effectively revoked peers are set to `Revoked`, dropped from sync state and
+rejected by the transport authorizers; `SyncNode` stops dialling them and
+closes their connections after `revocation_grace` (2 s), during which only
+signed revocation records from them are processed. Peers revoked only by
+records that turn out to be void are trusted again (`PeerTrustRestored`).
+Records about this device itself are stored and forwarded but never applied
+to it.
 
 ## Relay v2
 
@@ -126,8 +193,12 @@ checkpoints, 16K chunks, 256 MiB).
   connection limit, per-connection token-bucket rate limit and periodic
   cleanup of stale state.
 - Admission: group HMAC + Ed25519 device signature + timestamp (±60 s) +
-  nonce, with a bounded anti-replay cache that fails closed when full. The
-  routing ID is derived from the signing key.
+  nonce, with a bounded anti-replay cache that fails closed when full; proofs
+  issued before the relay started are rejected, so a restart does not reopen
+  a replay window. The routing ID is derived from the signing key.
+- `tacit-relay` is a standalone server binary (flags or `TACIT_RELAY_*`
+  environment variables, `init` / `print-cert` subcommands, graceful shutdown
+  on SIGINT/SIGTERM) with a Dockerfile.
 - Client (`RelayTransport`): pins the relay certificate; runs `E2eManager`
   for each peer: Noise_XX handshake carried in relay messages, then a
   stateless transport with explicit `session_id ‖ counter` nonces and a
@@ -138,9 +209,18 @@ checkpoints, 16K chunks, 256 MiB).
 ## Testing
 
 - Unit tests in every crate; property tests (proptest) for convergence.
+- In-memory multi-node network over the real wire codec
+  (`tacit-session/tests/convergence.rs`): reconnect delta size, lost-frame
+  healing via anti-entropy, line/ring/star topologies, randomized partitions
+  and loss.
 - End-to-end tests over real sockets: `tacit-tests/tests/network_sync.rs`
-  (two/three engines over QUIC, relay fallback, pairing, restart and catch-up),
+  (two/three engines over QUIC, relay fallback, pairing, restart and catch-up,
+  LAN discovery, revocation propagation across hops, mutual revocation,
+  re-pairing),
   `tacit-transport-quic/tests/auth_transport.rs`,
   `tacit-transport-relay/tests/relay_e2e.rs`, stress tests for the relay.
 - cargo-fuzz targets in `fuzz/` for frame decoding, relay protocol, relay E2E
   input and pairing payloads.
+- Criterion benchmarks (`cargo bench -p tacit-sync`): `sync_benchmarks`
+  (queues, watermarks, CRDT edits) and `sync_store` (delta vs snapshot catch-up,
+  digests, flush, cold reopen, revocation rules). Not gated in CI.

@@ -69,6 +69,12 @@ impl Store {
     pub fn open(path: &str) -> CoreResult<Self> {
         let conn = Connection::open(path)
             .map_err(|e| tacit_core::CoreError::Store(format!("打开数据库失败: {e}")))?;
+        Self::init_connection(conn)
+    }
+
+    /// PRAGMAs, schema and migrations on a freshly opened (and, for SQLCipher,
+    /// already keyed) connection.
+    pub(crate) fn init_connection(conn: Connection) -> CoreResult<Self> {
         // 开启 WAL 与外键约束，提升并发与数据完整性。
         // busy_timeout=5000 避免多进程访问时立即报 locked。
         conn.execute_batch(
@@ -485,6 +491,23 @@ CREATE TABLE IF NOT EXISTS checkpoint_log (
     state_hash             BLOB NOT NULL,
     created_at             INTEGER NOT NULL,
     PRIMARY KEY (doc_id, checkpoint_id)
+);
+
+-- 0.3: signed device revocations (gossiped). One row per (signer, target); the
+-- newest record wins. `record` is the JSON-encoded SignedRevocation.
+CREATE TABLE IF NOT EXISTS revocations (
+    signer        TEXT NOT NULL,
+    target        TEXT NOT NULL,
+    issued_at_ms  INTEGER NOT NULL,
+    record        TEXT NOT NULL,
+    PRIMARY KEY (signer, target)
+);
+
+-- 0.3: when this device (re)started trusting a peer (ms since epoch). Revocations
+-- of the peer issued before this time are void (they predate the re-pairing).
+CREATE TABLE IF NOT EXISTS peer_trust_start (
+    peer_id           TEXT PRIMARY KEY,
+    trusted_since_ms  INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS peers (

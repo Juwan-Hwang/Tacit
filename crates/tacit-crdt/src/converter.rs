@@ -42,6 +42,35 @@ pub fn frontiers_to_frontier(frontiers: &Frontiers) -> CoreResult<Frontier> {
     Ok(out)
 }
 
+/// 将 Loro VersionVector 转换为 Tacit Frontier（版本向量语义：每个 peer 已知的 op 数）。
+///
+/// 与 [`frontiers_to_frontier`] 不同，结果包含**所有** peer 的计数，而不仅是 DAG 头部；
+/// 因此两个版本向量的 `covers` 比较是精确的，可直接作为 `UpdatesSince` 的基线。
+pub fn vv_to_frontier(vv: &VersionVector) -> Frontier {
+    let mut out = Frontier::new();
+    for (peer, end) in vv.iter() {
+        if *end > 0 {
+            out.set(tacit_core::PeerId::new(format_peer_id(*peer)), *end as u64);
+        }
+    }
+    out
+}
+
+/// 从 snapshot 字节解析版本向量，而不在内存中实例化完整文档状态。
+///
+/// 只解码 snapshot 的 oplog 头部（不重建容器状态），用于在不污染 block 缓存的前提下
+/// 计算同步摘要。字节不是 snapshot（例如增量）时返回错误。
+pub fn snapshot_version_vector(bytes: &[u8]) -> CoreResult<Frontier> {
+    let meta = LoroDoc::decode_import_blob_meta(bytes, false)
+        .map_err(|e| CoreError::Crdt(format!("解析 snapshot 元数据失败: {e}")))?;
+    match meta.mode {
+        loro::EncodedBlobMode::Snapshot | loro::EncodedBlobMode::ShallowSnapshot => {
+            Ok(vv_to_frontier(&meta.partial_end_vv))
+        }
+        other => Err(CoreError::Crdt(format!("期望 snapshot，实际为 {other}"))),
+    }
+}
+
 /// 将 Tacit Frontier 转换为 Loro Frontiers 列表（用于 checkout 等 API）。
 pub fn frontier_to_frontiers(frontier: &Frontier) -> CoreResult<Vec<Frontiers>> {
     let vv = frontier_to_vv(frontier)?;
@@ -76,6 +105,19 @@ impl LoroExport<'_> {
             LoroExport::Snapshot => ExportMode::Snapshot,
             LoroExport::UpdatesSince(f) => {
                 let vv = frontier_to_vv(f)?;
+                // A shallow doc no longer has the history before its root. Loro would
+                // return a *partial* update that the receiver can never apply (missing
+                // dependencies) — refuse instead, so callers fall back to a snapshot.
+                if doc.is_shallow() {
+                    let root = doc.shallow_since_vv();
+                    for (peer, ctr) in root.iter() {
+                        if vv.get(peer).copied().unwrap_or(0) < *ctr {
+                            return Err(CoreError::Crdt(format!(
+                                "since 早于 shallow 根（peer {peer}），需要 snapshot"
+                            )));
+                        }
+                    }
+                }
                 ExportMode::Updates {
                     from: Cow::Owned(vv),
                 }

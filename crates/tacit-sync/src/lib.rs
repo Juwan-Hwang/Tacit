@@ -22,6 +22,7 @@
 //! - [`priority_queue`]：按 Priority 排序的 SyncAction 队列
 //! - [`hot_path`]：Hot-Path Control
 //! - [`recovery`]：stale peer 恢复、手术式重入、首屏恢复
+//! - [`revocation`]: rules deciding which signed revocations take effect
 
 pub mod checkpoint;
 pub mod doc_store;
@@ -31,6 +32,7 @@ pub mod peer_registry;
 pub mod pending;
 pub mod priority_queue;
 pub mod recovery;
+pub mod revocation;
 pub mod watermarks;
 
 pub use checkpoint::CheckpointManager;

@@ -86,6 +86,11 @@ pub enum CoreEvent {
     PeerRevoked {
         peer_id: PeerId,
     },
+    /// A device revoked only by signed revocations that turned out to be void (their
+    /// signer had itself been revoked earlier) is trusted again.
+    PeerTrustRestored {
+        peer_id: PeerId,
+    },
     /// 远程信任链引入：收到 IntroducePeer 后发射，供上层（PeerRegistry）将新 peer
     /// 注册为 Pending 状态，等待后续直接连接验证。
     PeerIntroduced {

@@ -54,6 +54,9 @@ pub struct RelayServerConfig {
     pub keep_alive_secs: u64,
     /// 周期清理间隔。
     pub cleanup_interval: Duration,
+    /// Reject admission proofs issued before this server started (closes the replay
+    /// window a restart would otherwise reopen, since the nonce cache is in memory).
+    pub reject_proofs_before_start: bool,
 }
 
 impl RelayServerConfig {
@@ -72,6 +75,7 @@ impl RelayServerConfig {
             idle_timeout_secs: 60,
             keep_alive_secs: 15,
             cleanup_interval: Duration::from_secs(30),
+            reject_proofs_before_start: true,
         }
     }
 
@@ -183,7 +187,11 @@ impl RelayServer {
             .map_err(|e| CoreError::Transport(format!("relay 绑定失败: {e}")))?;
         let nonce_ttl = config.proof_max_age_secs.saturating_mul(2);
         let state = Arc::new(State {
-            nonces: AdmissionNonceCache::new(nonce_ttl, config.nonce_cache_capacity),
+            nonces: if config.reject_proofs_before_start {
+                AdmissionNonceCache::new(nonce_ttl, config.nonce_cache_capacity)
+            } else {
+                AdmissionNonceCache::without_floor(nonce_ttl, config.nonce_cache_capacity)
+            },
             slots: Arc::new(Semaphore::new(config.max_connections)),
             config,
             peers: Mutex::new(HashMap::new()),
@@ -251,6 +259,13 @@ impl RelayServer {
         }
         cleanup.abort();
         debug!("relay 接受循环退出");
+    }
+
+    /// Graceful shutdown: stop accepting, tell clients the relay is closing and wait
+    /// (bounded by `grace`) for connections to drain.
+    pub async fn shutdown(&self, grace: Duration) {
+        self.close();
+        let _ = tokio::time::timeout(grace, self.endpoint.wait_idle()).await;
     }
 
     /// 关闭服务端。
