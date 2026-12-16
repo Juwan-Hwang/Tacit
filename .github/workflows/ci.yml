@@ -186,19 +186,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-emulator
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
       - name: Build test executables (incl. SQLCipher with vendored OpenSSL)
         run: |
+          # Plain cargo with the NDK toolchain (cargo-ndk consumes cargo's JSON
+          # output itself, so the test executable paths would be lost).
           export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:?NDK not found on runner}"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          # cargo-ndk does not forward cargo's JSON on stdout; take the paths from
-          # the "Executable ... (path)" lines cargo prints on stderr instead.
-          cargo ndk -t x86_64 --platform 24 test --locked --no-run \
+          tc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="$tc:$PATH"
+          export CC_x86_64_linux_android="$tc/x86_64-linux-android24-clang"
+          export CXX_x86_64_linux_android="$tc/x86_64-linux-android24-clang++"
+          export AR_x86_64_linux_android="$tc/llvm-ar"
+          export RANLIB_x86_64_linux_android="$tc/llvm-ranlib"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+          cargo test --target x86_64-linux-android --locked --no-run --message-format=json \
             -p tacit-crypto -p tacit-store -p tacit-transport-quic -p tacit-transport-relay -p tacit-ffi \
             --features tacit-store/sqlcipher-vendored-openssl,tacit-ffi/sqlcipher-vendored-openssl \
-            2>&1 | tee build.log
-          sed -nE 's/^ *Executable .*\((.*)\)$/\1/p' build.log > tests.txt
+            > build.json
+          ci/list-test-executables.sh < build.json > tests.txt
           cat tests.txt
           test -s tests.txt
       - name: Enable KVM
