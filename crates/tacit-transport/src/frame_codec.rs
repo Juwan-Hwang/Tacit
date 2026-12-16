@@ -11,8 +11,8 @@ use tacit_core::{
 use tacit_core::{DocId, PeerId};
 
 use crate::control::{
-    IntroducePeer, KeyRotateNotice, NeedRanges, PeerAnnouncement, RelayHints, RevokePeer,
-    TransportHints,
+    DigestHashes, IntroducePeer, KeyRotateNotice, NeedRanges, PeerAnnouncement, RelayHints,
+    RevokePeer, SignedRevocation, SyncDigest, TransportHints,
 };
 use crate::ControlMsg as CMsg;
 
@@ -214,6 +214,27 @@ fn control_msg_to_tlv(msg: &CMsg) -> Result<(ControlType, Vec<u8>), FrameError> 
                 Tlv::encode(ControlType::KeyRotate as u8, &json)?,
             ))
         }
+        CMsg::SyncDigest(d) => {
+            let json = serialize_msg(d)?;
+            Ok((
+                ControlType::SyncDigest,
+                Tlv::encode(ControlType::SyncDigest as u8, &json)?,
+            ))
+        }
+        CMsg::DigestHashes(d) => {
+            let json = serialize_msg(d)?;
+            Ok((
+                ControlType::DigestHashes,
+                Tlv::encode(ControlType::DigestHashes as u8, &json)?,
+            ))
+        }
+        CMsg::SignedRevocation(r) => {
+            let json = serialize_msg(r)?;
+            Ok((
+                ControlType::SignedRevocation,
+                Tlv::encode(ControlType::SignedRevocation as u8, &json)?,
+            ))
+        }
     }
 }
 
@@ -323,6 +344,21 @@ fn tlv_to_control_msg(ctrl_type: ControlType, payload: &[u8]) -> Result<CMsg, Fr
             let rotate: KeyRotateNotice = serde_json::from_slice(value)
                 .map_err(|e| FrameError::Deserialize(e.to_string()))?;
             Ok(CMsg::KeyRotate(rotate))
+        }
+        ControlType::SyncDigest => {
+            let d: SyncDigest = serde_json::from_slice(value)
+                .map_err(|e| FrameError::Deserialize(e.to_string()))?;
+            Ok(CMsg::SyncDigest(d))
+        }
+        ControlType::DigestHashes => {
+            let d: DigestHashes = serde_json::from_slice(value)
+                .map_err(|e| FrameError::Deserialize(e.to_string()))?;
+            Ok(CMsg::DigestHashes(d))
+        }
+        ControlType::SignedRevocation => {
+            let r: SignedRevocation = serde_json::from_slice(value)
+                .map_err(|e| FrameError::Deserialize(e.to_string()))?;
+            Ok(CMsg::SignedRevocation(r))
         }
     }
 }
@@ -494,5 +530,95 @@ mod tests {
             }
             _ => panic!("期望 KeyRotate"),
         }
+    }
+
+    fn big_vv(n: usize) -> Frontier {
+        Frontier::from_iter((0..n).map(|i| {
+            (
+                PeerId::new((u64::MAX - i as u64).to_string()),
+                1_000_000 + i as u64,
+            )
+        }))
+    }
+
+    #[test]
+    fn sync_digest_roundtrip_and_split_fits_control_frame() {
+        use crate::control::{BlockVersion, SyncDigest};
+        // 5000 blocks with 4 writers each: far more than one control frame.
+        let blocks: Vec<BlockVersion> = (0..5000)
+            .map(|i| BlockVersion {
+                block_id: format!("block-{i:06}-with-a-longish-uuid-like-suffix"),
+                vv: big_vv(4),
+            })
+            .collect();
+        let parts = SyncDigest::split(DocId::new("doc"), big_vv(8), blocks.clone(), true);
+        assert!(parts.len() > 1);
+        let mut seen = Vec::new();
+        for p in &parts {
+            assert_eq!(p.meta_vv, big_vv(8));
+            assert!(p.reply);
+            let enc = encode_control(&CMsg::SyncDigest(p.clone()), 0).expect("part fits a frame");
+            let (dec, _) = decode_control(&enc).unwrap();
+            match dec {
+                CMsg::SyncDigest(d) => seen.extend(d.blocks),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(seen, blocks, "parts are disjoint and complete, in order");
+        // Empty doc still produces one part.
+        let one = SyncDigest::split(DocId::new("e"), Frontier::new(), vec![], false);
+        assert_eq!(one.len(), 1);
+        assert!(one[0].blocks.is_empty());
+    }
+
+    #[test]
+    fn digest_hashes_roundtrip_and_split() {
+        use crate::control::{DigestHashes, DocHash};
+        let docs: Vec<DocHash> = (0..4000)
+            .map(|i| DocHash {
+                doc_id: DocId::new(format!("doc-{i}-0123456789abcdef")),
+                hash: u64::MAX - i,
+            })
+            .collect();
+        let parts = DigestHashes::split(docs.clone());
+        assert!(parts.len() > 1);
+        let mut seen = Vec::new();
+        for p in parts {
+            let enc = encode_control(&CMsg::DigestHashes(p), 0).unwrap();
+            match decode_control(&enc).unwrap().0 {
+                CMsg::DigestHashes(d) => seen.extend(d.docs),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(seen, docs);
+        assert!(DigestHashes::split(vec![]).is_empty());
+    }
+
+    #[test]
+    fn signed_revocation_roundtrip_and_message_binding() {
+        use crate::control::SignedRevocation;
+        let r = SignedRevocation {
+            signer: PeerId::new("1"),
+            signer_pubkey_hex: "aa".into(),
+            target: PeerId::new("2"),
+            target_pubkey_hex: "bb".into(),
+            issued_at_ms: 7,
+            reason: "lost".into(),
+            signature: vec![9; 64],
+        };
+        let enc = encode_control(&CMsg::SignedRevocation(r.clone()), 0).unwrap();
+        assert_eq!(
+            decode_control(&enc).unwrap().0,
+            CMsg::SignedRevocation(r.clone())
+        );
+        // Every field is bound into the signed message (length-prefixed, so no
+        // ambiguity between adjacent fields).
+        let mut other = r.clone();
+        other.signer = PeerId::new("12");
+        other.target = PeerId::new("");
+        assert_ne!(r.message(), other.message());
+        let mut t = r.clone();
+        t.issued_at_ms = 8;
+        assert_ne!(r.message(), t.message());
     }
 }
