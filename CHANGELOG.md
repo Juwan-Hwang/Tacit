@@ -4,6 +4,107 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/) (pre-1.0: minor bumps may break).
 
+## [0.3.0] - 2026-12-16
+
+0.3.0 makes sync efficient and self-healing (deltas instead of snapshots on
+reconnect, anti-entropy, multi-hop), fixes two data-loss bugs, adds LAN
+discovery, a standalone relay server, optional database encryption and
+group-wide revocation.
+
+**Upgrade all devices of a group together.** The frame format (v2) is
+unchanged and 0.2 peers ignore the new control messages, but mixed 0.2/0.3
+groups are not tested: 0.3 reconnect catch-up relies on digests that a 0.2
+peer never answers. Databases are migrated in place (new tables only).
+
+### Fixed (data loss)
+
+- **Local edits lost when the engine was dropped.** Edits are written behind
+  (batched), and only the network loop flushed them: an engine that never
+  started the network, or was dropped between flushes, lost every edit since
+  the last flush. `TacitEngine` now flushes on drop, the network loop flushes
+  at least every 2 s, and `flush()` / `ffi_flush()` let the host flush when the
+  app goes to the background.
+- **Documents lost their block list after a restart.** `open_doc` restored the
+  Meta-Document from the newest snapshot row of the document, which was
+  usually a *block* snapshot, so after a restart the document showed no blocks
+  until a peer re-sent the Meta-Document. It is now restored from its own row.
+
+### Added
+
+- **Delta sync on reconnect.** Devices exchange per-document version-vector
+  digests (`SyncDigest`, control type 11) and send exactly the operations the
+  other side lacks; full snapshots only when the peer has nothing or its
+  vector predates a shallow root. Replaces the full-snapshot push of every
+  changed block. Complete version vectors in `tacit-crdt`
+  (`version_vector()`, `snapshot_version_vector()`); exporting from a vector
+  older than a shallow root now fails instead of producing an unusable update.
+- **Anti-entropy.** Every 30 s (jittered) peers compare digest hashes
+  (`DigestHashes`, control type 12) and exchange full digests on mismatch, so
+  frames lost on a live connection heal without reconnecting.
+- **Multi-hop forwarding.** Changes imported from one peer are forwarded to
+  the other online peers; line, ring and star topologies converge.
+  Superseded store-and-forward entries are retired after a digest exchange.
+- **Revocation sync.** `revoke_device` signs a `SignedRevocation` (control
+  type 13; Ed25519 over a domain-separated message) that is gossiped to every
+  paired device, forwarded across hops and re-announced on every connection,
+  so devices that were offline learn it too. Receivers verify signer and
+  target keys, then disconnect the device and reject it at authentication.
+  Order-independent rules: revocations issued before a device was (re-)paired
+  are void; a revoked device cannot revoke others afterwards; mutual
+  revocation revokes both; a device revoked only by void records is trusted
+  again (`CoreEvent::PeerTrustRestored`). New `trusted_devices()` /
+  `ffi_trusted_devices()`, `NodeConfig::revocation_grace`.
+- **LAN discovery** (opt-in, `NodeConfig::lan_discovery`): mDNS
+  `_tacit._udp.local.` with a TXT tag HMAC-SHA256(device public key, epoch)
+  rotated every 10 minutes together with a random instance name; only trusted
+  devices are dialled.
+- **`tacit-relay` server binary** with flags / `TACIT_RELAY_*` environment
+  configuration, `init` and `print-cert` subcommands, graceful shutdown, and a
+  Dockerfile.
+- **Relay start-time floor**: admission proofs issued before the relay started
+  are rejected, closing the replay window a restart used to reopen
+  (`RelayServerConfig::reject_proofs_before_start`, default on).
+  `RelayServer::shutdown(grace)`.
+- **SQLCipher encryption at rest** (opt-in features `tacit-store/sqlcipher`,
+  `tacit-store/sqlcipher-vendored-openssl`, `tacit-ffi/sqlcipher`,
+  `tacit-ffi/sqlcipher-vendored-openssl`). With `KeyStorage::Secure` the
+  database key is a random 256-bit key in secure storage (its name in
+  `<db>.keyid`); plaintext databases are migrated and verified before the
+  atomic swap.
+- Criterion benchmarks `tacit-sync/benches/sync_store.rs` (catch-up delta vs
+  snapshot, digests, flush, cold reopen, revocation rules); not a CI gate.
+- Tests: in-memory multi-node network over the real wire codec (reconnect
+  traffic, lost-frame healing with a control experiment, topologies,
+  randomized partitions/loss), restart regression, durability, SQLCipher
+  store/engine tests, LAN discovery end to end, revocation rule tests over all
+  arrival permutations, revocation engine tests and network tests (propagation
+  across hops and to late devices, mutual revocation, re-pairing).
+- CI: SQLCipher tests on Linux (system and vendored OpenSSL), Android builds
+  with vendored OpenSSL, iOS builds with CommonCrypto, relay Docker image
+  smoke test; CI also runs on `improve/**` branches.
+
+### Changed
+
+- New tables `revocations` and `peer_trust_start`; pairing records the time a
+  device became trusted.
+- `SignedRevocation` frames are accepted from a connection whose peer was
+  revoked a moment ago (they are self-authenticating), and a device revoked
+  by a gossiped record keeps its connection for `revocation_grace` (2 s) so a
+  concurrent revocation it sent still arrives. Local revocations disconnect
+  immediately.
+- `cargo deny` allows the SQLite "blessing" and WTFPL licenses for
+  `sqlcipher-src` only.
+
+### Known limitations
+
+- BLE is still not a data path (presence/OOB codec and BlueZ presence backend
+  only); not done in 0.3.
+- Revocation stops future sync only; a revoked device keeps what it already
+  has, the group relay secret is not rotated, and a device honours a
+  revocation only if it knows the revoking device's key. See
+  `docs/threat-model.md`.
+- No post-quantum cryptography; the relay sees routing metadata.
+
 ## [0.2.0] - 2026-12-16
 
 0.2.0 is the first release in which two devices actually sync over a real
@@ -126,4 +227,5 @@ multi-hop routing, no post-quantum cryptography, no encryption at rest.
 Initial development release: CRDT engine (Loro), Meta-Document / BlockDoc
 model, SQLite store, dual-watermark GC, transport abstractions.
 
+[0.3.0]: https://github.com/Juwan-Hwang/Tacit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Juwan-Hwang/Tacit/compare/024d4e1...v0.2.0

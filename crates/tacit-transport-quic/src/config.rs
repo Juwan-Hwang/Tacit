@@ -125,7 +125,7 @@ pub const ALPN_TACIT: &[u8] = b"tacit/2";
 /// Tacit deliberately uses the pure-Rust/asm `ring` backend: it cross-compiles to
 /// Android and iOS without a C toolchain dependency like aws-lc. rustls 0.23.48
 /// deprecated `ring::default_provider` because ring has no post-quantum key exchange;
-/// see `docs/threat-model.md` for why that is accepted for 0.2.0.
+/// see `docs/threat-model.md` (no post-quantum protection) for why that is accepted.
 #[allow(deprecated)]
 pub fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())

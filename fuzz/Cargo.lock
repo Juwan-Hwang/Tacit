@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "hex",
@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-crypto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "curve25519-dalek 4.1.3",
  "ed25519-dalek",
@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "hex",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-transport"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-transport-quic"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1723,7 +1723,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-transport-relay"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",

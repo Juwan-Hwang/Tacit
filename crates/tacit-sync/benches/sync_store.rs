@@ -9,7 +9,7 @@
 //!
 //! Run with `cargo bench -p tacit-sync --bench sync_store`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
@@ -34,7 +34,7 @@ fn temp_db() -> PathBuf {
     ))
 }
 
-fn remove_db(p: &PathBuf) {
+fn remove_db(p: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
     }

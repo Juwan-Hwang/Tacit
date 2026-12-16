@@ -6,7 +6,8 @@ Tacit is pre-1.0. Only the latest minor release receives security fixes.
 
 | Version | Supported |
 |---------|-----------|
-| 0.2.x   | Yes       |
+| 0.3.x   | Yes       |
+| 0.2.x   | No — upgrade to 0.3 (fixes two data-loss bugs, adds revocation sync) |
 | 0.1.x   | No — its network paths were unauthenticated and its relay E2E channel was broken; upgrade (see `CHANGELOG.md`, "Migration from 0.1.x") |
 
 ## Reporting a vulnerability
