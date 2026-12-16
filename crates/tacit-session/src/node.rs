@@ -35,6 +35,9 @@ use tracing::{debug, info, warn};
 use crate::multipath::{MultiPathTransport, PathKind, PathTracker};
 use crate::SyncSession;
 
+/// While the network runs, dirty blocks are written at least this often.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
 /// 事件回调（在节点内部线程上调用，实现必须快速返回）。
 pub type EventCallback = Arc<dyn Fn(CoreEvent) + Send + Sync>;
 
@@ -509,6 +512,7 @@ fn inbound_loop(
 async fn outbound_loop(inner: Arc<NodeInner>) {
     let mut tick = tokio::time::interval(inner.config.tick_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_flush = Instant::now();
     loop {
         tokio::select! {
             _ = inner.cancel.cancelled() => break,
@@ -520,6 +524,14 @@ async fn outbound_loop(inner: Arc<NodeInner>) {
             warn!(error = %e, "驱动出站队列失败");
         }
         inner.emit_events();
+        // Bound the window of write-behind local edits that a crash could lose.
+        let ds = inner.session.engine().doc_store();
+        if last_flush.elapsed() >= FLUSH_INTERVAL && ds.has_dirty_blocks() {
+            if let Err(e) = ds.flush_dirty_blocks() {
+                warn!(error = %e, "periodic flush of local edits failed");
+            }
+            last_flush = Instant::now();
+        }
     }
     debug!("出站循环退出");
 }
