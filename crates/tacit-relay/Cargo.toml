@@ -1,0 +1,29 @@
+[package]
+name = "tacit-relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Standalone Tacit relay server (forwards end-to-end encrypted frames between a user's devices)"
+
+[[bin]]
+name = "tacit-relay"
+path = "src/main.rs"
+
+[dependencies]
+tacit-transport-relay.workspace = true
+tacit-transport-quic.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tacit-core.workspace = true
+tacit-crypto.workspace = true
+tacit-transport.workspace = true
+tempfile = "3"

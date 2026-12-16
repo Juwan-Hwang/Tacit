@@ -154,6 +154,18 @@ jobs:
         with:
           command: check advisories bans licenses sources
 
+  relay-image:
+    name: relay Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f crates/tacit-relay/Dockerfile -t tacit-relay:ci .
+      - name: smoke test the image
+        run: |
+          docker run --rm tacit-relay:ci --version
+          docker run --rm --entrypoint sh tacit-relay:ci -c \
+            'tacit-relay init --cert /data/c.der --key /data/k.der && tacit-relay print-cert --cert /data/c.der'
+
   fuzz:
     name: fuzz (build + 60s smoke per target)
     runs-on: ubuntu-latest

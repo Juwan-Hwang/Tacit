@@ -3858,6 +3858,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tacit-relay"
+version = "0.2.0"
+dependencies = [
+ "hex",
+ "rustls",
+ "sha2 0.10.9",
+ "tacit-core",
+ "tacit-crypto",
+ "tacit-transport",
+ "tacit-transport-quic",
+ "tacit-transport-relay",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "tacit-session"
 version = "0.2.0"
 dependencies = [

@@ -15,6 +15,7 @@ members = [
     "crates/tacit-session",
     "crates/tacit-ffi",
     "crates/tacit-bindgen",
+    "crates/tacit-relay",
     "crates/tacit-tests",
 ]
 
