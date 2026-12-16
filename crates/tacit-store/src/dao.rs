@@ -400,27 +400,122 @@ pub fn revoke_peer(conn: &Connection, peer_id: &PeerId) -> CoreResult<()> {
     Ok(())
 }
 
-// ===== revocations / trust start (0.3) =====
+// ===== group key =====
 
-/// Insert or replace the revocation `signer -> target` if `issued_at_ms` is newer
+/// Stored group key: `(epoch, key, previous key)`.
+pub type GroupKeyRow = (u64, Vec<u8>, Option<Vec<u8>>);
+
+/// Current group key, if one was ever set.
+pub fn get_group_key(conn: &Connection) -> CoreResult<Option<GroupKeyRow>> {
+    conn.query_row(
+        "SELECT epoch, key, prev_key FROM group_key WHERE id = 0",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(store_err)
+}
+
+/// Replace the group key; the old key becomes `prev_key`. `excluded_json` is the
+/// JSON array of peer ids that must never receive the key.
+pub fn set_group_key(
+    conn: &Connection,
+    epoch: u64,
+    key: &[u8],
+    excluded_json: &str,
+) -> CoreResult<()> {
+    conn.execute(
+        "INSERT INTO group_key (id, epoch, key, prev_key, excluded) VALUES (0, ?1, ?2, NULL, ?3)
+         ON CONFLICT(id) DO UPDATE SET prev_key = group_key.key,
+             epoch = excluded.epoch, key = excluded.key, excluded = excluded.excluded",
+        params![epoch as i64, key, excluded_json],
+    )
+    .map_err(store_err)?;
+    Ok(())
+}
+
+/// Peer ids (JSON array) excluded from the current group key (`"[]"` if none).
+pub fn get_group_key_excluded(conn: &Connection) -> CoreResult<String> {
+    conn.query_row("SELECT excluded FROM group_key WHERE id = 0", [], |r| {
+        r.get::<_, String>(0)
+    })
+    .optional()
+    .map(|o| o.unwrap_or_else(|| "[]".into()))
+    .map_err(store_err)
+}
+
+/// Replace the exclusion list of the current group key.
+pub fn set_group_key_excluded(conn: &Connection, excluded_json: &str) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE group_key SET excluded = ?1 WHERE id = 0",
+        params![excluded_json],
+    )
+    .map_err(store_err)?;
+    Ok(())
+}
+
+// ===== revocations / trust start / Lamport clock =====
+
+/// Advance this device's Lamport clock by one and return the new value (>= 1).
+pub fn lamport_tick(conn: &Connection) -> CoreResult<u64> {
+    conn.query_row(
+        "INSERT INTO lamport_clock (id, value) VALUES (0, 1)
+         ON CONFLICT(id) DO UPDATE SET value = value + 1
+         RETURNING value",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v as u64)
+    .map_err(store_err)
+}
+
+/// Merge a remote Lamport timestamp: `clock = max(clock, seen)`.
+pub fn lamport_observe(conn: &Connection, seen: u64) -> CoreResult<()> {
+    let seen = i64::try_from(seen).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO lamport_clock (id, value) VALUES (0, ?1)
+         ON CONFLICT(id) DO UPDATE SET value = MAX(value, excluded.value)",
+        params![seen],
+    )
+    .map_err(store_err)?;
+    Ok(())
+}
+
+/// Current Lamport clock value (`0` before the first event).
+pub fn lamport_now(conn: &Connection) -> CoreResult<u64> {
+    conn.query_row("SELECT value FROM lamport_clock WHERE id = 0", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .optional()
+    .map(|o| o.unwrap_or(0) as u64)
+    .map_err(store_err)
+}
+
+/// Insert or replace the revocation `signer -> target` if `lamport` is newer
 /// than the stored one. Returns `true` when the row changed.
 pub fn upsert_revocation(
     conn: &Connection,
     signer: &PeerId,
     target: &PeerId,
-    issued_at_ms: u64,
+    lamport: u64,
     record_json: &str,
 ) -> CoreResult<bool> {
     let n = conn
         .execute(
-            "INSERT INTO revocations (signer, target, issued_at_ms, record) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(signer, target) DO UPDATE SET issued_at_ms = excluded.issued_at_ms,
+            "INSERT INTO revocations (signer, target, lamport, record) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(signer, target) DO UPDATE SET lamport = excluded.lamport,
                  record = excluded.record
-             WHERE excluded.issued_at_ms > revocations.issued_at_ms",
+             WHERE excluded.lamport > revocations.lamport",
             params![
                 signer.as_str(),
                 target.as_str(),
-                issued_at_ms as i64,
+                lamport as i64,
                 record_json
             ],
         )
@@ -429,13 +524,13 @@ pub fn upsert_revocation(
 }
 
 /// Stored issue time of `signer -> target`, if any.
-pub fn get_revocation_issued_at(
+pub fn get_revocation_lamport(
     conn: &Connection,
     signer: &PeerId,
     target: &PeerId,
 ) -> CoreResult<Option<u64>> {
     conn.query_row(
-        "SELECT issued_at_ms FROM revocations WHERE signer = ?1 AND target = ?2",
+        "SELECT lamport FROM revocations WHERE signer = ?1 AND target = ?2",
         params![signer.as_str(), target.as_str()],
         |r| r.get::<_, i64>(0),
     )
@@ -447,7 +542,7 @@ pub fn get_revocation_issued_at(
 /// All stored revocation records (JSON), oldest first.
 pub fn list_revocations(conn: &Connection) -> CoreResult<Vec<String>> {
     let mut stmt = conn
-        .prepare("SELECT record FROM revocations ORDER BY issued_at_ms, signer, target")
+        .prepare("SELECT record FROM revocations ORDER BY lamport, signer, target")
         .map_err(store_err)?;
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
@@ -464,22 +559,22 @@ pub fn count_revocations(conn: &Connection) -> CoreResult<u64> {
     .map_err(store_err)
 }
 
-/// Record that this device (re)started trusting `peer_id` at `ms`.
-pub fn set_trust_start(conn: &Connection, peer_id: &PeerId, ms: u64) -> CoreResult<()> {
+/// Record that this device (re)started trusting `peer_id` at local Lamport time `at`.
+pub fn set_trust_start(conn: &Connection, peer_id: &PeerId, at: u64) -> CoreResult<()> {
     conn.execute(
-        "INSERT INTO peer_trust_start (peer_id, trusted_since_ms) VALUES (?1, ?2)
-         ON CONFLICT(peer_id) DO UPDATE SET trusted_since_ms = excluded.trusted_since_ms",
-        params![peer_id.as_str(), ms as i64],
+        "INSERT INTO peer_trust_start (peer_id, trusted_since_lamport) VALUES (?1, ?2)
+         ON CONFLICT(peer_id) DO UPDATE SET trusted_since_lamport = excluded.trusted_since_lamport",
+        params![peer_id.as_str(), at as i64],
     )
     .map_err(store_err)?;
     Ok(())
 }
 
-/// When this device (re)started trusting `peer_id` (`0` if never recorded, e.g.
-/// peers paired before 0.3).
+/// Local Lamport time at which this device (re)started trusting `peer_id`
+/// (`0` if never recorded).
 pub fn get_trust_start(conn: &Connection, peer_id: &PeerId) -> CoreResult<u64> {
     conn.query_row(
-        "SELECT trusted_since_ms FROM peer_trust_start WHERE peer_id = ?1",
+        "SELECT trusted_since_lamport FROM peer_trust_start WHERE peer_id = ?1",
         params![peer_id.as_str()],
         |r| r.get::<_, i64>(0),
     )
@@ -1253,4 +1348,20 @@ pub fn load_device_identity(conn: &Connection) -> CoreResult<Option<DeviceIdenti
 
 fn store_err(e: rusqlite::Error) -> CoreError {
     CoreError::Store(e.to_string())
+}
+
+#[cfg(test)]
+mod lamport_tests {
+    #[test]
+    fn lamport_clock_ticks_and_merges() {
+        let store = crate::Store::open_memory().unwrap();
+        let conn = store.conn();
+        assert_eq!(super::lamport_now(&conn).unwrap(), 0);
+        assert_eq!(super::lamport_tick(&conn).unwrap(), 1);
+        assert_eq!(super::lamport_tick(&conn).unwrap(), 2);
+        super::lamport_observe(&conn, 10).unwrap();
+        assert_eq!(super::lamport_now(&conn).unwrap(), 10);
+        super::lamport_observe(&conn, 3).unwrap(); // never goes backwards
+        assert_eq!(super::lamport_tick(&conn).unwrap(), 11);
+    }
 }

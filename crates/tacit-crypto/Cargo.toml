@@ -38,6 +38,7 @@ serde_json.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
 subtle.workspace = true
+aws-lc-rs.workspace = true
 # keyring 仅在 target-specific 节中声明（apple-native / windows-native / sync-secret-service），
 # 不在此处重复声明以避免无 backend 的 fallback 解析。
 

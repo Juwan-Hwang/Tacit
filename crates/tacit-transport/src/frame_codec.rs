@@ -235,6 +235,13 @@ fn control_msg_to_tlv(msg: &CMsg) -> Result<(ControlType, Vec<u8>), FrameError> 
                 Tlv::encode(ControlType::SignedRevocation as u8, &json)?,
             ))
         }
+        CMsg::GroupKey(k) => {
+            let json = serialize_msg(k)?;
+            Ok((
+                ControlType::GroupKey,
+                Tlv::encode(ControlType::GroupKey as u8, &json)?,
+            ))
+        }
     }
 }
 
@@ -359,6 +366,11 @@ fn tlv_to_control_msg(ctrl_type: ControlType, payload: &[u8]) -> Result<CMsg, Fr
             let r: SignedRevocation = serde_json::from_slice(value)
                 .map_err(|e| FrameError::Deserialize(e.to_string()))?;
             Ok(CMsg::SignedRevocation(r))
+        }
+        ControlType::GroupKey => {
+            let k: crate::control::GroupKeyUpdate = serde_json::from_slice(value)
+                .map_err(|e| FrameError::Deserialize(e.to_string()))?;
+            Ok(CMsg::GroupKey(k))
         }
     }
 }
@@ -602,7 +614,7 @@ mod tests {
             signer_pubkey_hex: "aa".into(),
             target: PeerId::new("2"),
             target_pubkey_hex: "bb".into(),
-            issued_at_ms: 7,
+            lamport: 7,
             reason: "lost".into(),
             signature: vec![9; 64],
         };
@@ -618,7 +630,7 @@ mod tests {
         other.target = PeerId::new("");
         assert_ne!(r.message(), other.message());
         let mut t = r.clone();
-        t.issued_at_ms = 8;
+        t.lamport = 8;
         assert_ne!(r.message(), t.message());
     }
 }

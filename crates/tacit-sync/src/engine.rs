@@ -33,7 +33,9 @@ use crate::pending::{PendingBlockFetch, PendingFetchQueue};
 use crate::priority_queue::PriorityQueue;
 use crate::watermarks::WatermarkCalculator;
 
+mod group_key;
 mod revocation_sync;
+pub use group_key::{relay_admission_secret, GroupKey, GROUP_KEY_LEN};
 
 mod reconcile;
 
@@ -303,13 +305,15 @@ impl DefaultSyncEngine {
         // 1. 更新 DB 中的 trust_state
         let conn = self.doc_store.store().conn();
         let existing = tacit_store::dao::get_peer(&conn, peer_id)?;
-        // (Re)starting to trust a peer sets its trust-start floor: revocations of it
-        // issued before now are void (see `crate::revocation`).
+        // (Re)starting to trust a peer sets its trust-start floor to a fresh Lamport
+        // tick: revocations of it that causally precede this moment are void (see
+        // `crate::revocation`).
         if existing
             .as_ref()
             .is_none_or(|r| r.trust_state != tacit_core::TrustState::Trusted)
         {
-            tacit_store::dao::set_trust_start(&conn, peer_id, revocation_sync::now_ms())?;
+            let at = tacit_store::dao::lamport_tick(&conn)?;
+            tacit_store::dao::set_trust_start(&conn, peer_id, at)?;
         }
         match existing {
             Some(mut record) => {

@@ -268,6 +268,9 @@ impl SyncSession {
                     // Re-announce every revocation we hold, so a device that was
                     // offline when one happened learns about it now.
                     self.engine.announce_revocations(&peer_id)?;
+                    // ...and the current group key (after the records, so a receiver
+                    // learns of revocations no later than of the key that follows them).
+                    self.engine.announce_group_key(&peer_id)?;
                     self.engine.request_sync(peer_id, SyncReason::PeerOnline)?;
                 } else {
                     tracing::debug!(peer = %peer_id, "peer 上线但未信任，等待 Capabilities 后触发 sync");
@@ -445,6 +448,7 @@ impl SyncSession {
             ControlMsg::SignedRevocation(r) => {
                 self.engine.ingest_revocation(&r, Some(peer_id)).map(|_| ())
             }
+            ControlMsg::GroupKey(k) => self.engine.ingest_group_key(&k, peer_id).map(|_| ()),
             ControlMsg::DigestHashes(h) => self.engine.handle_digest_hashes(peer_id, &h),
             ControlMsg::Capabilities(ann) => {
                 if ann.peer_id != *peer_id {
@@ -465,6 +469,7 @@ impl SyncSession {
                 // when one happened learns about it now.
                 if self.engine.is_peer_trusted(peer_id) {
                     self.engine.announce_revocations(peer_id)?;
+                    self.engine.announce_group_key(peer_id)?;
                 }
                 // Capabilities 到达后 peer 已 trusted+online，触发 push/pull。
                 // 与 FFI 路径 (ffi_on_peer_summary) 一致：on_peer_summary 后必须 request_sync。

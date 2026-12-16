@@ -56,7 +56,10 @@ loro = "=1.13.6"
 rusqlite = { version = "0.44", features = ["bundled"] }
 
 # QUIC 传输
-quinn = "0.11"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log", "bloom"] }
+
+# Post-quantum KEM (ML-KEM-768) and the rustls/quinn crypto provider
+aws-lc-rs = { version = "1.16", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 
 # Noise 协议
 snow = { version = "0.10", features = ["default-resolver"] }

@@ -44,6 +44,39 @@ pub enum ControlMsg {
     DigestHashes(DigestHashes),
     /// Signed revocation of a device, gossiped across the trusted set.
     SignedRevocation(SignedRevocation),
+    /// Current group key; only ever sent to trusted devices over authenticated,
+    /// encrypted links.
+    GroupKey(GroupKeyUpdate),
+}
+
+/// Group key at an epoch.
+///
+/// The group key is rotated by a device that revokes another, and spread to the
+/// remaining trusted devices over their authenticated channels (QUIC/TLS after
+/// Noise device authentication, or relay end-to-end Noise sessions). The relay
+/// admission secret is derived from it, so a revoked device that only knows older
+/// keys is locked out of the relay once the operator installs the new secret.
+/// Concurrent rotations converge: the higher `(epoch, SHA-256(key))` wins.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupKeyUpdate {
+    /// Rotation counter (>= 1).
+    pub epoch: u64,
+    /// 32-byte key, hex.
+    pub key_hex: String,
+    /// Devices that must never receive this key (the revoked devices the sender
+    /// knows of). Lets a receiver that has not yet seen the revocation record still
+    /// refuse to forward the key to the revoked device.
+    #[serde(default)]
+    pub excluded: Vec<PeerId>,
+}
+
+impl std::fmt::Debug for GroupKeyUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupKeyUpdate")
+            .field("epoch", &self.epoch)
+            .field("key_hex", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Upper bound for the JSON body of one digest message. A control frame payload is
@@ -174,8 +207,9 @@ pub struct SignedRevocation {
     pub target: PeerId,
     /// Hex Ed25519 public key of the revoked device.
     pub target_pubkey_hex: String,
-    /// Issue time, milliseconds since the Unix epoch.
-    pub issued_at_ms: u64,
+    /// Lamport timestamp of the signer's trust clock at issue time (>= 1). Used to
+    /// order revocations against pairings causally; no wall clock is involved.
+    pub lamport: u64,
     /// Free-form reason (bounded by the frame size).
     pub reason: String,
     /// 64-byte Ed25519 signature.
@@ -189,11 +223,11 @@ impl SignedRevocation {
         signer_pubkey_hex: &str,
         target: &PeerId,
         target_pubkey_hex: &str,
-        issued_at_ms: u64,
+        lamport: u64,
         reason: &str,
     ) -> Vec<u8> {
         let mut v = Vec::new();
-        v.extend_from_slice(b"tacit-revocation-v1\0");
+        v.extend_from_slice(b"tacit-revocation-lamport\0");
         for part in [
             signer.as_str(),
             signer_pubkey_hex,
@@ -203,7 +237,7 @@ impl SignedRevocation {
             v.extend_from_slice(&(part.len() as u32).to_be_bytes());
             v.extend_from_slice(part.as_bytes());
         }
-        v.extend_from_slice(&issued_at_ms.to_be_bytes());
+        v.extend_from_slice(&lamport.to_be_bytes());
         v.extend_from_slice(&(reason.len() as u32).to_be_bytes());
         v.extend_from_slice(reason.as_bytes());
         v
@@ -216,7 +250,7 @@ impl SignedRevocation {
             &self.signer_pubkey_hex,
             &self.target,
             &self.target_pubkey_hex,
-            self.issued_at_ms,
+            self.lamport,
             &self.reason,
         )
     }

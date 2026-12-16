@@ -22,7 +22,7 @@ sqlcipher-vendored-openssl = ["sqlcipher", "tacit-store/sqlcipher-vendored-opens
 tacit-core.workspace = true
 tacit-session.workspace = true
 tacit-transport-quic.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rand.workspace = true
 hex.workspace = true
 tacit-crdt.workspace = true

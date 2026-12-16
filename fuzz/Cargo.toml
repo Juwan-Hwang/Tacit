@@ -50,3 +50,17 @@ path = "fuzz_targets/pairing_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "noise_handshake"
+path = "fuzz_targets/noise_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_e2e_session"
+path = "fuzz_targets/relay_e2e_session.rs"
+test = false
+doc = false
+bench = false

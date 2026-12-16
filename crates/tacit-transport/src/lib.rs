@@ -27,9 +27,9 @@ pub mod transport;
 
 pub use batch::{BatchSigner, BatchVerifier};
 pub use control::{
-    BlockVersion, ControlMsg, DigestHashes, DocHash, IntroducePeer, KeyRotateNotice, NeedRanges,
-    PeerAnnouncement, RelayHints, RevokePeer, SignedRevocation, SyncDigest, TransportHints,
-    MAX_DIGEST_JSON,
+    BlockVersion, ControlMsg, DigestHashes, DocHash, GroupKeyUpdate, IntroducePeer,
+    KeyRotateNotice, NeedRanges, PeerAnnouncement, RelayHints, RevokePeer, SignedRevocation,
+    SyncDigest, TransportHints, MAX_DIGEST_JSON,
 };
 pub use event::TransportEvent;
 pub use frame_codec::{

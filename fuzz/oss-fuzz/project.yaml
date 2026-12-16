@@ -1,0 +1,8 @@
+homepage: "https://github.com/Juwan-Hwang/Tacit"
+language: rust
+main_repo: "https://github.com/Juwan-Hwang/Tacit"
+primary_contact: ""  # fill in before submitting to google/oss-fuzz
+sanitizers:
+  - address
+fuzzing_engines:
+  - libfuzzer

@@ -22,7 +22,18 @@
 //! ```text
 //! 0x01 HS1 || noise   0x02 HS2 || noise   0x03 HS3 || noise
 //! 0x10 DATA || session_id(8) || counter(8 BE) || ciphertext
-//!      plaintext = msg_id(8 BE) || frag_idx(u16 BE) || frag_count(u16 BE) || chunk
+//!      plaintext = msg_id(8 BE) || frag_idx(u16 BE) || frag_count(u16 BE)
+//!                  || chunk_len(u16 BE) || chunk || zero padding
+//! ```
+//!
+//! **Size padding.** Every plaintext is zero-padded up to the next of
+//! [`PAD_BUCKETS`], so the relay only learns which bucket a fragment fell into
+//! (and how many fragments a large message has), not exact frame sizes. Empty
+//! messages (`frag_count = 1`, `chunk_len = 0`) are never delivered to the
+//! application; they serve as session confirmation and as **cover traffic**
+//! ([`E2eManager::seal_cover`]), indistinguishable from small real frames to the relay.
+//!
+//! ```text
 //! 0x20 RESET || session_id(8)        （“我没有这个会话”，提示对端重新握手）
 //! ```
 
@@ -46,7 +57,18 @@ const T_RESET: u8 = 0x20;
 
 /// 单个分片的最大明文 chunk。
 pub const MAX_CHUNK: usize = 60 * 1024;
-const FRAG_HEADER: usize = 8 + 2 + 2;
+const FRAG_HEADER: usize = 8 + 2 + 2 + 2;
+/// Plaintext sizes fragments are padded to.
+pub const PAD_BUCKETS: [usize; 5] = [256, 1024, 4096, 16 * 1024, FRAG_HEADER + MAX_CHUNK];
+
+/// Smallest bucket that fits `len` bytes of plaintext.
+fn padded_len(len: usize) -> usize {
+    PAD_BUCKETS
+        .iter()
+        .copied()
+        .find(|b| *b >= len)
+        .unwrap_or(len)
+}
 const DATA_HEADER: usize = 1 + 8 + 8;
 /// 重组后单条消息上限（与帧上限一致）。
 pub const MAX_MESSAGE: usize = tacit_transport::MAX_FRAME_SIZE;
@@ -288,11 +310,15 @@ impl E2eManager {
             let chunk = msg
                 .get(i * MAX_CHUNK..((i + 1) * MAX_CHUNK).min(msg.len()))
                 .unwrap_or(&[]);
-            let mut pt = Vec::with_capacity(FRAG_HEADER + chunk.len());
+            let target = padded_len(FRAG_HEADER + chunk.len());
+            let mut pt = Vec::with_capacity(target);
             pt.extend_from_slice(&msg_id.to_be_bytes());
             pt.extend_from_slice(&(i as u16).to_be_bytes());
             pt.extend_from_slice(&count16.to_be_bytes());
+            // chunk.len() <= MAX_CHUNK < 65536
+            pt.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
             pt.extend_from_slice(chunk);
+            pt.resize(target, 0);
             let ctr = sess.send_ctr;
             if ctr == u64::MAX {
                 return Err(CoreError::Crypto("E2E 计数器耗尽，需要重新握手".into()));
@@ -307,6 +333,46 @@ impl E2eManager {
             out.push(wire);
         }
         Ok(out)
+    }
+
+    /// A cover-traffic message for `peer`: an empty message padded to a random small
+    /// bucket. The receiver authenticates and discards it; to the relay it looks like
+    /// any other small frame. `None` if no confirmed session exists.
+    pub fn seal_cover(&self, peer: &PeerId) -> Option<Vec<u8>> {
+        let mut g = self.peers.lock();
+        let sess = g
+            .get_mut(peer)
+            .and_then(|s| s.session.as_mut())
+            .filter(|e| e.confirmed)?;
+        // Cover frames imitate the common case: control frames and small deltas.
+        let bucket = if rand::random::<u8>() < 192 {
+            256
+        } else {
+            1024
+        };
+        Self::seal_padded(sess, bucket).ok()
+    }
+
+    fn seal_padded(sess: &mut Established, size: usize) -> CoreResult<Vec<u8>> {
+        let msg_id = sess.next_msg_id;
+        sess.next_msg_id = sess.next_msg_id.wrapping_add(1);
+        let mut pt = vec![0u8; size.max(FRAG_HEADER)];
+        pt[..8].copy_from_slice(&msg_id.to_be_bytes());
+        pt[8..10].copy_from_slice(&0u16.to_be_bytes());
+        pt[10..12].copy_from_slice(&1u16.to_be_bytes());
+        // chunk_len = 0 (already zero)
+        let ctr = sess.send_ctr;
+        if ctr == u64::MAX {
+            return Err(CoreError::Crypto("E2E 计数器耗尽，需要重新握手".into()));
+        }
+        sess.send_ctr += 1;
+        let ct = sess.transport.encrypt(ctr, &pt)?;
+        let mut wire = Vec::with_capacity(DATA_HEADER + ct.len());
+        wire.push(T_DATA);
+        wire.extend_from_slice(&sess.id);
+        wire.extend_from_slice(&ctr.to_be_bytes());
+        wire.extend_from_slice(&ct);
+        Ok(wire)
     }
 
     /// 处理来自 `from`（由 relay 声称）的一条 E2E 消息。
@@ -474,7 +540,10 @@ impl E2eManager {
         let msg_id = u64::from_be_bytes(b8);
         let idx = u16::from_be_bytes([pt[8], pt[9]]);
         let count = u16::from_be_bytes([pt[10], pt[11]]);
-        let chunk = &pt[FRAG_HEADER..];
+        let chunk_len = usize::from(u16::from_be_bytes([pt[12], pt[13]]));
+        let chunk = pt
+            .get(FRAG_HEADER..FRAG_HEADER + chunk_len)
+            .ok_or_else(|| CoreError::Transport("分片长度超出明文".into()))?;
         if count == 0 || idx >= count || chunk.len() > MAX_CHUNK {
             return Err(CoreError::Transport("分片头非法".into()));
         }
@@ -604,6 +673,55 @@ mod tests {
             got_a.extend(a.on_incoming(&pb, &m).delivered);
         }
         assert_eq!(got_a, vec![b"world".to_vec()]);
+    }
+
+    #[test]
+    fn wire_sizes_only_reveal_padding_buckets() {
+        let (a, b, pa, pb) = pair();
+        establish(&a, &b, &pa, &pb);
+        let wire_sizes: Vec<usize> = PAD_BUCKETS.iter().map(|p| DATA_HEADER + p + 16).collect();
+        for len in [
+            0usize, 1, 7, 200, 242, 243, 1000, 3000, 9000, 20_000, MAX_CHUNK,
+        ] {
+            let msg = vec![0xAB; len];
+            for w in a.seal(&pb, &msg).unwrap() {
+                assert!(
+                    wire_sizes.contains(&w.len()),
+                    "len {len} -> wire {}",
+                    w.len()
+                );
+            }
+        }
+        // Two different small payloads look identical in size.
+        let x = a.seal(&pb, b"a").unwrap();
+        let y = a.seal(&pb, &[1u8; 200]).unwrap();
+        assert_eq!(x[0].len(), y[0].len());
+        // ...and are delivered exactly (padding stripped).
+        let (_, got) = pump(&a, &b, &pa, &pb, [x, y].concat());
+        assert_eq!(got, vec![b"a".to_vec(), vec![1u8; 200]]);
+    }
+
+    #[test]
+    fn cover_traffic_is_authenticated_and_discarded() {
+        let (a, b, pa, pb) = pair();
+        assert!(a.seal_cover(&pb).is_none(), "no session, no cover");
+        establish(&a, &b, &pa, &pb);
+        let small = a.seal(&pb, b"x").unwrap()[0].len();
+        let mut covers = Vec::new();
+        for _ in 0..20 {
+            let c = a.seal_cover(&pb).unwrap();
+            assert!(c.len() == small || c.len() == DATA_HEADER + 1024 + 16);
+            covers.push(c);
+        }
+        let (_, got) = pump(&a, &b, &pa, &pb, covers.clone());
+        assert!(got.is_empty(), "cover frames are never delivered");
+        // Replayed cover frames are rejected like any other data.
+        for c in covers {
+            assert!(b.on_incoming(&pa, &c).delivered.is_empty());
+        }
+        // The session still works afterwards.
+        let (_, got) = pump(&a, &b, &pa, &pb, a.seal(&pb, b"real").unwrap());
+        assert_eq!(got, vec![b"real".to_vec()]);
     }
 
     #[test]

@@ -6,14 +6,15 @@
 
 mod config;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use config::{Command, RelayOptions, USAGE};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
 use tacit_transport_relay::{RelayServer, RelayServerConfig};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -144,7 +145,7 @@ fn load_identity(
 async fn run(opts: RelayOptions) -> Result<(), String> {
     let (cert, key) = load_identity(&opts)?;
     let fp = fingerprint(cert.as_ref());
-    let mut cfg = RelayServerConfig::new(opts.listen, opts.secret.clone());
+    let mut cfg = RelayServerConfig::new(opts.listen, opts.secrets[0].clone());
     cfg.max_connections = opts.max_connections;
     cfg.proof_max_age_secs = opts.proof_max_age_secs;
     cfg.nonce_cache_capacity = opts.nonce_cache_capacity;
@@ -154,18 +155,62 @@ async fn run(opts: RelayOptions) -> Result<(), String> {
     cfg.idle_timeout_secs = opts.idle_timeout_secs;
     cfg.keep_alive_secs = opts.keep_alive_secs;
     let server = std::sync::Arc::new(RelayServer::bind(cfg, cert, key).map_err(|e| e.to_string())?);
+    if opts.secrets.len() > 1 {
+        server
+            .set_admission_secrets(opts.secrets.clone())
+            .map_err(|e| e.to_string())?;
+    }
     let addr = server.local_addr().map_err(|e| e.to_string())?;
     info!(%addr, cert_sha256 = %fp, max_connections = opts.max_connections, "tacit-relay listening");
     let runner = {
         let s = server.clone();
         tokio::spawn(async move { s.run().await })
     };
+    let reloader = opts.secret_file.clone().map(|path| {
+        let s = server.clone();
+        tokio::spawn(reload_secrets(s, path, opts.secrets.clone()))
+    });
     shutdown_signal().await;
+    if let Some(r) = reloader {
+        r.abort();
+    }
     info!(grace = ?opts.shutdown_grace, "shutting down");
     server.shutdown(opts.shutdown_grace).await;
     let _ = tokio::time::timeout(opts.shutdown_grace, runner).await;
     info!(online = server.online_count(), "tacit-relay stopped");
     Ok(())
+}
+
+/// Re-read the secret file when it changes and apply it: new secrets are accepted,
+/// connections admitted with a removed secret are closed.
+async fn reload_secrets(
+    server: std::sync::Arc<RelayServer>,
+    path: PathBuf,
+    mut current: Vec<Vec<u8>>,
+) {
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        match config::read_secret_file(&path) {
+            Ok(secrets) if secrets != current => {
+                match server.set_admission_secrets(secrets.clone()) {
+                    Ok(evicted) => {
+                        info!(
+                            secrets = secrets.len(),
+                            evicted, "admission secrets reloaded"
+                        );
+                        current = secrets;
+                    }
+                    Err(e) => warn!(error = %e, "rejected new admission secrets"),
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(error = %e, "cannot reload admission secrets; keeping the current ones")
+            }
+        }
+    }
 }
 
 async fn shutdown_signal() {

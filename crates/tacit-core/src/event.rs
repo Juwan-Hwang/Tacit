@@ -91,6 +91,12 @@ pub enum CoreEvent {
     PeerTrustRestored {
         peer_id: PeerId,
     },
+    /// The group key moved to a new epoch (a device was revoked somewhere in the
+    /// group). The relay admission secret derived from it should be installed on the
+    /// relay and the old one retired, so revoked devices lose relay access.
+    GroupKeyRotated {
+        epoch: u64,
+    },
     /// 远程信任链引入：收到 IntroducePeer 后发射，供上层（PeerRegistry）将新 peer
     /// 注册为 Pending 状态，等待后续直接连接验证。
     PeerIntroduced {

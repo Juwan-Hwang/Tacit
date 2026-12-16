@@ -174,6 +174,70 @@ jobs:
           cargo build -p tacit-ffi --features sqlcipher --target ${{ matrix.target }} --locked --release
           ls -l target/${{ matrix.target }}/release/libtacit_ffi.a
 
+  android-emulator:
+    name: Android emulator tests (x86_64, API 30)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add Rust target
+        run: rustup target add x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-emulator
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build test executables (incl. SQLCipher with vendored OpenSSL)
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:?NDK not found on runner}"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          cargo ndk -t x86_64 --platform 24 test --locked --no-run --message-format=json \
+            -p tacit-crypto -p tacit-store -p tacit-transport-quic -p tacit-transport-relay -p tacit-ffi \
+            --features tacit-store/sqlcipher-vendored-openssl,tacit-ffi/sqlcipher-vendored-openssl \
+            > build.json
+          ci/list-test-executables.sh < build.json > tests.txt
+          cat tests.txt
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run tests on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          script: ci/android-run-tests.sh tests.txt
+
+  ios-simulator:
+    name: iOS simulator tests (aarch64-apple-ios-sim)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add Rust target
+        run: rustup target add aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-simulator
+      - name: Build test executables (incl. SQLCipher with CommonCrypto)
+        run: |
+          cargo test --target aarch64-apple-ios-sim --locked --no-run --message-format=json \
+            -p tacit-crypto -p tacit-store -p tacit-transport-quic -p tacit-transport-relay -p tacit-ffi \
+            --features tacit-store/sqlcipher,tacit-ffi/sqlcipher \
+            > build.json
+          ci/list-test-executables.sh < build.json > tests.txt
+          cat tests.txt
+      - name: Run tests in the simulator
+        run: ci/ios-sim-run-tests.sh tests.txt
+
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest

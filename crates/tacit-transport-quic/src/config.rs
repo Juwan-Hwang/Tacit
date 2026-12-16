@@ -122,13 +122,14 @@ pub const ALPN_TACIT: &[u8] = b"tacit/2";
 
 /// The rustls crypto provider used for every Tacit TLS endpoint (peer, pairing, relay).
 ///
-/// Tacit deliberately uses the pure-Rust/asm `ring` backend: it cross-compiles to
-/// Android and iOS without a C toolchain dependency like aws-lc. rustls 0.23.48
-/// deprecated `ring::default_provider` because ring has no post-quantum key exchange;
-/// see `docs/threat-model.md` (no post-quantum protection) for why that is accepted.
-#[allow(deprecated)]
+/// AWS-LC (`aws-lc-rs`) restricted to TLS 1.3 key exchange **X25519MLKEM768 only**
+/// (hybrid X25519 + ML-KEM-768, `draft-ietf-tls-ecdhe-mlkem`). Every Tacit endpoint
+/// uses this provider, so a handshake either uses the hybrid group or fails; there is
+/// no classical-only fallback an active attacker could force.
 pub fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    let mut p = rustls::crypto::aws_lc_rs::default_provider();
+    p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    Arc::new(p)
 }
 
 /// 只验证 TLS 握手签名、不验证证书链的服务端证书校验器。

@@ -37,7 +37,10 @@ pub mod watermarks;
 
 pub use checkpoint::CheckpointManager;
 pub use doc_store::DocStore;
-pub use engine::{DefaultSyncEngine, EngineConfig, SyncAction, SyncEngine};
+pub use engine::{
+    relay_admission_secret, DefaultSyncEngine, EngineConfig, GroupKey, SyncAction, SyncEngine,
+    GROUP_KEY_LEN,
+};
 pub use hot_path::{HotPathConfig, HotPathController, HotPathMode};
 pub use peer_registry::PeerRegistry;
 pub use pending::{BackoffPhase, PendingBlockFetch, PendingFetchQueue};

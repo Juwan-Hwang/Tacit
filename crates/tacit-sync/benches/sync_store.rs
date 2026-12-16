@@ -194,7 +194,7 @@ fn bench_revocation(c: &mut Criterion) {
             .map(|i| RevocationEdge {
                 signer: PeerId::new(format!("p{}", i % 64)),
                 target: PeerId::new(format!("p{}", (i * 7 + 3) % 64)),
-                issued_at_ms: (i as u64 * 7919) % 10_007,
+                lamport: (i as u64 * 7919) % 10_007,
             })
             .collect();
         let me = PeerId::new("me");

@@ -340,3 +340,142 @@ async fn registration_captured_before_restart_is_rejected_after_restart() {
     );
     third.close();
 }
+
+/// Group key rotation at the relay: a device that only holds the retired secret is
+/// evicted and cannot register again, while devices that moved to the new secret
+/// keep exchanging frames.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotated_admission_secret_evicts_and_excludes_old_key_holders() {
+    const NEW: &[u8] = b"relay-rotated-secret-abcdefghij";
+    let (server, addr) = start_relay().await;
+    let a = Arc::new(DeviceIdentity::generate().unwrap());
+    let b = Arc::new(DeviceIdentity::generate().unwrap());
+    let revoked = Arc::new(DeviceIdentity::generate().unwrap());
+    let (ta, mut ra) = client(&server, addr, a.clone(), vec![b.public_key()], SECRET);
+    let (tb, mut rb) = client(&server, addr, b.clone(), vec![a.public_key()], SECRET);
+    let (tr, _rr) = client(&server, addr, revoked.clone(), vec![], SECRET);
+    for t in [&ta, &tb, &tr] {
+        t.wait_relay_connected(Duration::from_secs(10))
+            .await
+            .unwrap();
+    }
+    assert_eq!(server.online_count(), 3);
+
+    // Remaining devices learn the new key (their client tries it first, the old one
+    // as fallback) and the operator installs it while still accepting the old one.
+    server
+        .set_admission_secrets(vec![NEW.to_vec(), SECRET.to_vec()])
+        .unwrap();
+    ta.set_admission_secrets(vec![NEW.to_vec(), SECRET.to_vec()])
+        .unwrap();
+    tb.set_admission_secrets(vec![NEW.to_vec(), SECRET.to_vec()])
+        .unwrap();
+    // Wait until both re-registered (with the new key, which the relay accepts).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while server.admission_secret_usage() != vec![2, 1] {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "re-registration timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The operator retires the old key: only the revoked device is evicted.
+    let evicted = server.set_admission_secrets(vec![NEW.to_vec()]).unwrap();
+    assert_eq!(evicted, 1, "exactly the old-key holder is evicted");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tr.is_relay_connected() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "revoked device still connected"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // ...and it cannot come back with the old key.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(!tr.is_relay_connected());
+    assert_eq!(server.online_count(), 2);
+
+    // The remaining devices still exchange frames end to end.
+    ta.send_data(
+        &b.peer_id(),
+        frame(&a.peer_id(), b"after rotation".to_vec()),
+        Priority::High,
+        PathPreference::Any,
+    )
+    .await
+    .unwrap();
+    let (from, f) = next_data(&mut rb).await;
+    assert_eq!(from, a.peer_id());
+    assert_eq!(&f.payload[..], b"after rotation");
+    tb.send_data(
+        &a.peer_id(),
+        frame(&b.peer_id(), b"ack".to_vec()),
+        Priority::High,
+        PathPreference::Any,
+    )
+    .await
+    .unwrap();
+    let (from, _) = next_data(&mut ra).await;
+    assert_eq!(from, b.peer_id());
+}
+
+/// A client whose current key the relay does not know yet falls back to the older
+/// one instead of losing relay connectivity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_falls_back_to_older_secret_until_relay_has_the_new_one() {
+    let (server, addr) = start_relay().await;
+    let a = Arc::new(DeviceIdentity::generate().unwrap());
+    let (ta, _ra) = client(&server, addr, a.clone(), vec![], SECRET);
+    ta.wait_relay_connected(Duration::from_secs(10))
+        .await
+        .unwrap();
+    ta.set_admission_secrets(vec![
+        b"not-yet-installed-key-0000".to_vec(),
+        SECRET.to_vec(),
+    ])
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ta.wait_relay_connected(Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(server.online_count(), 1);
+}
+
+/// Cover traffic flows between established peers without surfacing as data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cover_traffic_is_invisible_to_the_application() {
+    let (server, addr) = start_relay().await;
+    let a = Arc::new(DeviceIdentity::generate().unwrap());
+    let b = Arc::new(DeviceIdentity::generate().unwrap());
+    let mut ca = RelayClientConfig::new(addr, server.certificate(), SECRET.to_vec(), "g");
+    ca.cover_traffic = Some(Duration::from_millis(100));
+    let (ta, _ra) =
+        RelayTransport::start(ca, a.clone(), Arc::new(Allow(vec![b.public_key()]))).unwrap();
+    let (tb, mut rb) = client(&server, addr, b.clone(), vec![a.public_key()], SECRET);
+    ta.wait_relay_connected(Duration::from_secs(10))
+        .await
+        .unwrap();
+    tb.wait_relay_connected(Duration::from_secs(10))
+        .await
+        .unwrap();
+    ta.ensure_session(&b.peer_id()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Only connectivity events so far: no Data from cover frames.
+    while let Ok(ev) = rb.try_recv() {
+        assert!(
+            !matches!(ev, TransportEvent::Data { .. }),
+            "cover frame leaked: {ev:?}"
+        );
+    }
+    ta.send_data(
+        &b.peer_id(),
+        frame(&a.peer_id(), b"real".to_vec()),
+        Priority::High,
+        PathPreference::Any,
+    )
+    .await
+    .unwrap();
+    let (_, f) = next_data(&mut rb).await;
+    assert_eq!(&f.payload[..], b"real");
+}
