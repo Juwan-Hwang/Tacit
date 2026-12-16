@@ -75,7 +75,13 @@ fn pump_until_quiet(
         pump_events(b, tb);
         drive(b);
         pump_events(a, ta);
-        if !ta.has_pending() && !tb.has_pending() {
+        // Quiet = nothing in flight on either transport *and* nothing queued in either
+        // engine (a reply produced by the last pump still has to be driven out).
+        if !ta.has_pending()
+            && !tb.has_pending()
+            && a.engine().pending_actions() == 0
+            && b.engine().pending_actions() == 0
+        {
             break;
         }
     }

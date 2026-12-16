@@ -117,7 +117,10 @@ impl SyncSession {
         // 处理待重试的 PendingBlockFetch：当 Data 帧到达但 block 不存在时，
         // 会排队等待 MetaDoc 同步后自动拉取。process_pending 将到期的
         // fetch 转为 RequestDelta 动作入队。
-        self.engine.process_pending(std::time::Instant::now())?;
+        let now = std::time::Instant::now();
+        self.engine.process_pending(now)?;
+        // Periodic anti-entropy probes (digest hashes) to online peers.
+        self.engine.anti_entropy_tick(now)?;
         let actions = self.engine.drain_actions();
         let mut delivered_ids: Vec<String> = Vec::new();
         for action in actions {
@@ -426,6 +429,8 @@ impl SyncSession {
                 self.engine.handle_ack_summary(&m)
             }
             ControlMsg::NeedRanges(m) => self.handle_need_ranges(peer_id, m),
+            ControlMsg::SyncDigest(d) => self.engine.handle_sync_digest(peer_id, &d),
+            ControlMsg::DigestHashes(h) => self.engine.handle_digest_hashes(peer_id, &h),
             ControlMsg::Capabilities(ann) => {
                 if ann.peer_id != *peer_id {
                     tracing::warn!(
