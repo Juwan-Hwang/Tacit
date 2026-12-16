@@ -99,7 +99,15 @@ impl TacitEngine {
         let store = if store_path.is_empty() {
             Store::open_memory()?
         } else {
-            Store::open(store_path)?
+            match &key_storage {
+                // With the `sqlcipher` feature the database is encrypted at rest; its
+                // key is kept next to the device keys in secure storage.
+                #[cfg(feature = "sqlcipher")]
+                KeyStorage::Secure(storage) => {
+                    crate::db_key::open_encrypted_store(store_path, storage)?
+                }
+                _ => Store::open(store_path)?,
+            }
         };
         let identity = Arc::new(crate::identity::load_or_create_identity(
             &store,

@@ -12,6 +12,11 @@ description = "UniFFI API、命令总线、回调事件桥接"
 default = ["keyring"]
 # 桌面平台默认使用系统钥匙串保存设备私钥（macOS/Windows/Linux）。
 keyring = ["tacit-crypto/keyring"]
+# Encrypt the database at rest with SQLCipher; the key lives in the same secure
+# storage as the device keys (KeyStorage::Secure). Plaintext databases are migrated.
+sqlcipher = ["tacit-store/sqlcipher"]
+# Same, with OpenSSL built from source (Android, Windows, Linux without libcrypto).
+sqlcipher-vendored-openssl = ["sqlcipher", "tacit-store/sqlcipher-vendored-openssl"]
 
 [dependencies]
 tacit-core.workspace = true

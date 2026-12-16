@@ -69,6 +69,12 @@ impl Store {
     pub fn open(path: &str) -> CoreResult<Self> {
         let conn = Connection::open(path)
             .map_err(|e| tacit_core::CoreError::Store(format!("打开数据库失败: {e}")))?;
+        Self::init_connection(conn)
+    }
+
+    /// PRAGMAs, schema and migrations on a freshly opened (and, for SQLCipher,
+    /// already keyed) connection.
+    pub(crate) fn init_connection(conn: Connection) -> CoreResult<Self> {
         // 开启 WAL 与外键约束，提升并发与数据完整性。
         // busy_timeout=5000 避免多进程访问时立即报 locked。
         conn.execute_batch(

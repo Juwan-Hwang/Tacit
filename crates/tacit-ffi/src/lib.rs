@@ -11,6 +11,8 @@
 
 pub mod ble;
 pub mod command_bus;
+#[cfg(feature = "sqlcipher")]
+pub mod db_key;
 pub mod doc_executor;
 pub mod engine;
 pub mod error;

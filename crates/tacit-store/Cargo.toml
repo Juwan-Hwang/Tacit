@@ -8,6 +8,13 @@ authors.workspace = true
 repository.workspace = true
 description = "SQLite 持久化、各 DAO、WAL/双缓冲快照"
 
+[features]
+# At-rest encryption with SQLCipher (bundled). Needs OpenSSL's libcrypto on
+# Linux/Android/Windows (Apple targets use CommonCrypto).
+sqlcipher = ["rusqlite/bundled-sqlcipher"]
+# Same, building OpenSSL from source (no system libcrypto needed; Android, Windows).
+sqlcipher-vendored-openssl = ["sqlcipher", "rusqlite/bundled-sqlcipher-vendored-openssl"]
+
 [dependencies]
 tacit-core.workspace = true
 thiserror.workspace = true
