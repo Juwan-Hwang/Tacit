@@ -97,18 +97,7 @@ impl Store {
     pub fn open_memory() -> CoreResult<Self> {
         let conn = Connection::open_in_memory()
             .map_err(|e| tacit_core::CoreError::Store(format!("打开内存数据库失败: {e}")))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
-        )
-        .map_err(|e| tacit_core::CoreError::Store(format!("设置 PRAGMA 失败: {e}")))?;
-        conn.execute_batch(SCHEMA)
-            .map_err(|e| tacit_core::CoreError::Store(format!("建表失败: {e}")))?;
-        Ok(Self {
-            inner: Arc::new(Inner {
-                conn: Mutex::new(conn),
-                owner: AtomicUsize::new(0),
-            }),
-        })
+        Self::init_connection(conn)
     }
 
     /// 获取连接锁。所有 DAO 操作通过此方法获取连接。
