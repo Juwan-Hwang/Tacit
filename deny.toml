@@ -31,6 +31,12 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 
+# sqlcipher-src (only with the opt-in `sqlcipher` features) bundles SQLite (public
+# domain "blessing") and libtomcrypt (WTFPL); both are permissive.
+[[licenses.exceptions]]
+crate = "sqlcipher-src"
+allow = ["blessing", "WTFPL"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
