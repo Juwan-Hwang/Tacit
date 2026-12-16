@@ -135,8 +135,13 @@ fn anti_entropy_disabled_does_not_heal_lost_frames() {
         ..fast_config(p)
     });
     m.node(1).create_doc("doc", &["a"]);
+    // Give the block content before the drop window: a registered-but-empty block
+    // is fetched by the pending-fetch queue (a separate, intended repair path),
+    // which would heal the loss below on its own.
+    m.node(1).edit("doc", "a", "base ");
     m.link(1, 2);
     assert!(m.settle(Duration::from_secs(10)));
+    assert_eq!(m.node(2).text("doc", "a"), "base ");
     m.hub.set_drop_rate(1.0);
     let sent_before = m.hub.stats.data_frames.load(Ordering::SeqCst);
     m.node(1).edit("doc", "a", "lost");
