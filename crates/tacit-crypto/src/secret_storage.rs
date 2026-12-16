@@ -51,6 +51,7 @@ pub struct InMemoryStorage {
 }
 
 impl InMemoryStorage {
+    /// Creates a new `InMemoryStorage`.
     pub fn new() -> Self {
         Self {
             data: Mutex::new(HashMap::new()),

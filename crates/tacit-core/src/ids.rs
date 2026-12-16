@@ -12,10 +12,12 @@ use serde::{Deserialize, Serialize};
 pub struct DocId(pub String);
 
 impl DocId {
+    /// Creates a new `DocId`.
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
     }
 
+    /// The identifier as a string slice.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -38,10 +40,12 @@ impl From<String> for DocId {
 pub struct BlockId(pub String);
 
 impl BlockId {
+    /// Creates a new `BlockId`.
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
     }
 
+    /// The identifier as a string slice.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -58,10 +62,12 @@ impl fmt::Display for BlockId {
 pub struct PeerId(pub String);
 
 impl PeerId {
+    /// Creates a new `PeerId`.
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
     }
 
+    /// The identifier as a string slice.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -78,10 +84,12 @@ impl fmt::Display for PeerId {
 pub struct CheckpointId(pub String);
 
 impl CheckpointId {
+    /// Creates a new `CheckpointId`.
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
     }
 
+    /// The identifier as a string slice.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -98,10 +106,12 @@ impl fmt::Display for CheckpointId {
 pub struct SessionId(pub u64);
 
 impl SessionId {
+    /// Creates a new `SessionId`.
     pub fn new(id: u64) -> Self {
         Self(id)
     }
 
+    /// The identifier as an integer.
     pub fn as_u64(&self) -> u64 {
         self.0
     }

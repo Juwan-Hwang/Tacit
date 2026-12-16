@@ -44,6 +44,7 @@ impl Default for BatchSigner {
 }
 
 impl BatchSigner {
+    /// Creates a new `BatchSigner`.
     pub fn new() -> Self {
         Self {
             batches: Mutex::new(HashMap::new()),
@@ -146,6 +147,7 @@ impl Default for BatchVerifier {
 }
 
 impl BatchVerifier {
+    /// Creates a new `BatchVerifier`.
     pub fn new() -> Self {
         Self {
             hashes: Mutex::new(HashMap::new()),

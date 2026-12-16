@@ -42,6 +42,7 @@ struct ReassemblyState {
 }
 
 impl SnapshotReassembler {
+    /// Creates a new `SnapshotReassembler`.
     pub fn new() -> Self {
         Self {
             pending: Mutex::new(HashMap::new()),

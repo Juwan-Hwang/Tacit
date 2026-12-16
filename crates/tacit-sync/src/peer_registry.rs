@@ -25,6 +25,7 @@ pub struct PeerRegistry {
 }
 
 impl PeerRegistry {
+    /// Creates a new `PeerRegistry`.
     pub fn new(store: Store) -> Self {
         Self {
             store,

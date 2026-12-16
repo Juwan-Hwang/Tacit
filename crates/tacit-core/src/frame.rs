@@ -95,6 +95,7 @@ impl<'a> Cursor<'a> {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryFrame {
+    /// Wire-format identifier (must equal `PROTOCOL_VERSION`).
     pub version: u8,
     /// group_id 的 4 字节标识。
     pub group_id: [u8; 4],
@@ -170,15 +171,25 @@ impl DiscoveryFrame {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum ControlType {
+    /// Capabilities announcement (sent on connect).
     Capabilities = 1,
+    /// Latest checkpoint the sender has.
     KnownCheckpoint = 2,
+    /// Per-document acknowledgements.
     AckSummary = 3,
+    /// Request for missing data.
     NeedRanges = 4,
+    /// Address hints.
     TransportHints = 5,
+    /// Relay hints.
     RelayHints = 6,
+    /// Introduce one device to another.
     Introduce = 7,
+    /// Local revoke intent.
     Revoke = 8,
+    /// Identity key rotation notice.
     KeyRotate = 9,
+    /// Why a sync was requested.
     SyncIntent = 10,
     /// Per-document version-vector digest (delta-on-reconnect / anti-entropy).
     SyncDigest = 11,
@@ -191,6 +202,7 @@ pub enum ControlType {
 }
 
 impl ControlType {
+    /// Parses the wire value; `None` if it is unknown.
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::Capabilities),
@@ -221,8 +233,11 @@ impl ControlType {
 /// 帧本身不带 MAC：完整性由 QUIC/TLS 1.3 会话或 relay E2E 的 AEAD 保证。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlFrame {
+    /// Wire-format identifier (must equal `PROTOCOL_VERSION`).
     pub version: u8,
+    /// Control message type.
     pub ctrl_type: ControlType,
+    /// Sender session identifier.
     pub session_id: u64,
     /// TLV 编码的 payload。
     pub payload: Vec<u8>,
@@ -293,6 +308,7 @@ pub enum BatchFlag {
 }
 
 impl BatchFlag {
+    /// Extracts the batch flag from the low two bits of `flags`.
     pub fn from_flags(flags: u8) -> Self {
         match flags & 0b11 {
             0b00 => Self::Single,
@@ -302,6 +318,7 @@ impl BatchFlag {
         }
     }
 
+    /// Wire value of the flag.
     pub fn as_u8(&self) -> u8 {
         *self as u8
     }
@@ -323,6 +340,7 @@ impl BatchFlag {
 /// 帧本身不带 MAC：完整性由 QUIC/TLS 1.3 会话或 relay E2E 的 AEAD 保证。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataFrameWire {
+    /// Wire-format identifier (must equal `PROTOCOL_VERSION`).
     pub version: u8,
     /// flags：低 2 位为 BatchFlag，高 6 位保留。
     pub flags: u8,
@@ -568,24 +586,34 @@ impl Tlv {
 /// 帧编解码错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FrameError {
+    /// Input ended before the frame did.
     #[error("数据过短")]
     TooShort,
+    /// Magic bytes are not `TC`.
     #[error("magic 不匹配")]
     BadMagic,
+    /// Checksum does not match.
     #[error("checksum 不匹配")]
     ChecksumMismatch,
+    /// Unknown control type byte.
     #[error("未知控制类型: {0}")]
     UnknownControlType(u8),
+    /// Unknown data frame kind byte.
     #[error("未知数据帧类型: {0}")]
     UnknownDataFrameKind(u8),
+    /// Version byte is not `PROTOCOL_VERSION`.
     #[error("版本不兼容: {0}")]
     VersionMismatch(u8),
+    /// Frame exceeds the size limit.
     #[error("帧过大: {0} 字节，超过最大限制")]
     FrameTooLarge(usize),
+    /// Payload could not be encoded.
     #[error("序列化失败: {0}")]
     Serialize(String),
+    /// Payload could not be decoded.
     #[error("反序列化失败: {0}")]
     Deserialize(String),
+    /// Bytes left over after the frame.
     #[error("帧尾部存在 {0} 个多余字节")]
     TrailingBytes(usize),
 }

@@ -6,6 +6,8 @@
 //!
 //! 安全模型见仓库根目录的 `SECURITY.md` 与 `docs/THREAT_MODEL.md`。
 
+#![deny(missing_docs)]
+
 pub mod auth;
 pub mod config;
 pub mod pairing;

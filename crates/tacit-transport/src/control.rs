@@ -17,9 +17,13 @@ pub enum ControlMsg {
     Capabilities(PeerAnnouncement),
     /// 已知 checkpoint 摘要，用于协调压缩边界。
     KnownCheckpoint {
+        /// Device (peer) this refers to.
         peer_id: PeerId,
+        /// Document identifier.
         doc_id: DocId,
+        /// Latest checkpoint the sender has, if any.
         checkpoint: Option<CheckpointId>,
+        /// Loro frontier (DAG heads).
         frontier: Frontier,
     },
     /// ack 摘要。
@@ -27,7 +31,12 @@ pub enum ControlMsg {
     /// 缺口请求：请求对端发送自 `since` 之后的 delta。
     NeedRanges(NeedRanges),
     /// 同步意图：表明本端希望开始同步。
-    SyncIntent { peer_id: PeerId, doc_id: DocId },
+    SyncIntent {
+        /// Device (peer) this refers to.
+        peer_id: PeerId,
+        /// Document identifier.
+        doc_id: DocId,
+    },
     /// 传输提示：告知对端本端偏好的传输路径与参数。
     TransportHints(TransportHints),
     /// 中继提示：告知对端可用的中继服务器信息。
@@ -86,6 +95,7 @@ pub const MAX_DIGEST_JSON: usize = 48 * 1024;
 /// Version vector of one block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockVersion {
+    /// Block identifier.
     pub block_id: String,
     /// Complete version vector (op count per Loro peer), **not** DAG heads.
     pub vv: Frontier,
@@ -98,6 +108,7 @@ pub struct BlockVersion {
 /// processed on its own (the receiver never infers anything from a block's absence).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncDigest {
+    /// Document identifier.
     pub doc_id: DocId,
     /// Complete MetaDoc version vector of the sender.
     pub meta_vv: Frontier,
@@ -155,6 +166,7 @@ impl SyncDigest {
 /// Digest hash of one document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocHash {
+    /// Document identifier.
     pub doc_id: DocId,
     /// First 8 bytes (big endian) of SHA-256 over the canonical digest
     /// (MetaDoc vv + sorted active block vvs).
@@ -164,6 +176,7 @@ pub struct DocHash {
 /// Anti-entropy probe: digest hashes for (a subset of) the sender's documents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DigestHashes {
+    /// Per-document digest hashes.
     pub docs: Vec<DocHash>,
 }
 
@@ -259,7 +272,9 @@ impl SignedRevocation {
 /// peer 公告信息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerAnnouncement {
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
+    /// Anchor / relay capabilities the device advertises.
     pub capabilities: AnchorCapabilities,
     /// 当前已知 frontier（按 doc 聚合，可选）。
     pub frontier: Frontier,
@@ -268,6 +283,7 @@ pub struct PeerAnnouncement {
 /// 缺口请求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeedRanges {
+    /// Document identifier.
     pub doc_id: DocId,
     /// None 表示请求 Meta-Document；Some(block_id) 表示请求指定 block。
     pub block_id: Option<String>,
@@ -278,6 +294,7 @@ pub struct NeedRanges {
 /// 传输提示：告知对端本端偏好的传输路径与参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportHints {
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
     /// 偏好路径类型：如 "lan"、"wan"、"relay"。
     pub preferred_path: String,
@@ -288,6 +305,7 @@ pub struct TransportHints {
 /// 中继提示：告知对端可用的中继服务器信息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayHints {
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
     /// 中继服务器地址（host:port）。
     pub relay_addr: String,
@@ -298,6 +316,7 @@ pub struct RelayHints {
 /// 介绍消息：向对端介绍另一个已知 peer。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntroducePeer {
+    /// Device that makes the introduction.
     pub introducer: PeerId,
     /// 被介绍的 peer 的 PeerId。
     pub introduced_peer: PeerId,
@@ -310,6 +329,7 @@ pub struct IntroducePeer {
 /// 撤销消息：撤销某个 peer 的访问权限。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokePeer {
+    /// Device that revokes.
     pub revoker: PeerId,
     /// 被撤销的 peer 的 PeerId。
     pub revoked_peer: PeerId,
@@ -320,6 +340,7 @@ pub struct RevokePeer {
 /// 密钥轮换通知。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyRotateNotice {
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
     /// 新公钥的 hex 编码（轮换后的 Ed25519 验证密钥）。
     pub new_pubkey_hex: String,

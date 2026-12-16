@@ -9,6 +9,8 @@
 //! - [`MockPresenceBackend`]：内存 mock，用于测试与单机回放。
 //! - [`BluerBackend`]（feature `linux-bluez`）：Linux bluez 真实 BLE 后端。
 
+#![deny(missing_docs)]
+
 pub mod backend;
 pub mod platform;
 pub mod presence;

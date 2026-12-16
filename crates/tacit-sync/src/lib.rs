@@ -24,6 +24,8 @@
 //! - [`recovery`]：stale peer 恢复、手术式重入、首屏恢复
 //! - [`revocation`]: rules deciding which signed revocations take effect
 
+#![deny(missing_docs)]
+
 pub mod checkpoint;
 pub mod doc_store;
 pub mod engine;

@@ -337,6 +337,7 @@ pub struct TxnExecutor {
 }
 
 impl TxnExecutor {
+    /// Creates a new `TxnExecutor`.
     pub fn new(store: Store) -> Self {
         Self { store }
     }

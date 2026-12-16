@@ -7,6 +7,8 @@
 //! - 提供 Frontier/Diff/Snapshot 接口。
 //! - 内部维护 [`BlockDocCache`]（LRU）。
 
+#![deny(missing_docs)]
+
 pub mod block_doc;
 pub mod cache;
 pub mod converter;

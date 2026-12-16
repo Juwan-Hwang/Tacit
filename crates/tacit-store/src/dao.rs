@@ -46,13 +46,19 @@ fn from_millis(ms: i64) -> SystemTime {
 /// documents 表对应记录。
 #[derive(Debug, Clone)]
 pub struct DocRecord {
+    /// Document identifier.
     pub doc_id: DocId,
+    /// Document kind (application defined).
     pub kind: String,
+    /// Frontier of the stored state.
     pub current_frontier: Frontier,
+    /// Identifier of the current snapshot, if any.
     pub current_snapshot_id: Option<String>,
+    /// Last update time.
     pub updated_at: SystemTime,
 }
 
+/// Inserts or updates a document record.
 pub fn upsert_doc(conn: &Connection, rec: &DocRecord) -> CoreResult<()> {
     conn.execute(
         "INSERT OR REPLACE INTO documents (doc_id, kind, current_frontier, current_snapshot_id, updated_at)
@@ -69,6 +75,7 @@ pub fn upsert_doc(conn: &Connection, rec: &DocRecord) -> CoreResult<()> {
     Ok(())
 }
 
+/// Loads a document record.
 pub fn get_doc(conn: &Connection, doc_id: &DocId) -> CoreResult<Option<DocRecord>> {
     let mut stmt = conn
         .prepare("SELECT doc_id, kind, current_frontier, current_snapshot_id, updated_at FROM documents WHERE doc_id = ?1")
@@ -97,6 +104,7 @@ pub fn get_doc(conn: &Connection, doc_id: &DocId) -> CoreResult<Option<DocRecord
     }
 }
 
+/// Lists all document records.
 pub fn list_docs(conn: &Connection) -> CoreResult<Vec<DocRecord>> {
     let mut stmt = conn
         .prepare("SELECT doc_id, kind, current_frontier, current_snapshot_id, updated_at FROM documents ORDER BY updated_at DESC")
@@ -121,6 +129,7 @@ pub fn list_docs(conn: &Connection) -> CoreResult<Vec<DocRecord>> {
 
 // ===== 快照表 =====
 
+/// Stores a snapshot blob.
 pub fn insert_snapshot(
     conn: &Connection,
     doc_id: &DocId,
@@ -145,6 +154,7 @@ pub fn insert_snapshot(
     Ok(())
 }
 
+/// Loads the most recent snapshot of a document.
 #[allow(clippy::type_complexity)]
 pub fn get_latest_snapshot(
     conn: &Connection,
@@ -220,6 +230,7 @@ pub fn delete_snapshot(
 
 // ===== peer 表 =====
 
+/// Inserts or updates a peer record.
 pub fn upsert_peer(conn: &Connection, peer: &PeerRecord) -> CoreResult<()> {
     conn.execute(
         "INSERT OR REPLACE INTO peers
@@ -243,6 +254,7 @@ pub fn upsert_peer(conn: &Connection, peer: &PeerRecord) -> CoreResult<()> {
     Ok(())
 }
 
+/// Loads a peer record.
 pub fn get_peer(conn: &Connection, peer_id: &PeerId) -> CoreResult<Option<PeerRecord>> {
     let mut stmt = conn
         .prepare("SELECT peer_id, device_pubkey, capabilities, trust_state, anchor_priority, last_seen_at, last_endpoint, nat_capability, relay_hint, success_ema, rotation_seq FROM peers WHERE peer_id = ?1")
@@ -285,6 +297,7 @@ pub fn get_peer(conn: &Connection, peer_id: &PeerId) -> CoreResult<Option<PeerRe
     }
 }
 
+/// Lists all peer records.
 pub fn list_peers(conn: &Connection) -> CoreResult<Vec<PeerRecord>> {
     let mut stmt = conn
         .prepare("SELECT peer_id, device_pubkey, capabilities, trust_state, anchor_priority, last_seen_at, last_endpoint, nat_capability, relay_hint, success_ema, rotation_seq FROM peers")
@@ -595,6 +608,7 @@ pub fn set_trust_state(conn: &Connection, peer_id: &PeerId, state: TrustState) -
 
 // ===== ack 表 =====
 
+/// Inserts or updates an acknowledgement.
 pub fn upsert_ack(conn: &Connection, ack: &AckSummary) -> CoreResult<()> {
     conn.execute(
         "INSERT OR REPLACE INTO acks (peer_id, doc_id, ack_checkpoint, ack_frontier, updated_at, version_override)
@@ -612,6 +626,7 @@ pub fn upsert_ack(conn: &Connection, ack: &AckSummary) -> CoreResult<()> {
     Ok(())
 }
 
+/// Loads the acknowledgement of a device for a document.
 pub fn get_ack(
     conn: &Connection,
     peer_id: &PeerId,
@@ -683,15 +698,23 @@ pub fn list_acks_by_doc(conn: &Connection, doc_id: &DocId) -> CoreResult<Vec<Ack
 /// block 同步状态记录。
 #[derive(Debug, Clone)]
 pub struct BlockSyncStateRecord {
+    /// Document identifier.
     pub doc_id: DocId,
+    /// Block identifier.
     pub block_id: BlockId,
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
+    /// Frontier the block is expected to reach.
     pub expected_frontier: Frontier,
+    /// Frontier observed so far.
     pub observed_frontier: Frontier,
+    /// Earliest retry time (Unix milliseconds).
     pub retry_after_ms: i64,
+    /// Last update time.
     pub updated_at: SystemTime,
 }
 
+/// Inserts or updates the sync state of a block.
 pub fn upsert_block_sync_state(conn: &Connection, rec: &BlockSyncStateRecord) -> CoreResult<()> {
     conn.execute(
         "INSERT OR REPLACE INTO block_sync_state
@@ -711,6 +734,7 @@ pub fn upsert_block_sync_state(conn: &Connection, rec: &BlockSyncStateRecord) ->
     Ok(())
 }
 
+/// Lists blocks whose sync is pending.
 pub fn list_pending_blocks(
     conn: &Connection,
     now_ms: i64,
@@ -740,15 +764,22 @@ pub fn list_pending_blocks(
 
 // ===== transport_stats 表 =====
 
+/// Per-device, per-channel transport statistics (`transport_stats` table).
 #[derive(Debug, Clone)]
 pub struct TransportStatsRecord {
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
+    /// Transport channel name.
     pub channel: String,
+    /// Exponential moving average of the delivery success rate.
     pub success_ema: f64,
+    /// Average latency in milliseconds.
     pub avg_latency_ms: i64,
+    /// Last update time.
     pub updated_at: SystemTime,
 }
 
+/// Inserts or updates transport statistics.
 pub fn upsert_transport_stats(conn: &Connection, rec: &TransportStatsRecord) -> CoreResult<()> {
     conn.execute(
         "INSERT OR REPLACE INTO transport_stats (peer_id, channel, success_ema, avg_latency_ms, updated_at)
@@ -767,16 +798,24 @@ pub fn upsert_transport_stats(conn: &Connection, rec: &TransportStatsRecord) -> 
 
 // ===== checkpoint 表 =====
 
+/// A stored checkpoint (`checkpoints` table).
 #[derive(Debug, Clone)]
 pub struct CheckpointRecord {
+    /// Document identifier.
     pub doc_id: DocId,
+    /// Checkpoint identifier.
     pub checkpoint_id: CheckpointId,
+    /// Loro shallow snapshot bytes.
     pub shallow_snapshot_blob: Vec<u8>,
+    /// Loro frontier (DAG heads).
     pub frontier: Frontier,
+    /// SHA-256 of the checkpointed state.
     pub state_hash: [u8; 32],
+    /// Creation time.
     pub created_at: SystemTime,
 }
 
+/// Stores a checkpoint.
 pub fn insert_checkpoint(conn: &Connection, rec: &CheckpointRecord) -> CoreResult<()> {
     conn.execute(
         "INSERT OR REPLACE INTO checkpoint_log (doc_id, checkpoint_id, shallow_snapshot_blob, frontier, state_hash, created_at)
@@ -794,6 +833,7 @@ pub fn insert_checkpoint(conn: &Connection, rec: &CheckpointRecord) -> CoreResul
     Ok(())
 }
 
+/// Loads the most recent checkpoint of a document.
 pub fn get_latest_checkpoint(
     conn: &Connection,
     doc_id: &DocId,
@@ -902,12 +942,19 @@ pub fn delete_old_snapshots(
 /// sync_log 记录。对应 store-and-forward 的传输日志。
 #[derive(Debug, Clone)]
 pub struct SyncLogRecord {
+    /// Store-and-forward entry identifier.
     pub entry_id: String,
+    /// Document identifier.
     pub doc_id: DocId,
+    /// Identifier of the delta.
     pub delta_id: String,
+    /// Device the delta is addressed to.
     pub recipient_peer_id: PeerId,
+    /// When it was handed to the transport.
     pub delivered_at: Option<SystemTime>,
+    /// When the recipient acknowledged it.
     pub acknowledged_at: Option<SystemTime>,
+    /// Transport channel name.
     pub channel: String,
 }
 
@@ -1172,7 +1219,9 @@ pub fn update_transport_ema(
 
 /// 明文私钥（仅在宿主显式选择 `InsecurePlaintextDatabase` 时存在）。
 pub struct PlaintextIdentityKeys {
+    /// Ed25519 private signing key.
     pub signing_key: zeroize::Zeroizing<[u8; 32]>,
+    /// X25519 static private key.
     pub static_private: zeroize::Zeroizing<[u8; 32]>,
 }
 
@@ -1187,11 +1236,15 @@ pub struct PlaintextIdentityKeys {
 pub struct DeviceIdentityRecord {
     /// Ed25519 公钥。
     pub verifying_key: [u8; 32],
+    /// Private keys when stored in the database (insecure mode only).
     pub plaintext: Option<PlaintextIdentityKeys>,
     /// 私钥在安全存储中的键名。
     pub secret_ref: Option<String>,
+    /// X25519 static public key.
     pub static_public: Vec<u8>,
+    /// Ed25519 signature binding the static key to the identity.
     pub binding_proof: Vec<u8>,
+    /// Creation time.
     pub created_at: SystemTime,
 }
 

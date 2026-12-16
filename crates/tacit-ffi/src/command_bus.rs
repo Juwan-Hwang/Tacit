@@ -20,27 +20,51 @@ const DEFAULT_COMMAND_CAPACITY: usize = 256;
 #[derive(Debug, Clone)]
 pub enum Command {
     /// 创建文档。
-    CreateDocument { doc_id: DocId, kind: String },
+    CreateDocument {
+        /// Document identifier.
+        doc_id: DocId,
+        /// Document or block kind.
+        kind: String,
+    },
     /// 创建 block。
     CreateBlock {
+        /// Document identifier.
         doc_id: DocId,
+        /// Block identifier.
         block_id: BlockId,
+        /// Document or block kind.
         kind: String,
     },
     /// 应用用户编辑。
     ApplyUserEdit {
+        /// Document identifier.
         doc_id: DocId,
+        /// Block identifier.
         block_id: BlockId,
+        /// Encoded edit for the block kind.
         edit_bytes: Vec<u8>,
     },
     /// 请求 fast-resume。
     RequestFastResume,
     /// 请求同步。
-    RequestSync { peer_id: PeerId, reason: SyncReason },
+    RequestSync {
+        /// Device (peer) this refers to.
+        peer_id: PeerId,
+        /// Why it happened.
+        reason: SyncReason,
+    },
     /// 通知 peer 上线。
-    PeerOnline { peer_id: PeerId },
+    PeerOnline {
+        /// Device (peer) this refers to.
+        peer_id: PeerId,
+    },
     /// 通知网络状态变化。
-    NetworkChanged { online: bool, net_type: String },
+    NetworkChanged {
+        /// Whether the device / network is reachable.
+        online: bool,
+        /// Network type (for example `wifi`, `cellular`).
+        net_type: String,
+    },
     /// 触发 Hot-Path 模式。
     TriggerHotPath,
     /// 退出 Hot-Path 模式。
@@ -133,6 +157,7 @@ pub struct CommandBuffer {
 }
 
 impl CommandBuffer {
+    /// Creates a new `CommandBuffer`.
     pub fn new(bus: CommandBus, flush_threshold: usize) -> Self {
         Self {
             buffer: Mutex::new(Vec::new()),

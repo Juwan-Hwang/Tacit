@@ -83,7 +83,9 @@ impl PeerPubkey {
 /// 持久化的 X25519 密钥对（私钥 + 公钥）。
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct StaticKeypair {
+    /// X25519 private key.
     pub private: [u8; 32],
+    /// X25519 public key.
     pub public: [u8; 32],
 }
 

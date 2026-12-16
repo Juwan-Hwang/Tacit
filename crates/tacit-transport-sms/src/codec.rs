@@ -37,9 +37,13 @@ pub const FRAME_TYPE_DATA: u8 = 0x02;
 /// 分片头解析结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentHeader {
+    /// Segment index.
     pub index: u8,
+    /// Number of segments.
     pub total: u8,
+    /// Message identifier shared by all segments.
     pub message_id: u8,
+    /// Frame type of the reassembled message.
     pub frame_type: u8,
 }
 

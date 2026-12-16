@@ -8,6 +8,8 @@
 //!
 //! v1.0 安全模型：设备公钥即身份，群组内预信任所有已配对设备公钥。
 
+#![deny(missing_docs)]
+
 pub mod identity;
 pub mod kem;
 pub mod noise;

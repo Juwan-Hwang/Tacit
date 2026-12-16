@@ -14,6 +14,8 @@
 //! - Store-and-forward 使用 [`store_forward`] 模块（v1.0 规范第 15 节）。
 //! - Snapshot 分片重组使用 [`snapshot_reassembly`] 模块（v1.0 规范第 8 节）。
 
+#![deny(missing_docs)]
+
 pub mod batch;
 pub mod control;
 pub mod event;

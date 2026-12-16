@@ -36,6 +36,7 @@ pub struct ChannelStats {
 }
 
 impl ChannelStats {
+    /// Creates a new `ChannelStats`.
     pub fn new() -> Self {
         Self::default()
     }
@@ -112,6 +113,7 @@ impl Default for TelemetryCollector {
 }
 
 impl TelemetryCollector {
+    /// Creates a new `TelemetryCollector`.
     pub fn new(ema_alpha: f64) -> Self {
         Self {
             inner: Mutex::new(TelemetryInner {

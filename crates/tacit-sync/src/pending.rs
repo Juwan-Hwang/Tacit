@@ -28,13 +28,19 @@ pub enum BackoffPhase {
 /// 依赖等待条目。
 #[derive(Debug, Clone)]
 pub struct PendingBlockFetch {
+    /// Document identifier.
     pub doc_id: DocId,
+    /// Block identifier.
     pub block_id: BlockId,
+    /// Frontier the block is expected to reach.
     pub expected_frontier: Frontier,
     /// 本地已观测到的 frontier（用于增量拉取，避免每次从头拉取）。
     pub observed_frontier: Frontier,
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
+    /// When to retry.
     pub retry_at: Instant,
+    /// Retries so far.
     pub retries: u32,
     /// 当前退避阶段。
     pub phase: BackoffPhase,

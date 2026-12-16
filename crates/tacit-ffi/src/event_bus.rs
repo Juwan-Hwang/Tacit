@@ -38,6 +38,7 @@ impl Default for EventBus {
 }
 
 impl EventBus {
+    /// Creates a new `EventBus`.
     pub fn new() -> Self {
         Self {
             subscribers: RwLock::new(Vec::new()),

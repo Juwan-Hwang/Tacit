@@ -19,10 +19,17 @@ pub enum PresenceState {
     /// 设备在线。
     Online,
     /// 正在编辑指定 block。
-    Editing { doc_id: DocId, block_id: BlockId },
+    Editing {
+        /// Document identifier.
+        doc_id: DocId,
+        /// Block identifier.
+        block_id: BlockId,
+    },
     /// 光标位置。
     Cursor {
+        /// Document identifier.
         doc_id: DocId,
+        /// Block identifier.
         block_id: BlockId,
         /// block 内偏移。
         offset: usize,
@@ -34,7 +41,9 @@ pub enum PresenceState {
 /// 带过期时间的 presence 条目。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceEntry {
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
+    /// Presence state.
     pub state: PresenceState,
     /// 创建时刻（用于 TTL 过期判断）。
     pub created_at: SystemTime,
@@ -43,6 +52,7 @@ pub struct PresenceEntry {
 }
 
 impl PresenceEntry {
+    /// Creates a new `PresenceEntry`.
     pub fn new(peer_id: PeerId, state: PresenceState, ttl: Duration) -> Self {
         Self {
             peer_id,
@@ -84,6 +94,7 @@ impl Default for PresenceRegistry {
 }
 
 impl PresenceRegistry {
+    /// Creates a new `PresenceRegistry`.
     pub fn new(default_ttl: Duration) -> Self {
         Self {
             entries: parking_lot::RwLock::new(std::collections::HashMap::new()),

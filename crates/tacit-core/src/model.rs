@@ -91,6 +91,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// Creates a new `Endpoint`.
     pub fn new(host: impl Into<String>, port: u16) -> Self {
         Self {
             host: host.into(),
@@ -108,7 +109,9 @@ impl std::fmt::Display for Endpoint {
 /// 端口范围提示，用于 QUIC/relay 端口协商。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortRange {
+    /// First port (inclusive).
     pub start: u16,
+    /// Last port (inclusive).
     pub end: u16,
 }
 
@@ -150,14 +153,21 @@ pub struct PresenceHint {
 /// peer 记录，对应 `peers` 表。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerRecord {
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
     /// 设备公钥（hex 或 base64）。
     pub device_pubkey: String,
+    /// Anchor / relay capabilities the device advertises.
     pub capabilities: AnchorCapabilities,
+    /// Trust state (pending, trusted, revoked).
     pub trust_state: TrustState,
+    /// Priority when choosing an anchor (higher is preferred).
     pub anchor_priority: i32,
+    /// When the device was last seen.
     pub last_seen_at: SystemTime,
+    /// Last known network endpoint.
     pub last_endpoint: Option<Endpoint>,
+    /// Observed NAT behaviour.
     pub nat_capability: NatCapability,
     /// relay hint：建议使用的 relay peer。
     pub relay_hint: Option<PeerId>,
@@ -174,21 +184,28 @@ pub struct PeerRecord {
 /// peer 在线状态摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerSummary {
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
+    /// Whether the device / network is reachable.
     pub online: bool,
+    /// Loro frontier (DAG heads).
     pub frontier: Frontier,
+    /// Anchor / relay capabilities the device advertises.
     pub capabilities: AnchorCapabilities,
 }
 
 /// ack 摘要。控制帧携带，用于 checkpoint 协调。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AckSummary {
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
+    /// Document identifier.
     pub doc_id: DocId,
     /// 最近确认的 checkpoint。
     pub ack_checkpoint: Option<CheckpointId>,
     /// 当前 ack frontier。
     pub ack_frontier: Frontier,
+    /// Last update time.
     pub updated_at: SystemTime,
     /// 可选版本覆盖信息（§13.2）。
     ///
@@ -210,7 +227,9 @@ pub struct Watermarks {
 /// 用户编辑输入。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserEdit {
+    /// Document identifier.
     pub doc_id: DocId,
+    /// Block identifier.
     pub block_id: BlockId,
     /// 编辑内容（Loro delta 字节或结构化编辑）。
     pub edit_bytes: Vec<u8>,
@@ -228,6 +247,7 @@ pub struct ApplyResult {
 /// 导入远端数据的结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportResult {
+    /// Frontier after the import.
     pub new_frontier: Frontier,
     /// 是否实际改变了状态（幂等导入返回 false）。
     pub changed: bool,
@@ -240,9 +260,13 @@ pub struct ImportResult {
 /// 变更信封，用于 SyncEngine。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeEnvelope {
+    /// Document identifier.
     pub doc_id: DocId,
+    /// Block identifier.
     pub block_id: Option<BlockId>,
+    /// Encoded Loro update.
     pub delta: Bytes,
+    /// Loro frontier (DAG heads).
     pub frontier: Frontier,
 }
 
@@ -260,11 +284,17 @@ pub enum DataFrameKind {
 /// 数据帧，对应协议层数据帧。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataFrame {
+    /// Document identifier.
     pub doc_id: DocId,
+    /// Authenticated sender of the frame.
     pub actor_id: PeerId,
+    /// Per-sender sequence number.
     pub seq: u32,
+    /// Delta, snapshot chunk or batch middle frame.
     pub kind: DataFrameKind,
+    /// Frame payload.
     pub payload: Bytes,
+    /// Session the frame arrived on.
     pub session_id: SessionId,
 }
 
@@ -280,53 +310,70 @@ pub enum SnapshotKind {
 /// 快照元数据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotMeta {
+    /// Document identifier.
     pub doc_id: DocId,
+    /// Checkpoint identifier.
     pub checkpoint_id: CheckpointId,
+    /// Full or shallow snapshot.
     pub kind: SnapshotKind,
+    /// Loro frontier (DAG heads).
     pub frontier: Frontier,
     /// 内容哈希（用于校验）。
     pub state_hash: [u8; 32],
+    /// Creation time.
     pub created_at: SystemTime,
 }
 
 /// 快照分片，用于大 snapshot 分片传输。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotChunk {
+    /// Checkpoint identifier.
     pub checkpoint_id: CheckpointId,
     /// 分片序号。
     pub index: u32,
     /// 总分片数。
     pub total: u32,
+    /// Raw bytes.
     pub data: Bytes,
 }
 
 /// 视口，用于只读查询时限定范围。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Viewport {
+    /// Index of the first visible block.
     pub start_block: usize,
+    /// Number of visible blocks.
     pub block_count: usize,
 }
 
 /// block 记录（Meta-Document 中的条目）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockRecord {
+    /// Block identifier.
     pub block_id: BlockId,
+    /// Block kind.
     pub kind: BlockKind,
+    /// Soft-deleted flag.
     pub deleted: bool,
+    /// Last update time.
     pub updated_at: SystemTime,
 }
 
 /// 文档视图，返回给 UI 的只读快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentView {
+    /// Document identifier.
     pub doc_id: DocId,
+    /// Blocks in document order.
     pub blocks: Vec<BlockRecord>,
+    /// Loro frontier (DAG heads).
     pub frontier: Frontier,
 }
 
 /// 渲染模型，UI 渲染所需的最小数据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderModel {
+    /// Document identifier.
     pub doc_id: DocId,
     /// 视口内 block 的渲染数据。
     pub blocks: Vec<BlockRender>,
@@ -335,7 +382,9 @@ pub struct RenderModel {
 /// 单个 block 的渲染数据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockRender {
+    /// Block identifier.
     pub block_id: BlockId,
+    /// Block kind.
     pub kind: BlockKind,
     /// 渲染所需的二进制（由平台层解码）。
     pub render_bytes: Bytes,

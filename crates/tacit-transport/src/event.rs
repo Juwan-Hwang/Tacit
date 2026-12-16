@@ -9,18 +9,39 @@ use tacit_core::{DataFrame, DocId, PeerId};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TransportEvent {
     /// peer 上线。
-    PeerOnline { peer_id: PeerId },
+    PeerOnline {
+        /// Device (peer) this refers to.
+        peer_id: PeerId,
+    },
     /// peer 离线。
-    PeerOffline { peer_id: PeerId },
+    PeerOffline {
+        /// Device (peer) this refers to.
+        peer_id: PeerId,
+    },
     /// 收到对端控制消息。
     Control {
+        /// Device (peer) this refers to.
         peer_id: PeerId,
+        /// Control message.
         msg: super::ControlMsg,
     },
     /// 收到对端数据帧。
-    Data { peer_id: PeerId, frame: DataFrame },
+    Data {
+        /// Device (peer) this refers to.
+        peer_id: PeerId,
+        /// Decoded data frame.
+        frame: DataFrame,
+    },
     /// 网络状态变化。
-    NetworkChanged { online: bool },
+    NetworkChanged {
+        /// Whether the device / network is reachable.
+        online: bool,
+    },
     /// 文档同步完成通知（传输层视角）。
-    DocSynced { peer_id: PeerId, doc_id: DocId },
+    DocSynced {
+        /// Device (peer) this refers to.
+        peer_id: PeerId,
+        /// Document identifier.
+        doc_id: DocId,
+    },
 }

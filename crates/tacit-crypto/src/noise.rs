@@ -59,7 +59,9 @@ const PRUNE_INTERVAL_SECS: u64 = 10;
 /// Noise 角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoiseRole {
+    /// Sends the first handshake message.
     Initiator,
+    /// Answers the first handshake message.
     Responder,
 }
 

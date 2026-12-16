@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::mesh::{fast_config, pid, Mesh, Rng};
@@ -137,10 +138,20 @@ fn anti_entropy_disabled_does_not_heal_lost_frames() {
     m.link(1, 2);
     assert!(m.settle(Duration::from_secs(10)));
     m.hub.set_drop_rate(1.0);
+    let sent_before = m.hub.stats.data_frames.load(Ordering::SeqCst);
     m.node(1).edit("doc", "a", "lost");
+    // Edits may be batched on a timer: keep stepping until the edit has actually
+    // gone out (and been dropped), otherwise it would simply be sent after the
+    // drop window closes.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while m.hub.stats.data_frames.load(Ordering::SeqCst) == sent_before {
+        assert!(std::time::Instant::now() < deadline, "edit was never sent");
+        m.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     m.run_quiet(10);
     m.hub.set_drop_rate(0.0);
-    assert!(!m.settle(Duration::from_millis(400)));
+    assert!(!m.settle(Duration::from_millis(400)), "{}", m.dump());
     // A reconnect still repairs it (delta-on-reconnect).
     m.unlink(1, 2);
     m.run_quiet(5);

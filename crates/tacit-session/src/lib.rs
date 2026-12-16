@@ -13,6 +13,8 @@
 //! 零平台依赖——不接触 BLE/Keychain/UI，纯算法胶水。
 //! 宿主 App 仍负责传输选择/配置、平台密钥存储、进程生命周期。
 
+#![deny(missing_docs)]
+
 mod codec;
 pub mod discovery;
 mod loopback;

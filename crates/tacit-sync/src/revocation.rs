@@ -42,8 +42,11 @@ use tacit_core::PeerId;
 /// The parts of a revocation record the rules look at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevocationEdge {
+    /// Device that signed the revocation.
     pub signer: PeerId,
+    /// Device the item is addressed to / that is revoked.
     pub target: PeerId,
+    /// Lamport timestamp of the record.
     pub lamport: u64,
 }
 

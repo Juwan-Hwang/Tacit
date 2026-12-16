@@ -31,6 +31,8 @@
 //!
 //! 平台后端通过 FFI 注入（与 BLE 的 `set_platform_backend` 模式一致）。
 
+#![deny(missing_docs)]
+
 pub mod backend;
 pub mod codec;
 pub mod transport;
