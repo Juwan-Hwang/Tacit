@@ -400,6 +400,104 @@ pub fn revoke_peer(conn: &Connection, peer_id: &PeerId) -> CoreResult<()> {
     Ok(())
 }
 
+// ===== revocations / trust start (0.3) =====
+
+/// Insert or replace the revocation `signer -> target` if `issued_at_ms` is newer
+/// than the stored one. Returns `true` when the row changed.
+pub fn upsert_revocation(
+    conn: &Connection,
+    signer: &PeerId,
+    target: &PeerId,
+    issued_at_ms: u64,
+    record_json: &str,
+) -> CoreResult<bool> {
+    let n = conn
+        .execute(
+            "INSERT INTO revocations (signer, target, issued_at_ms, record) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(signer, target) DO UPDATE SET issued_at_ms = excluded.issued_at_ms,
+                 record = excluded.record
+             WHERE excluded.issued_at_ms > revocations.issued_at_ms",
+            params![
+                signer.as_str(),
+                target.as_str(),
+                issued_at_ms as i64,
+                record_json
+            ],
+        )
+        .map_err(store_err)?;
+    Ok(n > 0)
+}
+
+/// Stored issue time of `signer -> target`, if any.
+pub fn get_revocation_issued_at(
+    conn: &Connection,
+    signer: &PeerId,
+    target: &PeerId,
+) -> CoreResult<Option<u64>> {
+    conn.query_row(
+        "SELECT issued_at_ms FROM revocations WHERE signer = ?1 AND target = ?2",
+        params![signer.as_str(), target.as_str()],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .map(|o| o.map(|v| v as u64))
+    .map_err(store_err)
+}
+
+/// All stored revocation records (JSON), oldest first.
+pub fn list_revocations(conn: &Connection) -> CoreResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT record FROM revocations ORDER BY issued_at_ms, signer, target")
+        .map_err(store_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(store_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(store_err)
+}
+
+/// Number of stored revocation records.
+pub fn count_revocations(conn: &Connection) -> CoreResult<u64> {
+    conn.query_row("SELECT COUNT(*) FROM revocations", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map(|v| v as u64)
+    .map_err(store_err)
+}
+
+/// Record that this device (re)started trusting `peer_id` at `ms`.
+pub fn set_trust_start(conn: &Connection, peer_id: &PeerId, ms: u64) -> CoreResult<()> {
+    conn.execute(
+        "INSERT INTO peer_trust_start (peer_id, trusted_since_ms) VALUES (?1, ?2)
+         ON CONFLICT(peer_id) DO UPDATE SET trusted_since_ms = excluded.trusted_since_ms",
+        params![peer_id.as_str(), ms as i64],
+    )
+    .map_err(store_err)?;
+    Ok(())
+}
+
+/// When this device (re)started trusting `peer_id` (`0` if never recorded, e.g.
+/// peers paired before 0.3).
+pub fn get_trust_start(conn: &Connection, peer_id: &PeerId) -> CoreResult<u64> {
+    conn.query_row(
+        "SELECT trusted_since_ms FROM peer_trust_start WHERE peer_id = ?1",
+        params![peer_id.as_str()],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .map(|o| o.unwrap_or(0) as u64)
+    .map_err(store_err)
+}
+
+/// Set a peer's trust state.
+pub fn set_trust_state(conn: &Connection, peer_id: &PeerId, state: TrustState) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE peers SET trust_state = ?1 WHERE peer_id = ?2",
+        params![ser_json(&state), peer_id.as_str()],
+    )
+    .map_err(store_err)?;
+    Ok(())
+}
+
 // ===== ack 表 =====
 
 pub fn upsert_ack(conn: &Connection, ack: &AckSummary) -> CoreResult<()> {

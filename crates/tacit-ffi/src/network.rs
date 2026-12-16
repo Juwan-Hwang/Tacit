@@ -238,13 +238,39 @@ impl TacitEngine {
     }
 
     /// 撤销一台设备：从信任集合移除并立即断开。
+    ///
+    /// With a device identity the revocation is signed and gossiped to every
+    /// paired device (they disconnect it too, even ones that are offline now and
+    /// learn about it on their next connection). Without one (test engines) it is
+    /// local only.
     pub fn revoke_device(&self, peer_id: &PeerId) -> CoreResult<()> {
-        self.sync_engine()
-            .handle_revoke(peer_id, "revoked by user")?;
+        match self.device_identity() {
+            Some(id) => {
+                self.sync_engine()
+                    .revoke_device_signed(id, peer_id, "revoked by user")?;
+            }
+            None => self
+                .sync_engine()
+                .handle_revoke(peer_id, "revoked by user")?,
+        }
+        // Send the record to the other devices before cutting the revoked one off.
+        self.wake_network();
         if let Ok(node) = self.node() {
             node.remove_peer(peer_id);
         }
         Ok(())
+    }
+
+    /// Devices this device currently trusts (paired and not revoked).
+    pub fn trusted_devices(&self) -> CoreResult<Vec<PeerId>> {
+        let mut v: Vec<PeerId> = self
+            .sync_engine()
+            .trusted_peers()?
+            .into_iter()
+            .map(|p| p.peer_id)
+            .collect();
+        v.sort();
+        Ok(v)
     }
 
     /// 网络状态；未启动时返回 `None`。
@@ -332,7 +358,16 @@ impl TacitEngine {
         Ok(self.connect_peer(&PeerId::new(peer_id), parse_addr(&addr)?)?)
     }
 
-    /// 撤销设备。
+    /// Peer ids of the devices this device currently trusts.
+    pub fn ffi_trusted_devices(&self) -> Result<Vec<String>, TacitFfiError> {
+        Ok(self
+            .trusted_devices()?
+            .into_iter()
+            .map(|p| p.as_str().to_string())
+            .collect())
+    }
+
+    /// 撤销设备（签名后同步到所有已配对设备）。
     pub fn ffi_revoke_device(&self, peer_id: String) -> Result<(), TacitFfiError> {
         Ok(self.revoke_device(&PeerId::new(peer_id))?)
     }

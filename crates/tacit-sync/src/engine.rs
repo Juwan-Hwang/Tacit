@@ -33,6 +33,8 @@ use crate::pending::{PendingBlockFetch, PendingFetchQueue};
 use crate::priority_queue::PriorityQueue;
 use crate::watermarks::WatermarkCalculator;
 
+mod revocation_sync;
+
 mod reconcile;
 
 /// 解析 `host:port` 或 IPv6 端点字符串为 [`tacit_core::Endpoint`]。
@@ -175,6 +177,9 @@ pub struct DefaultSyncEngine {
     digest_sent: Mutex<std::collections::HashSet<PeerId>>,
     telemetry: Arc<TelemetryCollector>,
     hot_path: HotPathController,
+    /// Hex Ed25519 public key of this device (verifies our own revocation records
+    /// when they are gossiped back to us).
+    local_pubkey_hex: Mutex<Option<String>>,
     config: EngineConfig,
 }
 
@@ -258,6 +263,7 @@ impl DefaultSyncEngine {
             digest_sent: Mutex::new(std::collections::HashSet::new()),
             telemetry: Arc::new(TelemetryCollector::default()),
             hot_path: HotPathController::default(),
+            local_pubkey_hex: Mutex::new(None),
             config,
         }
     }
@@ -297,6 +303,14 @@ impl DefaultSyncEngine {
         // 1. 更新 DB 中的 trust_state
         let conn = self.doc_store.store().conn();
         let existing = tacit_store::dao::get_peer(&conn, peer_id)?;
+        // (Re)starting to trust a peer sets its trust-start floor: revocations of it
+        // issued before now are void (see `crate::revocation`).
+        if existing
+            .as_ref()
+            .is_none_or(|r| r.trust_state != tacit_core::TrustState::Trusted)
+        {
+            tacit_store::dao::set_trust_start(&conn, peer_id, revocation_sync::now_ms())?;
+        }
         match existing {
             Some(mut record) => {
                 record.trust_state = tacit_core::TrustState::Trusted;

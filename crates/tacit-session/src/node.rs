@@ -60,6 +60,11 @@ pub struct NodeConfig {
     /// LAN discovery over mDNS (`None` = off). Only already-paired devices are
     /// ever dialled; see [`crate::discovery`].
     pub lan_discovery: Option<crate::discovery::LanDiscoveryConfig>,
+    /// How long the connection of a device revoked by a *gossiped* revocation stays
+    /// open after the revocation. Everything it sends is already rejected except
+    /// signed revocation records, so a concurrent (mutual) revocation it had in
+    /// flight still arrives. Local revocations (`remove_peer`) disconnect at once.
+    pub revocation_grace: Duration,
 }
 
 impl Default for NodeConfig {
@@ -72,6 +77,7 @@ impl Default for NodeConfig {
             shutdown_grace: Duration::from_secs(3),
             relay: None,
             lan_discovery: None,
+            revocation_grace: Duration::from_secs(2),
         }
     }
 }
@@ -109,6 +115,8 @@ struct NodeInner {
     multipath: Arc<MultiPathTransport>,
     paths: PathTracker,
     dial: Mutex<HashMap<PeerId, DialState>>,
+    /// Revoked peers whose connections close at the given instant.
+    pending_disconnect: Mutex<HashMap<PeerId, Instant>>,
     wake_outbound: Notify,
     wake_dialer: Notify,
     cancel: CancellationToken,
@@ -160,6 +168,7 @@ impl SyncNode {
             ));
         }
         let identity_pubkey = identity.public_key();
+        engine.set_local_pubkey(&identity_pubkey);
         let authorizer = Arc::new(EngineAuthorizer(engine.clone()));
         let (transport, events) =
             QuicTransport::bind(config.quic.clone(), identity.clone(), authorizer.clone()).await?;
@@ -181,6 +190,7 @@ impl SyncNode {
             multipath,
             paths: PathTracker::default(),
             dial: Mutex::new(HashMap::new()),
+            pending_disconnect: Mutex::new(HashMap::new()),
             wake_outbound: Notify::new(),
             wake_dialer: Notify::new(),
             cancel: CancellationToken::new(),
@@ -276,12 +286,7 @@ impl SyncNode {
 
     /// 停止拨号某 peer 并断开所有路径。
     pub fn remove_peer(&self, peer_id: &PeerId) {
-        self.inner.dial.lock().remove(peer_id);
-        self.inner.transport.remove_peer_addr(peer_id);
-        self.inner.transport.close_peer(peer_id);
-        if let Some(r) = &self.inner.relay {
-            r.close_peer(peer_id);
-        }
+        self.inner.disconnect_peer(peer_id);
     }
 
     /// 通知节点有本地变更待发送（低延迟路径；不调用也会在下个 tick 发送）。
@@ -416,12 +421,55 @@ impl NodeInner {
 
     fn emit_events(&self) {
         let events = self.session.drain_events();
-        if let Some(cb) = &self.on_event {
-            for action in events {
-                if let SyncAction::EmitEvent(ev) = action {
+        for action in events {
+            if let SyncAction::EmitEvent(ev) = action {
+                // A revoked device is no longer dialled and auth already rejects new
+                // connections; its open connections close after the grace period.
+                if let CoreEvent::PeerRevoked { peer_id } = &ev {
+                    self.dial.lock().remove(peer_id);
+                    self.transport.remove_peer_addr(peer_id);
+                    self.pending_disconnect
+                        .lock()
+                        .entry(peer_id.clone())
+                        .or_insert_with(|| Instant::now() + self.config.revocation_grace);
+                }
+                if let Some(cb) = &self.on_event {
                     cb(ev);
                 }
             }
+        }
+    }
+
+    /// Close the connections of revoked peers whose grace period is over.
+    fn close_revoked_due(&self) {
+        let now = Instant::now();
+        let due: Vec<PeerId> = {
+            let mut p = self.pending_disconnect.lock();
+            let due: Vec<PeerId> = p
+                .iter()
+                .filter(|(_, at)| **at <= now)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &due {
+                p.remove(k);
+            }
+            due
+        };
+        for peer in due {
+            // Re-trusted in the meantime (re-pairing, void revocation): keep it.
+            if !self.session.engine().is_peer_trusted(&peer) {
+                self.disconnect_peer(&peer);
+            }
+        }
+    }
+
+    fn disconnect_peer(&self, peer_id: &PeerId) {
+        self.pending_disconnect.lock().remove(peer_id);
+        self.dial.lock().remove(peer_id);
+        self.transport.remove_peer_addr(peer_id);
+        self.transport.close_peer(peer_id);
+        if let Some(r) = &self.relay {
+            r.close_peer(peer_id);
         }
     }
 }
@@ -524,6 +572,7 @@ async fn outbound_loop(inner: Arc<NodeInner>) {
             warn!(error = %e, "驱动出站队列失败");
         }
         inner.emit_events();
+        inner.close_revoked_due();
         // Bound the window of write-behind local edits that a crash could lose.
         let ds = inner.session.engine().doc_store();
         if last_flush.elapsed() >= FLUSH_INTERVAL && ds.has_dirty_blocks() {

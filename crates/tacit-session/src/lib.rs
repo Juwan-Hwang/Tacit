@@ -265,6 +265,9 @@ impl SyncSession {
                     // session 路径之前缺少此调用，导致重连后本地编辑仍走
                     // store-and-forward（与 FFI 路径行为不一致）。
                     self.engine.mark_peer_online(&peer_id);
+                    // Re-announce every revocation we hold, so a device that was
+                    // offline when one happened learns about it now.
+                    self.engine.announce_revocations(&peer_id)?;
                     self.engine.request_sync(peer_id, SyncReason::PeerOnline)?;
                 } else {
                     tracing::debug!(peer = %peer_id, "peer 上线但未信任，等待 Capabilities 后触发 sync");
@@ -387,7 +390,14 @@ impl SyncSession {
         // Introduce/KeyRotate 不豁免：合法发送方必然已通过 Capabilities 握手
         // 载入内存 peer_states，豁免它们会让未信任 peer 触发 DB 查询导致 DoS。
         // DoS 防护由 engine 层的 untrusted_cache 负责缓存非 Trusted 的 peer ID。
-        let requires_trust = !matches!(msg, ControlMsg::Capabilities(_));
+        // SignedRevocation is self-authenticating (the engine verifies the signer's
+        // key and signature) and must still be processed when its sender was revoked
+        // a moment ago by a concurrent record (mutual revocation): the frames come
+        // from a connection that was authorised at handshake time.
+        let requires_trust = !matches!(
+            msg,
+            ControlMsg::Capabilities(_) | ControlMsg::SignedRevocation(_)
+        );
         if requires_trust && !self.engine.is_peer_trusted(peer_id) {
             tracing::warn!(
                 peer = %peer_id,
@@ -432,6 +442,9 @@ impl SyncSession {
             }
             ControlMsg::NeedRanges(m) => self.handle_need_ranges(peer_id, m),
             ControlMsg::SyncDigest(d) => self.engine.handle_sync_digest(peer_id, &d),
+            ControlMsg::SignedRevocation(r) => {
+                self.engine.ingest_revocation(&r, Some(peer_id)).map(|_| ())
+            }
             ControlMsg::DigestHashes(h) => self.engine.handle_digest_hashes(peer_id, &h),
             ControlMsg::Capabilities(ann) => {
                 if ann.peer_id != *peer_id {
@@ -448,6 +461,11 @@ impl SyncSession {
                     capabilities: ann.capabilities,
                 };
                 self.engine.on_peer_summary(peer_id.clone(), summary)?;
+                // Re-announce every revocation we hold, so a device that was offline
+                // when one happened learns about it now.
+                if self.engine.is_peer_trusted(peer_id) {
+                    self.engine.announce_revocations(peer_id)?;
+                }
                 // Capabilities 到达后 peer 已 trusted+online，触发 push/pull。
                 // 与 FFI 路径 (ffi_on_peer_summary) 一致：on_peer_summary 后必须 request_sync。
                 // 否则 PeerOnline 在 trust 建立前到达会被跳过，Capabilities 后无后续触发。

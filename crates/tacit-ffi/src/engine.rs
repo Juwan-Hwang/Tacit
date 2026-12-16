@@ -73,6 +73,9 @@ impl TacitEngine {
             ..Default::default()
         };
         let engine = Arc::new(DefaultSyncEngine::new(doc_store.clone(), engine_config));
+        if let Some(id) = &identity {
+            engine.set_local_pubkey(&id.public_key());
+        }
         Self {
             doc_store,
             engine,

@@ -493,6 +493,23 @@ CREATE TABLE IF NOT EXISTS checkpoint_log (
     PRIMARY KEY (doc_id, checkpoint_id)
 );
 
+-- 0.3: signed device revocations (gossiped). One row per (signer, target); the
+-- newest record wins. `record` is the JSON-encoded SignedRevocation.
+CREATE TABLE IF NOT EXISTS revocations (
+    signer        TEXT NOT NULL,
+    target        TEXT NOT NULL,
+    issued_at_ms  INTEGER NOT NULL,
+    record        TEXT NOT NULL,
+    PRIMARY KEY (signer, target)
+);
+
+-- 0.3: when this device (re)started trusting a peer (ms since epoch). Revocations
+-- of the peer issued before this time are void (they predate the re-pairing).
+CREATE TABLE IF NOT EXISTS peer_trust_start (
+    peer_id           TEXT PRIMARY KEY,
+    trusted_since_ms  INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS peers (
     peer_id          TEXT PRIMARY KEY,
     device_pubkey    TEXT NOT NULL,

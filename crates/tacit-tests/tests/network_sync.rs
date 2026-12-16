@@ -578,3 +578,149 @@ fn paired_devices_discover_each_other_on_the_lan() {
         e.stop_network().unwrap();
     }
 }
+
+fn trusts(e: &TacitEngine, other: &TacitEngine) -> bool {
+    e.trusted_devices().unwrap().contains(other.peer_id())
+}
+
+fn connected(e: &TacitEngine, other: &TacitEngine) -> bool {
+    e.network_status()
+        .unwrap()
+        .unwrap()
+        .connected_peers
+        .contains(other.peer_id())
+}
+
+/// Revocation sync: A revokes X; the signed record travels A -> B -> C (C has no
+/// connection to A), C disconnects X and stops accepting its edits, and D, offline
+/// at the time, learns it when it later connects to C.
+#[test]
+fn signed_revocation_propagates_across_hops_and_to_late_devices() {
+    let devs: Vec<TacitEngine> = (0..5).map(|_| mem_engine()).collect();
+    for i in 0..devs.len() {
+        for j in (i + 1)..devs.len() {
+            pair(&devs[i], &devs[j]);
+        }
+    }
+    let (a, b, c, x, d) = (&devs[0], &devs[1], &devs[2], &devs[3], &devs[4]);
+    start(a);
+    let addr_b = start(b);
+    let addr_c = start(c);
+    let addr_x = start(x);
+    a.connect_peer(b.peer_id(), addr_b).unwrap();
+    b.connect_peer(c.peer_id(), addr_c).unwrap();
+    c.connect_peer(x.peer_id(), addr_x).unwrap();
+    wait_connected(a, b);
+    wait_connected(b, c);
+    wait_connected(c, x);
+    assert!(!connected(a, c));
+
+    // Shared document so that X's later edit would normally reach C.
+    x.create_document("r".into(), "note".into()).unwrap();
+    wait_until("C has X's document", || c.open_document("r".into()).is_ok());
+
+    a.revoke_device(x.peer_id()).unwrap();
+    assert!(!trusts(a, x));
+    wait_until("B revokes X", || !trusts(b, x));
+    wait_until("C revokes X (two hops from A)", || !trusts(c, x));
+    wait_until("C disconnects X", || !connected(c, x));
+    assert!(trusts(c, a) && trusts(c, b) && trusts(b, a));
+
+    x.create_block("r".into(), "late".into(), "text".into())
+        .unwrap();
+    x.apply_user_edit("r".into(), "late".into(), b"from x".to_vec())
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        text(c, "r", "late").is_none(),
+        "revoked device's edits must not arrive"
+    );
+    assert!(!connected(c, x), "revoked device must not reconnect");
+
+    // D was offline; it learns the revocation from C's re-announcement.
+    assert!(trusts(d, x));
+    start(d);
+    d.connect_peer(c.peer_id(), addr_c).unwrap();
+    wait_connected(c, d);
+    wait_until("late device D revokes X", || !trusts(d, x));
+    assert!(trusts(d, a) && trusts(d, c));
+
+    for e in &devs {
+        e.stop_network().unwrap();
+    }
+}
+
+/// Mutual revocation: A revokes B while B revokes A. C, connected to both, ends up
+/// trusting neither (each record arrives from a peer the other record revoked).
+#[test]
+fn mutual_revocation_revokes_both_on_third_devices() {
+    let a = mem_engine();
+    let b = mem_engine();
+    let c = mem_engine();
+    pair(&a, &b);
+    pair(&a, &c);
+    pair(&b, &c);
+    let addr_a = start(&a);
+    let addr_b = start(&b);
+    start(&c);
+    c.connect_peer(a.peer_id(), addr_a).unwrap();
+    c.connect_peer(b.peer_id(), addr_b).unwrap();
+    wait_connected(&a, &c);
+    wait_connected(&b, &c);
+    std::thread::scope(|s| {
+        s.spawn(|| a.revoke_device(b.peer_id()).unwrap());
+        s.spawn(|| b.revoke_device(a.peer_id()).unwrap());
+    });
+    wait_until("C revokes both A and B", || {
+        !trusts(&c, &a) && !trusts(&c, &b)
+    });
+    wait_until("C disconnects both", || {
+        !connected(&c, &a) && !connected(&c, &b)
+    });
+    // A and B each still trust C (nobody revoked C).
+    assert!(trusts(&a, &c) && trusts(&b, &c));
+    for e in [&a, &b, &c] {
+        e.stop_network().unwrap();
+    }
+}
+
+/// Re-pairing a revoked device restores it: the old record is void on the device
+/// that re-paired, even though it keeps being gossiped.
+#[test]
+fn re_pairing_after_revocation_restores_sync() {
+    let a = mem_engine();
+    let b = mem_engine();
+    let x = mem_engine();
+    pair(&a, &b);
+    pair(&a, &x);
+    pair(&b, &x);
+    start(&a);
+    let addr_b = start(&b);
+    let addr_x = start(&x);
+    a.connect_peer(b.peer_id(), addr_b).unwrap();
+    wait_connected(&a, &b);
+    a.revoke_device(x.peer_id()).unwrap();
+    wait_until("B revokes X", || !trusts(&b, &x));
+    std::thread::sleep(Duration::from_millis(20));
+    // The user re-pairs X with B.
+    b.add_trusted_device(&pubkey(&x)).unwrap();
+    assert!(trusts(&b, &x));
+    b.connect_peer(x.peer_id(), addr_x).unwrap();
+    wait_connected(&b, &x);
+    // A re-announces its (older) record to B on every connection: still void.
+    b.stop_network().unwrap();
+    let addr_b = start(&b);
+    a.connect_peer(b.peer_id(), addr_b).unwrap();
+    b.connect_peer(x.peer_id(), addr_x).unwrap();
+    wait_connected(&a, &b);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(trusts(&b, &x));
+    assert!(!trusts(&a, &x));
+    x.create_document("back".into(), "note".into()).unwrap();
+    wait_until("B syncs with re-paired X", || {
+        b.open_document("back".into()).is_ok()
+    });
+    for e in [&a, &b, &x] {
+        e.stop_network().unwrap();
+    }
+}
