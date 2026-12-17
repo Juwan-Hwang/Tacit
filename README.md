@@ -4,7 +4,9 @@ A local-first, end-to-end encrypted sync engine for one user's devices.
 
 Writes land locally and never wait for the network. Devices that the user has
 paired face to face sync over authenticated QUIC — on the LAN or across the
-internet — and fall back to an untrusted relay when no direct path exists.
+internet — over Bluetooth LE when they are near each other without a network,
+through an untrusted relay when no direct path exists, and, as an opt-in last
+resort, over SMS.
 Conflicts are resolved by CRDTs ([Loro](https://github.com/loro-dev/loro)).
 
 [![CI](https://github.com/Juwan-Hwang/Tacit/actions/workflows/ci.yml/badge.svg)](https://github.com/Juwan-Hwang/Tacit/actions/workflows/ci.yml)
@@ -41,8 +43,21 @@ What works:
   never dialled.
 - Relay fallback with device-to-device end-to-end encryption; the relay
   forwards padded ciphertext (optional cover traffic) and cannot impersonate
-  devices. Direct ↔ relay path switches are transparent. Standalone
-  **`tacit-relay`** server binary and Dockerfile.
+  devices. Standalone **`tacit-relay`** server binary and Dockerfile.
+- **Bluetooth LE** (opt-in, `NodeConfig::ble`): paired devices find each other
+  by a rotating keyed tag and sync over a GATT link (both devices act as
+  central and peripheral) carrying a hybrid-Noise session over a reliable ARQ
+  stream. Backends: BlueZ (Linux), CoreBluetooth (macOS/iOS), WinRT
+  (Windows), and a host-driven backend for Android (Kotlin reference in
+  `bindings/android/`).
+- **SMS as a last resort** (cargo feature `sms` + `NodeConfig::sms`, both off
+  by default): segmented data SMS or a base64 text fallback, ACK/NACK
+  retransmission, in-order delivery, a hybrid-Noise session with a timestamped
+  handshake, hourly/daily cost caps and abuse limits. Used only after a device
+  has had no other path for a while and something changed locally.
+- **Multipath**: direct → BLE → relay → SMS, chosen per frame; path changes
+  are invisible to the engine, which sees a device online while any path is
+  up.
 - **Revocation sync**: `revoke_device` signs a revocation that spreads to all
   paired devices (also across hops and to devices that were offline), which
   disconnect the revoked device and reject it from then on. Ordering uses
@@ -67,9 +82,13 @@ Limits (details in the [threat model](docs/threat-model.md)):
   credentials, which Tacit does not have.
 - Authentication is classical (Ed25519 / X25519); only key exchange is
   post-quantum.
-- **Out of scope:** BLE as a data path (`btleplug` has no peripheral role, so
-  two devices cannot connect to each other through it; only a presence codec
-  exists) and SMS (experimental codec only).
+- BLE advertisements let anyone who knows a device's public key — including
+  devices revoked later — notice when it is nearby; SMS exposes phone numbers,
+  timing and volume to carriers and costs money within the configured caps.
+  iOS limits background BLE discovery and has no SMS API.
+- The BLE and SMS protocols are tested end to end over simulated media; the
+  platform BLE backends and the Android reference hosts are built in CI but
+  have not run against real radios or SIMs there.
 
 ## Quick start
 
@@ -113,7 +132,21 @@ println!("listening on {addr}; status: {:?}", engine.network_status()?);
 ```
 
 LAN discovery: pass `node: Some(tacit_session::NodeConfig { lan_discovery:
-Some(Default::default()), ..Default::default() })`. Revoke a device with
+Some(Default::default()), ..Default::default() })`.
+
+Bluetooth LE: set `NodeConfig::ble` to a `tacit_session::BleNodeConfig` with
+a backend (`tacit_transport_ble::BluezBackend`, `CoreBluetoothBackend`,
+`WinRtBackend` behind the `bluez` / `corebluetooth` / `winrt` features, or a
+`HostBleBackend` driven by the app). Through the FFI, set
+`FfiNetworkConfig.ble`; with `native = true` the backend compiled in by
+`tacit-ffi`'s `ble-bluez` / `ble-corebluetooth` / `ble-winrt` feature is used,
+otherwise register a `BleHostBridge` with `ffi_set_ble_host` first.
+
+SMS: build with `--features sms`, register an SMS host (`ffi_set_sms_host`,
+or `SmsNodeConfig::host` in Rust), set `FfiNetworkConfig.sms` /
+`NodeConfig::sms` with the trusted devices' phone numbers, and pass every
+received SMS to `ffi_sms_received`. See `bindings/android/README.md` for the
+Android manifest entries and permissions. Revoke a device with
 `engine.revoke_device(&peer_id)`; `engine.trusted_devices()` lists the current
 set. Call `engine.flush()` when the app moves to the background.
 
@@ -172,10 +205,11 @@ resume the network with the app lifecycle.
 | `tacit-transport-quic` | Authenticated QUIC transport and pairing endpoint |
 | `tacit-transport-relay` | Relay server and client, device-to-device E2E, padding, cover traffic |
 | `tacit-relay` | Standalone relay server binary |
-| `tacit-transport-ble` | BLE presence hints (mock and BlueZ backends) |
-| `tacit-transport-sms` | Data-SMS codec (experimental) |
+| `tacit-link` | Link-layer session (hybrid Noise, replay window, rekey), ARQ byte stream, framing for BLE and SMS |
+| `tacit-transport-ble` | BLE transport: tag discovery, GATT links; BlueZ, CoreBluetooth, WinRT, host-driven and simulated backends |
+| `tacit-transport-sms` | SMS last-resort transport: segment codec, reliability, cost caps, simulated carrier |
 | `tacit-sync` | SyncEngine, DocStore, digests / anti-entropy, store-and-forward, revocation rules, group key rotation, GC |
-| `tacit-session` | `SyncSession`, `SyncNode` runtime, multipath transport, LAN discovery |
+| `tacit-session` | `SyncSession`, `SyncNode` runtime, N-path multipath transport, LAN discovery |
 | `tacit-ffi` | `TacitEngine` API, UniFFI exports |
 | `tacit-bindgen` | UniFFI binding generator CLI |
 | `tacit-tests` | Integration, network end-to-end, convergence, security, stress tests |
@@ -192,6 +226,10 @@ Design details: [docs/architecture.md](docs/architecture.md); wire protocol:
   Revocations are signed and synced to every paired device, and trigger a
   group key rotation.
 - Data at rest is plaintext SQLite unless the `sqlcipher` feature is on.
+- BLE and SMS links: the same hybrid Noise handshake, with fresh nonces from
+  both sides (BLE) or a timestamp and nonce (SMS) against replay; only paired
+  devices are ever connected to, and SMS from unknown numbers are dropped
+  unread.
 - Relay links: the relay is untrusted. Admission needs the group secret and a
   device signature (with anti-replay); content is end-to-end encrypted between
   devices with a replay window.
@@ -216,9 +254,11 @@ cargo bench -p tacit-sync                # criterion benchmarks (not gated)
 
 CI runs fmt, clippy (default and all features), tests on Linux, Windows and
 macOS, SQLCipher tests, an MSRV check, Android/iOS builds of `tacit-ffi`
-(with and without SQLCipher), test binaries on an Android emulator and an iOS
-simulator, `cargo deny`, a relay Docker image smoke test and a 60 s fuzz smoke
-run per target; a nightly workflow fuzzes longer.
+(with and without SQLCipher), builds of the BLE backends for macOS, iOS,
+Windows and Android (with SMS), a Kotlin compile of the Android reference
+hosts, test binaries on an Android emulator and an iOS simulator, `cargo
+deny`, a relay Docker image smoke test and a 60 s fuzz smoke run per target; a
+nightly workflow fuzzes longer.
 
 ## License
 

@@ -14,11 +14,19 @@ layouts and bounds.
  application (TacitEngine / SyncEngine)
    └─ frames: Data / Control                       tacit-core::frame, tacit-transport
         ├─ direct: QUIC + TLS 1.3 + hybrid Noise   tacit-transport-quic
-        └─ relay:  QUIC + TLS 1.3 to the relay      tacit-transport-relay
-                   + device-to-device hybrid Noise E2E
+        ├─ BLE:    GATT ⇄ ARQ stream ⇄ link session (hybrid Noise)   tacit-transport-ble, tacit-link
+        ├─ relay:  QUIC + TLS 1.3 to the relay      tacit-transport-relay
+        │          + device-to-device hybrid Noise E2E
+        └─ SMS:    segments ⇄ link session (hybrid Noise, timestamped)  tacit-transport-sms, tacit-link
  pairing: QR code + QUIC + hybrid Noise + 6-digit SAS   tacit-crypto::pairing, tacit-transport-quic::pairing
  LAN discovery: mDNS with a keyed rotating tag           tacit-session::discovery
+ BLE discovery: advertised keyed rotating tag           tacit-transport-ble::gatt
 ```
+
+A node sends each frame on the most preferred path that reaches the peer —
+direct, then BLE, then relay — and tries the next one when a send fails. SMS
+is used only while no other path reaches the peer (§12.6). The engine sees a
+peer online while any path is up (`tacit-session::multipath`).
 
 ## 2. Cryptographic primitives
 
@@ -108,7 +116,8 @@ Payloads are JSON (`tacit-transport::control`). Types:
 magic(2) | version(1) | group_id(4) | device_id(8) | capability_bits(2) | checksum(2)
 ```
 
-Used only by the BLE presence codec (not a data path, see §10).
+A codec kept in `tacit-core`; no transport sends it. BLE discovery uses the
+rotating tag of §11.2.
 
 ## 5. Direct links (QUIC)
 
@@ -264,14 +273,209 @@ signed = "tacit-revocation-lamport\0"
   evicts connections that still use the old secret. `tacit-relay` reloads a
   multi-line secret file every 2 s for this.
 
-## 10. Out of scope
+## 10. Link layer for packet transports
 
-- **BLE data path.** `btleplug`, the only cross-platform Rust BLE library,
-  implements the central role only; a device cannot advertise a GATT service
-  and accept connections, so two Tacit devices cannot talk BLE to each other
-  through it. Only the presence/OOB codec and a BlueZ presence scanner exist;
-  they are not part of the sync runtime.
-- **SMS.** The data-SMS codec is experimental and not on the authenticated
-  sync path.
+`tacit-link`. Shared by BLE and SMS; sans-IO state machines.
+
+### 10.1 Secure session
+
+`tacit-link::secure`. One session per pair of devices on one carrier.
+
+```
+0x01 HELLO  nonce(32)                                  (interactive binding only)
+0x02 HS1    hybrid Noise message 1 (§3)
+0x03 HS2    hybrid Noise message 2
+0x04 HS3    hybrid Noise message 3
+0x10 DATA   session_id(8) ‖ counter(u64 BE) ‖ ciphertext
+            plaintext = kind(1) ‖ len(u32 BE) ‖ body ‖ zero padding
+0x20 RESET  session_id(8)                              (BLE only)
+```
+
+- Prologue: `label ‖ 0x00 ‖ u16(len(group_id)) ‖ group_id`, with label
+  `tacit-ble-noise` (BLE) or `tacit-sms-noise` (SMS).
+- **Interactive binding (BLE):** both sides first exchange a fresh 32-byte
+  HELLO nonce; the prologue is extended with `initiator_nonce ‖
+  responder_nonce`, so a recorded handshake can never complete on a new link
+  and no clock is involved. When both sides may initiate, the smaller nonce
+  stays initiator.
+- **Timestamped binding (SMS):** no HELLO; HS1 carries the §3 `replay(24)`
+  field (timestamp + nonce), which the responder accepts once within its
+  replay window (6 h by default for SMS, which can be delayed for hours).
+- After the handshake the authenticated Ed25519 key must belong to a trusted
+  device and, when the session was opened for a specific device, be that
+  device.
+- `session_id` = first 8 bytes of the handshake hash. Each direction uses its
+  counter as the explicit nonce of a stateless ChaCha20-Poly1305 transport;
+  the receiver checks it against a 128-entry sliding replay window, so loss
+  and reordering never desynchronise a session.
+- `kind`: 0 application data, 1 ping, 2 pong, 3 confirm, 4 close, 5 rekey
+  request.
+- **Rekey:** a new handshake can run on an established session. The responder
+  switches to the new keys and sends `confirm`; the initiator switches only
+  after receiving it. Replaced keys still decrypt for a grace period (10 s on
+  BLE, the handshake timeout on SMS).
+- **Padding:** BLE pads plaintexts to the next of 64, 256, 1024, 4096,
+  16384 bytes; SMS pads so that the sealed message fills its last SMS segment.
+- `RESET` ("unknown session") is sent and honoured on BLE only. On SMS a reply
+  costs money and senders can be spoofed, so unknown sessions are never
+  answered with a RESET.
+
+### 10.2 ARQ byte stream
+
+`tacit-link::arq`. A reliable, ordered, flow-controlled byte stream over a
+lossy packet pipe (one packet per GATT value):
+
+```
+DATA  0x01 ‖ seq(u16 BE) ‖ ack(u16 BE) ‖ wnd(u16 BE) ‖ payload (1..=mtu−7 bytes)
+ACK   0x02 ‖ ack(u16 BE) ‖ wnd(u16 BE) ‖ sack(u32 BE)
+CLOSE 0x03
+```
+
+- `ack` is cumulative (next expected `seq`), `wnd` the number of packets the
+  receiver accepts from `ack` on (flow control), bit `i` of `sack` means packet
+  `ack + 1 + i` arrived. Windows are at most 1024 packets (32 by default).
+- Retransmission: RFC 6298 timer with Karn's rule and exponential backoff,
+  fast retransmit on three duplicate ACKs, selective retransmission of holes
+  below the highest SACKed packet; a zero window keeps one probe in flight. The
+  stream fails after `max_retransmits` consecutive timeouts.
+- Send and receive buffers are bounded (256 KiB each by default).
+
+### 10.3 Framing
+
+`tacit-link::framing`. Messages on a byte stream are `len(u32 BE) ‖ message`
+with `0 < len ≤ max_message`; a length outside that range ends the stream.
+
+## 11. Bluetooth LE
+
+`tacit-transport-ble`. Both devices act as GATT server (peripheral) and client
+(central) at the same time.
+
+### 11.1 GATT service
+
+| Item | UUID | Properties |
+|---|---|---|
+| Tacit service | `339a0c27-edfc-4e88-9c76-834b361c82c1` | primary |
+| RX characteristic (central → peripheral) | `2ec67b90-c98c-4e8b-9190-d4cdc753f8f5` | write, write without response |
+| TX characteristic (peripheral → central) | `736feb3d-45e1-42d2-beaa-07ba55e77cb2` | notify (CCCD `0x2902`) |
+
+A central connects, requests ATT MTU 517, discovers the service, subscribes
+to TX, then writes packets to RX and receives packets as TX notifications.
+Each characteristic value is exactly one ARQ packet (§10.2) of at most
+ATT MTU − 3 bytes (514 at most).
+
+### 11.2 Advertisement and tag
+
+A device advertises (connectable, undirected) the service UUID and a 16-byte
+rotating tag:
+
+```
+epoch = floor(unix_seconds / 600)
+tag   = HMAC-SHA256(key = advertiser's Ed25519 public key, "tacit-ble\0" ‖ epoch(u64 BE))[..16]
+```
+
+- Linux, Android and Apple advertise the tag as a second 128-bit service UUID
+  (scan response); Windows advertises it as service data of the Tacit service
+  UUID. Scanners accept both, and any prefix of ≥ 8 bytes of a tag.
+- Scanners precompute the tags of their trusted devices for the previous,
+  current and next epoch (clock skew, rotation boundary) and compare in
+  constant time. Advertisements with an unknown tag are ignored: a device
+  never connects to a device it has not paired with.
+- A device advertises only while some trusted device has no BLE link to it,
+  and scans in duty-cycled windows (4 s by default; pause 20 s doubling to
+  300 s while nothing wanted is found) only while some trusted device that has
+  no direct QUIC connection also has no BLE link.
+
+### 11.3 Link
+
+```
+GATT value  = one ARQ packet                          (§10.2)
+ARQ stream  = len(u32 BE) ‖ session message            (§10.3, ≤ 20 KiB)
+session msg = HELLO / HS1-3 / DATA / RESET              (§10.1, interactive binding)
+DATA body   = more(u8: 0 last, 1 more) ‖ chunk of an encoded Tacit frame (≤ 16 KiB)
+```
+
+- The central initiates the handshake; the peripheral can only ask for a
+  rekey. An inbound link must authenticate within 15 s; at most 2
+  unauthenticated and 6 total links exist at a time.
+- When both devices connect to each other, the device with the smaller
+  `PeerId` dials first; if two links come up, the one whose central has the
+  smaller `PeerId` is kept.
+- Keepalive: an encrypted ping after 10 s of silence; the link is dropped after
+  35 s without authenticated traffic. The central rekeys every hour and on
+  every revocation.
+- Connection attempts back off exponentially (2 s … 300 s, ±20 % jitter).
+
+## 12. SMS
+
+`tacit-transport-sms`. A last-resort path, off by default (§12.6).
+
+### 12.1 Segments
+
+```
+DATA  0x10 ‖ msg_id(u32 BE) ‖ index(u8) ‖ count(u8) ‖ payload
+ACK   0x11 ‖ n(u8, 1..=24) ‖ msg_id(u32 BE) × n
+NACK  0x12 ‖ msg_id(u32 BE) ‖ count(u8) ‖ received bitmap (ceil(count/8) bytes, bit i = segment i)
+```
+
+The first byte is `version(4 bits) = 1 ‖ kind(4 bits)`. `msg_id` is random per
+message; `index < count ≤ 64`.
+
+### 12.2 Carriers
+
+- **Data SMS:** one segment per port-addressed binary SMS, application port
+  7464 by default, at most 133 segment bytes (140 bytes of user data minus the
+  7-byte port header).
+- **Text fallback:** `"TC1:" ‖ base64(segment)` (standard alphabet with
+  padding), at most 160 characters, all in the GSM 03.38 basic alphabet, so
+  117 segment bytes per SMS. Texts without the prefix are not Tacit's.
+
+### 12.3 Messages
+
+Each message is one secure-session message (§10.1, timestamped binding,
+either side may initiate). Application bodies carry an ordering header:
+
+```
+DATA body = epoch(u32 BE) ‖ seq(u32 BE) ‖ encoded Tacit frame
+```
+
+`epoch` is random per session and direction, `seq` counts from 0. Message size
+is capped by the segment limit (16 segments by default, about 1.9 KiB of
+frame); larger frames and low-priority frames are refused.
+
+### 12.4 Reliability
+
+- The receiver ACKs a message once it is complete **and** the session
+  accepted it (authenticated it or answered a handshake step); ACKs are
+  batched for 5 s, up to 24 ids per SMS. Repeated copies of accepted messages
+  are re-ACKed; garbage never gets an answer.
+- The sender repeats an unacknowledged message after 120 s, doubling, at most
+  3 times. A partial message that waited 60 s is NACKed (at most twice); the
+  sender then repeats only the missing segments.
+- Reassembly keeps at most 8 partial messages per sender, 64 in total and
+  256 KiB, and drops partial messages after 15 minutes; the ids of the last
+  512 completed messages per sender suppress duplicates.
+- Delivery is in `seq` order per `epoch`; at most 32 early messages are held
+  and a gap is skipped after 10 minutes (anti-entropy repairs it).
+
+### 12.5 Limits
+
+Outbound (every SMS counts, including retransmissions and ACKs): 60 per hour
+and 200 per day in total, 40 per hour per device; a pause of 300 ms between
+SMS. Inbound: only numbers mapped to a device that is still trusted are read
+(everything else is dropped unparsed), at most 300 SMS per hour per sender and
+2 handshake initiations per hour per sender. All defaults are configurable.
+
+### 12.6 When SMS is used
+
+A peer is online on SMS while its session is established and an authenticated
+message arrived within the last hour; sessions are kept for 24 hours. The node
+starts SMS for a device (handshake, or one encrypted ping over a kept session)
+only when the device has had no direct, BLE or relay path for
+`offline_after` (30 minutes by default) **and** a local change was made during
+that outage; at most one handshake per 15 minutes and one ping per 2 hours per
+device. While any other path reaches the device, no frame goes over SMS.
+
+## 13. Out of scope
+
 - **Relay metadata.** See [threat-model.md](threat-model.md): the relay
   still sees stable routing identities, padded sizes, timing and online state.
