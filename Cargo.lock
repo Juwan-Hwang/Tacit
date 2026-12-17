@@ -4001,18 +4001,21 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bluer",
- "bytes",
  "futures",
  "hex",
- "once_cell",
+ "hmac 0.12.1",
  "parking_lot",
- "serde",
- "serde_json",
+ "rand 0.8.8",
+ "sha2 0.10.9",
+ "subtle",
  "tacit-core",
+ "tacit-crypto",
+ "tacit-link",
  "tacit-transport",
- "thiserror 1.0.69",
  "tokio",
+ "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

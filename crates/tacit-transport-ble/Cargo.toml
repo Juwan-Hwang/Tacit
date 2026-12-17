@@ -6,29 +6,37 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "BLE Presence 适配"
+description = "Bluetooth Low Energy sync transport for Tacit (GATT, both roles, authenticated and encrypted)"
 
 [features]
 default = []
-# Linux bluez BLE 后端（需要 bluez daemon + libdbus）
-linux-bluez = ["dep:bluer", "dep:futures"]
+# Linux: BlueZ over D-Bus (needs bluetoothd at run time and libdbus at build time).
+bluez = ["dep:bluer", "dep:futures"]
+# macOS / iOS: CoreBluetooth.
+corebluetooth = []
+# Windows: WinRT Bluetooth LE APIs.
+winrt = []
 
 [dependencies]
 tacit-core.workspace = true
+tacit-crypto.workspace = true
+tacit-link.workspace = true
 tacit-transport.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
-bytes.workspace = true
 parking_lot.workspace = true
 async-trait = "0.1"
-serde.workspace = true
-serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+rand.workspace = true
 hex.workspace = true
-once_cell = "1"
-# 可选：Linux bluez BLE 后端
-bluer = { version = "0.17", optional = true, features = ["bluetoothd"] }
+hmac.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bluer = { version = "0.17", optional = true, default-features = false, features = ["bluetoothd"] }
 futures = { version = "0.3", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }

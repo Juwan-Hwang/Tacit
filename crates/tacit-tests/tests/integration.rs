@@ -460,52 +460,6 @@ fn watermarks_gc_computation() {
     );
 }
 
-// ===== BLE Presence 发现 =====
-
-#[test]
-fn ble_presence_discovery() {
-    use tacit_core::{AnchorCapabilities, Endpoint, PresenceHint};
-    use tacit_transport_ble::{BlePresence, DiscoveryEvent, MockPresenceBackend};
-
-    let backend = Arc::new(MockPresenceBackend::new());
-    let presence = Arc::new(BlePresence::new(backend.clone()));
-
-    // 广播 presence
-    let hint = PresenceHint {
-        group_id: "g1".into(),
-        device_id: "device-integration".into(),
-        capabilities: AnchorCapabilities {
-            can_anchor: true,
-            can_relay: false,
-            persistent: true,
-        },
-        endpoint: Some(Endpoint::new("192.168.1.10", 8080)),
-    };
-    presence.broadcast(&hint).unwrap();
-    assert!(backend.is_broadcasting());
-
-    // 扫描
-    presence.start_scan().unwrap();
-    assert!(backend.is_scanning());
-
-    // 注入发现事件
-    backend.inject_discovery(DiscoveryEvent {
-        peer_id: pid(2),
-        hint: hint.clone(),
-        rssi: -55,
-    });
-    let events = presence.drain_discoveries();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].peer_id, pid(2));
-    assert_eq!(events[0].rssi, -55);
-
-    // 再次拉取应为空
-    assert!(presence.drain_discoveries().is_empty());
-
-    presence.stop_scan();
-    assert!(!backend.is_scanning());
-}
-
 // ===== Noise 握手 + 加密通信 =====
 
 #[test]

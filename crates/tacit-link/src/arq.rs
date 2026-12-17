@@ -273,6 +273,11 @@ impl ReliableStream {
             .saturating_sub(self.send_q.len() + self.inflight_bytes)
     }
 
+    /// Bytes written but not yet acknowledged (queued + in flight).
+    pub fn backlog(&self) -> usize {
+        self.send_q.len() + self.inflight_bytes
+    }
+
     /// Whether everything written has been acknowledged.
     pub fn is_flushed(&self) -> bool {
         self.send_q.is_empty() && self.inflight.is_empty()
@@ -390,12 +395,16 @@ impl ReliableStream {
             return;
         }
         self.dup_acks = 0;
-        let mut sample = None;
+        // RTT sample: the youngest newly acknowledged packet that was neither
+        // retransmitted (Karn) nor already selectively acked — older ones may have
+        // waited behind a hole and would inflate the estimate.
+        let mut sample: Option<Duration> = None;
         for _ in 0..advance {
             if let Some(s) = self.inflight.pop_front() {
                 self.inflight_bytes -= s.data.len();
-                if !s.retransmitted {
-                    sample = Some(now.saturating_duration_since(s.sent_at));
+                if !s.retransmitted && !s.sacked {
+                    let r = now.saturating_duration_since(s.sent_at);
+                    sample = Some(sample.map_or(r, |x| x.min(r)));
                 }
                 self.retransmit.retain(|q| *q != s.seq);
             }
@@ -438,11 +447,19 @@ impl ReliableStream {
         }
         // Bit i covers `una + 1 + i` (the ack just processed equals una).
         let mut highest = None;
+        let mut sample: Option<Duration> = None;
         for (i, seg) in self.inflight.iter_mut().enumerate().skip(1).take(32) {
             if sack & (1u32 << (i - 1)) != 0 {
+                if !seg.sacked && !seg.retransmitted {
+                    let r = now.saturating_duration_since(seg.sent_at);
+                    sample = Some(sample.map_or(r, |x| x.min(r)));
+                }
                 seg.sacked = true;
                 highest = Some(i);
             }
+        }
+        if let Some(r) = sample {
+            self.update_rtt(r);
         }
         let Some(highest) = highest else { return };
         let min_age = self.srtt.unwrap_or(self.base_rto);
