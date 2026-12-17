@@ -3,8 +3,13 @@
 //! 一个 `SyncNode` 拥有：
 //!
 //! - 一个经设备认证的 [`QuicTransport`]（单 UDP socket，同时监听与拨号）；
-//! - 可选的 [`RelayTransport`]：直连不可达时经 relay 端到端加密回退（见
-//!   [`crate::multipath`]，路径切换对引擎透明）；
+//! - 可选的 [`RelayTransport`]：直连不可达时经 relay 端到端加密回退；
+//! - 可选的 [`BleTransport`]（[`NodeConfig::ble`]，默认关闭）：无网络时经蓝牙 LE
+//!   与附近的已配对设备同步；
+//! - 可选的 SMS 路径（cargo feature `sms` 且 `NodeConfig::sms`，默认均关闭）：只在
+//!   其他路径长时间不可达且本地有新变更时作为最后手段；
+//! - 所有路径由 [`MultiPathTransport`] 合成一个传输（见 [`crate::multipath`]：按
+//!   直连 → BLE → relay → SMS 的优先级发送，路径切换对引擎透明）；
 //! - **入站处理线程**：按到达顺序把传输事件交给 `SyncSession::handle_transport_event`
 //!   （引擎调用是同步、可能触达 SQLite 的，因此放在专用阻塞线程而非 async worker 上）；
 //! - **出站循环**：本地变更 / 入站事件 / 定时器唤醒后调用 `drive_outbound`；
@@ -25,6 +30,7 @@ use tacit_core::{CoreError, CoreEvent, CoreResult, NetworkType, PeerId};
 use tacit_crypto::DeviceIdentity;
 use tacit_sync::{DefaultSyncEngine, SyncAction};
 use tacit_transport::{SyncTransport, TransportEvent};
+use tacit_transport_ble::{BleBackend, BleConfig, BlePeers, BleTransport};
 use tacit_transport_quic::{InboundEvent, PeerAuthorizer, QuicTransport, QuicTransportConfig};
 use tacit_transport_relay::{RelayClientConfig, RelayTransport};
 use tokio::sync::{mpsc, Notify};
@@ -32,7 +38,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::multipath::{MultiPathTransport, PathKind, PathTracker};
+use crate::multipath::{MultiPathTransport, PathKind, PathTracker, PathTransport};
 use crate::SyncSession;
 
 /// While the network runs, dirty blocks are written at least this often.
@@ -65,6 +71,62 @@ pub struct NodeConfig {
     /// signed revocation records, so a concurrent (mutual) revocation it had in
     /// flight still arrives. Local revocations (`remove_peer`) disconnect at once.
     pub revocation_grace: Duration,
+    /// Bluetooth LE path (`None` = off, the default). Its `group_id` is
+    /// replaced by `quic.group_id`.
+    pub ble: Option<BleNodeConfig>,
+    /// SMS path (`None` = off, the default). Its `group_id` is replaced by
+    /// `quic.group_id`.
+    #[cfg(feature = "sms")]
+    pub sms: Option<SmsNodeConfig>,
+}
+
+/// The SMS path of a node (last resort).
+#[cfg(feature = "sms")]
+#[derive(Clone)]
+pub struct SmsNodeConfig {
+    /// The host app's SMS stack.
+    pub host: Arc<dyn tacit_transport_sms::SmsHost>,
+    /// Transport settings (cost caps, timers).
+    pub config: tacit_transport_sms::SmsConfig,
+    /// Phone numbers of trusted devices (more can be added with
+    /// [`SyncNode::set_peer_phone`]).
+    pub peer_numbers: Vec<(PeerId, String)>,
+    /// SMS is tried for a device only after it has had no direct, BLE or relay
+    /// path for this long **and** a local change was made in that time.
+    pub offline_after: Duration,
+    /// How often that condition is checked.
+    pub check_interval: Duration,
+}
+
+#[cfg(feature = "sms")]
+impl std::fmt::Debug for SmsNodeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmsNodeConfig")
+            .field("config", &self.config)
+            .field("peers", &self.peer_numbers.len())
+            .field("offline_after", &self.offline_after)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The BLE path of a node: the platform backend and the transport settings.
+#[derive(Clone)]
+pub struct BleNodeConfig {
+    /// The platform BLE stack ([`tacit_transport_ble::HostBleBackend`] on
+    /// Android, the `bluez` / `corebluetooth` / `winrt` backends, or the
+    /// simulated [`tacit_transport_ble::LoopbackBackend`] in tests).
+    pub backend: Arc<dyn BleBackend>,
+    /// Discovery, connection and link settings.
+    pub config: BleConfig,
+}
+
+impl std::fmt::Debug for BleNodeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BleNodeConfig")
+            .field("backend", &self.backend.name())
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 impl Default for NodeConfig {
@@ -78,6 +140,9 @@ impl Default for NodeConfig {
             relay: None,
             lan_discovery: None,
             revocation_grace: Duration::from_secs(2),
+            ble: None,
+            #[cfg(feature = "sms")]
+            sms: None,
         }
     }
 }
@@ -100,6 +165,10 @@ pub struct NodeStatus {
     pub connected_peers: Vec<PeerId>,
     /// 经 relay 可达的 peer。
     pub relay_peers: Vec<PeerId>,
+    /// Peers with an authenticated BLE link.
+    pub ble_peers: Vec<PeerId>,
+    /// Peers online over SMS (always empty without the SMS path).
+    pub sms_peers: Vec<PeerId>,
     /// 是否已注册到 relay（未配置 relay 时为 false）。
     pub relay_connected: bool,
     /// 有拨号地址的 peer。
@@ -112,7 +181,14 @@ struct NodeInner {
     session: SyncSession,
     transport: QuicTransport,
     relay: Option<RelayTransport>,
+    ble: Option<BleTransport>,
+    #[cfg(feature = "sms")]
+    sms: Option<tacit_transport_sms::SmsTransport>,
     multipath: Arc<MultiPathTransport>,
+    #[cfg(feature = "sms")]
+    started_at: Instant,
+    #[cfg(feature = "sms")]
+    last_local_change: Mutex<Option<Instant>>,
     paths: PathTracker,
     dial: Mutex<HashMap<PeerId, DialState>>,
     /// Revoked peers whose connections close at the given instant.
@@ -132,6 +208,41 @@ pub struct SyncNode {
 }
 
 struct EngineAuthorizer(Arc<DefaultSyncEngine>);
+
+/// Which devices BLE looks for: the engine's trusted devices; a link is wanted
+/// only while no direct QUIC connection exists.
+struct EnginePeers {
+    engine: Arc<DefaultSyncEngine>,
+    quic: QuicTransport,
+}
+
+impl BlePeers for EnginePeers {
+    fn trusted_keys(&self) -> Vec<(PeerId, [u8; 32])> {
+        trusted_keys(&self.engine)
+    }
+
+    fn wants_link(&self, peer: &PeerId) -> bool {
+        !self.quic.is_connected(peer)
+    }
+}
+
+/// The engine's trusted devices and their Ed25519 keys.
+fn trusted_keys(engine: &DefaultSyncEngine) -> Vec<(PeerId, [u8; 32])> {
+    match engine.trusted_peers() {
+        Ok(peers) => peers
+            .into_iter()
+            .filter_map(|p| {
+                let raw = hex::decode(&p.device_pubkey).ok()?;
+                let key: [u8; 32] = raw.try_into().ok()?;
+                Some((p.peer_id, key))
+            })
+            .collect(),
+        Err(e) => {
+            warn!(error = %e, "failed to read the trusted devices");
+            Vec::new()
+        }
+    }
+}
 
 impl PeerAuthorizer for EngineAuthorizer {
     fn authorize(&self, ed25519_pubkey: &[u8; 32]) -> Option<PeerId> {
@@ -172,22 +283,101 @@ impl SyncNode {
         let authorizer = Arc::new(EngineAuthorizer(engine.clone()));
         let (transport, events) =
             QuicTransport::bind(config.quic.clone(), identity.clone(), authorizer.clone()).await?;
-        let (relay, relay_events) = match &config.relay {
+        let mut path_events: Vec<(PathKind, mpsc::Receiver<TransportEvent>)> = Vec::new();
+        let mut paths: Vec<Arc<dyn PathTransport>> = vec![Arc::new(transport.clone())];
+        let relay = match &config.relay {
             Some(rc) => {
                 let mut rc = rc.clone();
                 rc.group_id = config.quic.group_id.clone();
-                let (r, rx) = RelayTransport::start(rc, identity, authorizer)?;
-                (Some(r), Some(rx))
+                let (r, rx) = RelayTransport::start(rc, identity.clone(), authorizer.clone())?;
+                path_events.push((PathKind::Relay, rx));
+                paths.push(Arc::new(r.clone()));
+                Some(r)
             }
-            None => (None, None),
+            None => None,
         };
-        let multipath = Arc::new(MultiPathTransport::new(transport.clone(), relay.clone()));
+        let ble = match &config.ble {
+            Some(bc) => {
+                let mut cfg = bc.config.clone();
+                cfg.group_id = config.quic.group_id.clone();
+                let peers = Arc::new(EnginePeers {
+                    engine: engine.clone(),
+                    quic: transport.clone(),
+                });
+                let started = BleTransport::start(
+                    cfg,
+                    bc.backend.clone(),
+                    identity.clone(),
+                    authorizer.clone(),
+                    peers,
+                )
+                .await;
+                let (b, rx) = match started {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // Nothing else has started tasks yet except these two paths.
+                        if let Some(r) = &relay {
+                            r.shutdown().await;
+                        }
+                        transport.shutdown(Duration::from_millis(100)).await;
+                        return Err(e);
+                    }
+                };
+                path_events.push((PathKind::Ble, rx));
+                paths.push(Arc::new(b.clone()));
+                Some(b)
+            }
+            None => None,
+        };
+        #[cfg(feature = "sms")]
+        let sms = match &config.sms {
+            Some(sc) => {
+                let mut cfg = sc.config.clone();
+                cfg.group_id = config.quic.group_id.clone();
+                let started = tacit_transport_sms::SmsTransport::start(
+                    cfg,
+                    sc.host.clone(),
+                    identity.clone(),
+                    authorizer.clone(),
+                );
+                let (t, rx) = match started {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(b) = &ble {
+                            b.shutdown().await;
+                        }
+                        if let Some(r) = &relay {
+                            r.shutdown().await;
+                        }
+                        transport.shutdown(Duration::from_millis(100)).await;
+                        return Err(e);
+                    }
+                };
+                for (peer, number) in &sc.peer_numbers {
+                    if let Err(e) = t.set_peer_number(peer.clone(), number) {
+                        warn!(peer = %peer, error = %e, "ignoring an SMS number");
+                    }
+                }
+                path_events.push((PathKind::Sms, rx));
+                paths.push(Arc::new(t.clone()));
+                Some(t)
+            }
+            None => None,
+        };
+        let multipath = Arc::new(MultiPathTransport::new(paths)?);
         let session = SyncSession::new(engine.clone(), multipath.clone());
         let inner = Arc::new(NodeInner {
             session,
             transport,
             relay,
+            ble,
+            #[cfg(feature = "sms")]
+            sms,
             multipath,
+            #[cfg(feature = "sms")]
+            started_at: Instant::now(),
+            #[cfg(feature = "sms")]
+            last_local_change: Mutex::new(None),
             paths: PathTracker::default(),
             dial: Mutex::new(HashMap::new()),
             pending_disconnect: Mutex::new(HashMap::new()),
@@ -210,18 +400,44 @@ impl SyncNode {
             }
         }
 
+        // Events of every non-QUIC path are merged into one bounded channel (the
+        // forwarders wait when it is full, so backpressure reaches each path).
+        let (merged_tx, merged_rx) = mpsc::channel::<(PathKind, TransportEvent)>(256);
+        let mut tasks = Vec::new();
+        for (kind, mut rx) in path_events {
+            let tx = merged_tx.clone();
+            let cancel = inner.cancel.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    let ev = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        ev = rx.recv() => ev,
+                    };
+                    let Some(ev) = ev else { break };
+                    if tx.send((kind, ev)).await.is_err() {
+                        break;
+                    }
+                }
+                debug!(path = kind.name(), "path event forwarder stopped");
+            }));
+        }
+        drop(merged_tx);
         let handle = tokio::runtime::Handle::current();
         let inbound = {
             let inner = inner.clone();
             std::thread::Builder::new()
                 .name("tacit-inbound".into())
-                .spawn(move || inbound_loop(inner, events, relay_events, handle))
+                .spawn(move || inbound_loop(inner, events, merged_rx, handle))
                 .map_err(|e| CoreError::Internal(format!("启动入站线程失败: {e}")))?
         };
-        let mut tasks = vec![
-            tokio::spawn(outbound_loop(inner.clone())),
-            tokio::spawn(dialer_loop(inner.clone())),
-        ];
+        tasks.push(tokio::spawn(outbound_loop(inner.clone())));
+        tasks.push(tokio::spawn(dialer_loop(inner.clone())));
+        #[cfg(feature = "sms")]
+        if let Some(sc) = inner.config.sms.clone() {
+            if inner.sms.is_some() {
+                tasks.push(tokio::spawn(sms_escalation_loop(inner.clone(), sc)));
+            }
+        }
         if let Some(cfg) = inner.config.lan_discovery.clone() {
             tasks.push(tokio::spawn(lan_discovery_loop(
                 inner.clone(),
@@ -261,6 +477,38 @@ impl SyncNode {
         self.inner.relay.as_ref()
     }
 
+    /// BLE transport (if configured).
+    pub fn ble(&self) -> Option<&BleTransport> {
+        self.inner.ble.as_ref()
+    }
+
+    /// SMS transport (if configured).
+    #[cfg(feature = "sms")]
+    pub fn sms(&self) -> Option<&tacit_transport_sms::SmsTransport> {
+        self.inner.sms.as_ref()
+    }
+
+    /// Set the phone number of a trusted device for the SMS path.
+    #[cfg(feature = "sms")]
+    pub fn set_peer_phone(&self, peer_id: PeerId, number: &str) -> CoreResult<()> {
+        let sms = self
+            .inner
+            .sms
+            .as_ref()
+            .ok_or_else(|| CoreError::Config("the SMS path is not enabled".into()))?;
+        if !self.inner.session.engine().is_peer_trusted(&peer_id) {
+            return Err(CoreError::PeerNotFound(format!(
+                "{peer_id} is not a trusted device"
+            )));
+        }
+        sms.set_peer_number(peer_id, number)
+    }
+
+    /// The paths each online peer is reachable on, in order of preference.
+    pub fn peer_paths(&self) -> Vec<(PeerId, Vec<PathKind>)> {
+        self.inner.paths.snapshot()
+    }
+
     /// 为受信任 peer 设置拨号地址，并立即尝试连接（失败则按退避重试）。
     ///
     /// peer 必须已在引擎中被标记为 Trusted，否则返回错误。地址会持久化，
@@ -297,6 +545,10 @@ impl SyncNode {
 
     /// 通知节点有本地变更待发送（低延迟路径；不调用也会在下个 tick 发送）。
     pub fn notify_local_change(&self) {
+        #[cfg(feature = "sms")]
+        {
+            *self.inner.last_local_change.lock() = Some(Instant::now());
+        }
         self.inner.wake_outbound.notify_one();
     }
 
@@ -326,8 +578,24 @@ impl SyncNode {
             .map(|r| r.reachable_peers())
             .unwrap_or_default();
         relay_peers.sort();
-        let mut connected = self.inner.transport.connected_peers();
-        connected.extend(relay_peers.iter().cloned());
+        let mut ble_peers = self
+            .inner
+            .ble
+            .as_ref()
+            .map(|b| b.connected_peers())
+            .unwrap_or_default();
+        ble_peers.sort();
+        let mut sms_peers = self
+            .inner
+            .multipath
+            .path(PathKind::Sms)
+            .map(|p| p.reachable_peers())
+            .unwrap_or_default();
+        sms_peers.sort();
+        let mut connected: Vec<PeerId> = Vec::new();
+        for p in self.inner.multipath.paths() {
+            connected.extend(p.reachable_peers());
+        }
         connected.sort();
         connected.dedup();
         let mut known: Vec<PeerId> = self.inner.dial.lock().keys().cloned().collect();
@@ -336,6 +604,8 @@ impl SyncNode {
             local_addr: self.inner.transport.local_addr()?,
             connected_peers: connected,
             relay_peers,
+            ble_peers,
+            sms_peers,
             relay_connected: self
                 .inner
                 .relay
@@ -374,11 +644,8 @@ impl SyncNode {
         self.inner.cancel.cancel();
         self.inner.wake_outbound.notify_waiters();
         self.inner.wake_dialer.notify_waiters();
-        // 3. 关闭 QUIC endpoint 并等待对端确认。
-        self.inner.transport.shutdown(grace / 2).await;
-        if let Some(r) = &self.inner.relay {
-            r.shutdown().await;
-        }
+        // 3. 关闭各路径（QUIC endpoint 等待对端确认；BLE 链路发送 Close）。
+        self.inner.multipath.shutdown(grace / 2).await;
         let tasks: Vec<_> = self.tasks.lock().drain(..).collect();
         for t in tasks {
             let _ = tokio::time::timeout(grace, t).await;
@@ -480,13 +747,15 @@ impl NodeInner {
 
     /// After a revocation: fresh keys on every remaining link. QUIC connections
     /// perform a TLS key update; relay end-to-end sessions are torn down and
-    /// re-established with new Noise handshakes.
+    /// re-established with new Noise handshakes; BLE links run a new hybrid
+    /// Noise handshake, and BLE rebuilds its tag matcher at once so the revoked
+    /// device's advertisements are ignored from now on.
     fn rekey_after_revocation(&self) {
-        let n = self.transport.rekey_all();
-        if let Some(r) = &self.relay {
-            r.rekey_sessions();
+        let counts = self.multipath.rekey_all();
+        if let Some(b) = &self.ble {
+            b.kick();
         }
-        debug!(quic_connections = n, "re-keyed sessions after revocation");
+        debug!(?counts, "re-keyed sessions after revocation");
     }
 
     /// Point the relay client at the admission secrets derived from the current
@@ -514,10 +783,7 @@ impl NodeInner {
         self.pending_disconnect.lock().remove(peer_id);
         self.dial.lock().remove(peer_id);
         self.transport.remove_peer_addr(peer_id);
-        self.transport.close_peer(peer_id);
-        if let Some(r) = &self.relay {
-            r.close_peer(peer_id);
-        }
+        self.multipath.close_peer(peer_id);
     }
 }
 
@@ -533,43 +799,50 @@ fn bracket_host(host: &str) -> String {
 fn inbound_loop(
     inner: Arc<NodeInner>,
     mut events: mpsc::Receiver<InboundEvent>,
-    mut relay_events: Option<mpsc::Receiver<TransportEvent>>,
+    mut others: mpsc::Receiver<(PathKind, TransportEvent)>,
     rt: tokio::runtime::Handle,
 ) {
+    let mut others_open = true;
     loop {
         let next = rt.block_on(async {
-            let relay_next = async {
-                match relay_events.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
+            let other_next = async {
+                if others_open {
+                    others.recv().await
+                } else {
+                    std::future::pending().await
                 }
             };
             tokio::select! {
                 _ = inner.cancel.cancelled() => None,
                 ev = events.recv() => ev.map(|e| (PathKind::Direct, Some(e), None)),
-                ev = relay_next => Some((PathKind::Relay, None, ev)),
+                ev = other_next => Some(match ev {
+                    Some((kind, ev)) => (kind, None, Some(ev)),
+                    None => (PathKind::Relay, None, None),
+                }),
             }
         });
-        let Some((path, quic_ev, relay_ev)) = next else {
+        let Some((path, quic_ev, other_ev)) = next else {
             break;
         };
-        // relay 通道关闭（relay 已停止）：不再轮询它。
-        if path == PathKind::Relay && relay_ev.is_none() {
-            relay_events = None;
-            continue;
-        }
-        let raw = match (&quic_ev, relay_ev) {
+        let raw = match (&quic_ev, other_ev) {
             (Some(q), _) => q.event.clone(),
             (None, Some(r)) => r,
-            (None, None) => continue,
+            (None, None) => {
+                // Every non-QUIC path stopped: stop polling them.
+                others_open = false;
+                continue;
+            }
         };
         if let TransportEvent::PeerOffline { peer_id } = &raw {
             if path == PathKind::Direct {
-                // 直连断开：立即安排重连（如果知道地址）。
+                // 直连断开：立即安排重连（如果知道地址），并让 BLE 立刻扫描附近设备。
                 if let Some(st) = inner.dial.lock().get_mut(peer_id) {
                     st.next_attempt = Instant::now() + st.backoff;
                 }
                 inner.wake_dialer.notify_one();
+                if let Some(b) = &inner.ble {
+                    b.kick();
+                }
             }
         }
         if let (PathKind::Direct, TransportEvent::PeerOnline { peer_id }) = (path, &raw) {
@@ -595,13 +868,52 @@ fn inbound_loop(
             // 只有存储/内部错误会到这里（协议级错误已在 session 内吞掉并记录）。
             warn!(peer = ?peer_for_log, error = %e, "处理入站事件失败");
             if let Some(peer) = peer_for_log {
-                inner.transport.close_peer(&peer);
+                if let Some(p) = inner.multipath.path(path) {
+                    p.close_peer(&peer);
+                }
             }
         }
         inner.emit_events();
         inner.wake_outbound.notify_one();
     }
     debug!("入站处理线程退出");
+}
+
+/// SMS as the last resort: probe a device over SMS once it has had no other
+/// path for `offline_after` and a local change was made during that outage.
+#[cfg(feature = "sms")]
+async fn sms_escalation_loop(inner: Arc<NodeInner>, cfg: SmsNodeConfig) {
+    let Some(sms) = inner.sms.clone() else { return };
+    let mut tick = tokio::time::interval(cfg.check_interval.max(Duration::from_millis(50)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = inner.cancel.cancelled() => break,
+            _ = tick.tick() => {}
+        }
+        let Some(changed) = *inner.last_local_change.lock() else {
+            continue;
+        };
+        let now = Instant::now();
+        for (peer, _) in trusted_keys(inner.session.engine()) {
+            if !sms.has_number(&peer) || sms.is_online(&peer) {
+                continue;
+            }
+            let Some(offline) = inner
+                .paths
+                .non_sms_offline_for(&peer, inner.started_at, now)
+            else {
+                continue;
+            };
+            let changed_during_outage = now.saturating_duration_since(changed) < offline;
+            if offline >= cfg.offline_after && changed_during_outage {
+                if let Err(e) = sms.probe(&peer) {
+                    debug!(peer = %peer, error = %e, "SMS probe failed");
+                }
+            }
+        }
+    }
+    debug!("SMS escalation stopped");
 }
 
 async fn outbound_loop(inner: Arc<NodeInner>) {
@@ -771,18 +1083,7 @@ async fn lan_discovery_loop(
                     continue;
                 }
                 let Some(advertised) = info.get_property_val_str(TAG_KEY) else { continue };
-                let engine = inner.session.engine();
-                let trusted: Vec<(PeerId, [u8; 32])> = match engine.trusted_peers() {
-                    Ok(peers) => peers
-                        .into_iter()
-                        .filter_map(|p| {
-                            let raw = hex::decode(&p.device_pubkey).ok()?;
-                            let key: [u8; 32] = raw.try_into().ok()?;
-                            Some((p.peer_id, key))
-                        })
-                        .collect(),
-                    Err(_) => continue,
-                };
+                let trusted = trusted_keys(inner.session.engine());
                 let epoch = epoch_at(std::time::SystemTime::now(), cfg.epoch);
                 let Some(peer) = match_tag(advertised, &trusted, epoch).cloned() else {
                     continue;

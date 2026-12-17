@@ -18,6 +18,7 @@ tacit-store.workspace = true
 tacit-crypto.workspace = true
 tacit-transport.workspace = true
 tacit-transport-ble.workspace = true
+tacit-link.workspace = true
 tacit-transport-quic.workspace = true
 tacit-transport-relay.workspace = true
 tacit-transport-sms.workspace = true

@@ -24,8 +24,10 @@ pub mod node;
 pub use codec::{decode_payload, encode_payload};
 pub use discovery::LanDiscoveryConfig;
 pub use loopback::LoopbackTransport;
-pub use multipath::{MultiPathTransport, PathKind, PathTracker};
-pub use node::{EventCallback, NodeConfig, NodeStatus, SyncNode};
+pub use multipath::{MultiPathTransport, PathKind, PathTracker, PathTransport};
+#[cfg(feature = "sms")]
+pub use node::SmsNodeConfig;
+pub use node::{BleNodeConfig, EventCallback, NodeConfig, NodeStatus, SyncNode};
 pub use tacit_transport_relay::RelayClientConfig;
 
 use std::sync::Arc;

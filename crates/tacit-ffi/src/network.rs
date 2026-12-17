@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tacit_core::{CoreError, CoreResult, NetworkType, PeerId};
 use tacit_crypto::PeerPubkey;
-use tacit_session::{EventCallback, NodeConfig, NodeStatus, RelayClientConfig, SyncNode};
+use tacit_session::{EventCallback, NodeConfig, NodeStatus, PathKind, RelayClientConfig, SyncNode};
 use tacit_transport_quic::QuicTransportConfig;
 
 use crate::engine::TacitEngine;
@@ -294,6 +294,12 @@ impl TacitEngine {
             Ok(n) => Ok(Some(n.status()?)),
             Err(_) => Ok(None),
         }
+    }
+
+    /// The paths (direct, BLE, relay, SMS) each online device is reachable on, in
+    /// order of preference.
+    pub fn peer_paths(&self) -> CoreResult<Vec<(PeerId, Vec<PathKind>)>> {
+        Ok(self.node()?.peer_paths())
     }
 
     /// 平台网络变化（如 Wi-Fi ↔ 蜂窝）：断开旧连接并立即重连。
