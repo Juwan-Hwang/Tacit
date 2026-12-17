@@ -23,8 +23,8 @@ tacit-transport-quic.workspace = true
 tacit-transport-relay.workspace = true
 tacit-transport-sms.workspace = true
 tacit-sync.workspace = true
-tacit-ffi.workspace = true
-tacit-session.workspace = true
+tacit-ffi = { workspace = true, features = ["sms"] }
+tacit-session = { workspace = true, features = ["sms"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tempfile = "3"
