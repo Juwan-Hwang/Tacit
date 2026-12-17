@@ -11,7 +11,6 @@
 
 #![deny(missing_docs)]
 
-pub mod ble;
 pub mod command_bus;
 #[cfg(feature = "sqlcipher")]
 pub mod db_key;
@@ -27,10 +26,6 @@ pub mod runtime;
 pub mod secret_storage;
 pub mod view;
 
-pub use ble::{
-    ffi_clear_ble_backend, ffi_has_ble_backend, ffi_set_ble_backend, FfiAnchorCapabilities,
-    FfiDiscoveryEvent, FfiEndpoint, FfiPresenceHint, ForeignPresenceBackend,
-};
 pub use command_bus::{Command, CommandBuffer, CommandBus, CommandBusError};
 pub use doc_executor::{DocActor, DocExecutorRegistry};
 pub use engine::{FfiKeyStorage, TacitEngine};

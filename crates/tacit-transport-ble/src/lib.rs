@@ -30,8 +30,12 @@ mod link;
 pub mod loopback;
 pub mod transport;
 
+#[cfg(all(feature = "corebluetooth", target_vendor = "apple"))]
+pub mod apple;
 #[cfg(all(feature = "bluez", target_os = "linux"))]
 pub mod bluez;
+#[cfg(all(feature = "winrt", target_os = "windows"))]
+pub mod winrt;
 
 pub use backend::{
     Advertisement, BackendEvent, BleBackend, BleLink, DeviceHandle, LinkRole, RadioMode, ScanParams,
@@ -41,5 +45,9 @@ pub use link::MAX_ATT_PAYLOAD;
 pub use loopback::{LinkConditions, LoopbackBackend, LoopbackMedium};
 pub use transport::{BleConfig, BlePeers, BleStats, BleTransport, BLE_SESSION_LABEL};
 
+#[cfg(all(feature = "corebluetooth", target_vendor = "apple"))]
+pub use apple::CoreBluetoothBackend;
 #[cfg(all(feature = "bluez", target_os = "linux"))]
 pub use bluez::BluezBackend;
+#[cfg(all(feature = "winrt", target_os = "windows"))]
+pub use winrt::WinRtBackend;

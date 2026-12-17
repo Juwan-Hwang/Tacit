@@ -13,9 +13,14 @@ default = []
 # Linux: BlueZ over D-Bus (needs bluetoothd at run time and libdbus at build time).
 bluez = ["dep:bluer", "dep:futures"]
 # macOS / iOS: CoreBluetooth.
-corebluetooth = []
+corebluetooth = [
+    "dep:objc2",
+    "dep:objc2-foundation",
+    "dep:objc2-core-bluetooth",
+    "dep:dispatch2",
+]
 # Windows: WinRT Bluetooth LE APIs.
-winrt = []
+winrt = ["dep:windows", "dep:windows-future"]
 
 [dependencies]
 tacit-core.workspace = true
@@ -36,6 +41,16 @@ subtle.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 bluer = { version = "0.17", optional = true, default-features = false, features = ["bluetoothd"] }
 futures = { version = "0.3", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", optional = true, features = ["Devices_Bluetooth", "Devices_Bluetooth_Advertisement", "Devices_Bluetooth_GenericAttributeProfile", "Foundation", "Foundation_Collections", "Storage_Streams"] }
+windows-future = { version = "0.3", optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSObject", "NSString", "NSUUID", "NSValue"] }
+objc2-core-bluetooth = { version = "0.3", optional = true, default-features = false, features = ["std", "dispatch2", "bitflags", "CBDefines", "CBPeripheralManagerConstants", "CBAdvertisementData", "CBATTRequest", "CBAttribute", "CBCentral", "CBCentralManager", "CBCentralManagerConstants", "CBCharacteristic", "CBDescriptor", "CBError", "CBManager", "CBPeer", "CBPeripheral", "CBPeripheralManager", "CBService", "CBUUID"] }
+dispatch2 = { version = "0.3", optional = true, default-features = false, features = ["std", "objc2"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
