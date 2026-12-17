@@ -3852,6 +3852,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tacit-link"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "proptest",
+ "rand 0.8.8",
+ "tacit-core",
+ "tacit-crypto",
+ "tracing",
+]
+
+[[package]]
 name = "tacit-relay"
 version = "0.1.0"
 dependencies = [

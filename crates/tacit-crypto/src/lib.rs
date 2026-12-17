@@ -10,6 +10,7 @@
 
 #![deny(missing_docs)]
 
+pub mod authorizer;
 pub mod identity;
 pub mod kem;
 pub mod noise;
@@ -18,6 +19,7 @@ pub mod secret_storage;
 pub mod session;
 pub mod signature;
 
+pub use authorizer::PeerAuthorizer;
 pub use identity::{verify_static_binding, DeviceIdentity, PeerPubkey, StaticKeypair};
 pub use noise::{
     HandshakeResult, NoiseHandshake, NoiseRole, NonceCache, StatelessHandshakeResult,
