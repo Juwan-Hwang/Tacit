@@ -11,6 +11,7 @@
 
 #![deny(missing_docs)]
 
+pub mod ble;
 pub mod command_bus;
 #[cfg(feature = "sqlcipher")]
 pub mod db_key;
@@ -24,8 +25,12 @@ pub mod network;
 pub mod pairing;
 pub mod runtime;
 pub mod secret_storage;
+pub mod sms;
 pub mod view;
 
+pub use ble::{
+    BleHostBridge, FfiBleAdvertisement, FfiBleConfig, FfiBleScan, FfiRadioMode, ForeignBleHost,
+};
 pub use command_bus::{Command, CommandBuffer, CommandBus, CommandBusError};
 pub use doc_executor::{DocActor, DocExecutorRegistry};
 pub use engine::{FfiKeyStorage, TacitEngine};
@@ -36,6 +41,7 @@ pub use listener::{ForeignEventListener, TacitEventListener};
 pub use network::{FfiNetworkConfig, FfiNetworkStatus, NetworkConfig, RelayEndpoint};
 pub use runtime::{RuntimeConfig, RuntimeState, RuntimeSupervisor};
 pub use secret_storage::ForeignSecretStorage;
+pub use sms::{FfiPeerPhone, FfiSmsConfig, FfiSmsEncoding, FfiSmsPayload, ForeignSmsHost};
 pub use view::{
     DocumentView, DocumentViewWithContent, FfiBlockContent, FfiRequestDeltaAction,
     FfiSendControlAction, FfiSendDataAction, FfiSyncAction, SyncStatus,

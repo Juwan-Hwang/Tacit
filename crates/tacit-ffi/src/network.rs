@@ -69,6 +69,12 @@ pub struct FfiNetworkConfig {
     pub relay_cert_der_hex: Option<String>,
     /// relay 准入密钥（hex）。
     pub relay_secret_hex: Option<String>,
+    /// Bluetooth LE path (`None` = off). Unless `native` is set, a
+    /// [`crate::BleHostBridge`] must be registered first (`ffi_set_ble_host`).
+    pub ble: Option<crate::ble::FfiBleConfig>,
+    /// SMS last-resort path (`None` = off). Needs a library built with the
+    /// `sms` feature and a host registered with `ffi_set_sms_host`.
+    pub sms: Option<crate::sms::FfiSmsConfig>,
 }
 
 /// 网络状态（FFI）。
@@ -86,6 +92,10 @@ pub struct FfiNetworkStatus {
     pub relay_peers: Vec<String>,
     /// 是否已注册到 relay。
     pub relay_connected: bool,
+    /// Devices with an authenticated BLE link.
+    pub ble_peers: Vec<String>,
+    /// Devices online over SMS.
+    pub sms_peers: Vec<String>,
 }
 
 impl From<NodeStatus> for FfiNetworkStatus {
@@ -97,6 +107,8 @@ impl From<NodeStatus> for FfiNetworkStatus {
             pending_actions: s.pending_actions as u64,
             relay_peers: s.relay_peers.into_iter().map(|p| p.0).collect(),
             relay_connected: s.relay_connected,
+            ble_peers: s.ble_peers.into_iter().map(|p| p.0).collect(),
+            sms_peers: s.sms_peers.into_iter().map(|p| p.0).collect(),
         }
     }
 }
@@ -296,6 +308,23 @@ impl TacitEngine {
         }
     }
 
+    /// Hand an SMS received by the host app to the SMS path. Returns `true` if
+    /// it was a Tacit SMS (the host should then not show it to the user).
+    /// `false` when the SMS path is not running.
+    #[cfg(feature = "sms")]
+    pub fn sms_received(&self, from: &str, payload: tacit_transport_sms::SmsPayload) -> bool {
+        match self.node() {
+            Ok(n) => n.sms().is_some_and(|s| s.on_sms_received(from, payload)),
+            Err(_) => false,
+        }
+    }
+
+    /// Set a trusted device's phone number for the SMS path.
+    #[cfg(feature = "sms")]
+    pub fn set_peer_phone(&self, peer_id: &PeerId, number: &str) -> CoreResult<()> {
+        self.node()?.set_peer_phone(peer_id.clone(), number)
+    }
+
     /// The paths (direct, BLE, relay, SMS) each online device is reachable on, in
     /// order of preference.
     pub fn peer_paths(&self) -> CoreResult<Vec<(PeerId, Vec<PathKind>)>> {
@@ -345,11 +374,34 @@ impl TacitEngine {
                 .into())
             }
         };
+        let mut node = NodeConfig::default();
+        if let Some(b) = &config.ble {
+            let backend = if b.native {
+                crate::ble::native_backend()?
+            } else {
+                self.ble_host
+                    .lock()
+                    .as_ref()
+                    .map(|h| h.backend())
+                    .ok_or_else(|| {
+                        CoreError::Config(
+                            "BLE enabled but no BLE host registered (ffi_set_ble_host)".into(),
+                        )
+                    })?
+            };
+            node.ble = Some(tacit_session::BleNodeConfig {
+                backend,
+                config: b.to_config(),
+            });
+        }
+        if let Some(sc) = &config.sms {
+            self.apply_sms_config(&mut node, sc)?;
+        }
         let addr = self.start_network(NetworkConfig {
             listen_addr: parse_addr(&config.listen_addr)?,
             group_id: config.group_id,
             relay,
-            node: None,
+            node: Some(node),
         })?;
         Ok(addr.to_string())
     }
@@ -409,5 +461,68 @@ impl TacitEngine {
     /// 网络状态；未启动返回 `None`。
     pub fn ffi_network_status(&self) -> Result<Option<FfiNetworkStatus>, TacitFfiError> {
         Ok(self.network_status()?.map(Into::into))
+    }
+
+    /// Register the host-driven BLE stack (before `ffi_start_network`).
+    pub fn ffi_set_ble_host(&self, bridge: Arc<crate::ble::BleHostBridge>) {
+        *self.ble_host.lock() = Some(bridge);
+    }
+
+    /// Register the host SMS stack (before `ffi_start_network`).
+    pub fn ffi_set_sms_host(&self, host: Arc<dyn crate::sms::ForeignSmsHost>) {
+        *self.sms_host.lock() = Some(crate::sms::SmsHostSlot(host));
+    }
+
+    /// Hand a received SMS to Tacit. Returns `true` if it was a Tacit SMS (do
+    /// not show it to the user); `false` otherwise or when the SMS path is off.
+    pub fn ffi_sms_received(&self, from: String, payload: crate::sms::FfiSmsPayload) -> bool {
+        #[cfg(feature = "sms")]
+        {
+            self.sms_received(&from, payload.into())
+        }
+        #[cfg(not(feature = "sms"))]
+        {
+            let _ = (from, payload);
+            false
+        }
+    }
+
+    /// Set a trusted device's phone number for the SMS path.
+    pub fn ffi_set_peer_phone(&self, peer_id: String, number: String) -> Result<(), TacitFfiError> {
+        #[cfg(feature = "sms")]
+        {
+            Ok(self.set_peer_phone(&PeerId::new(peer_id), &number)?)
+        }
+        #[cfg(not(feature = "sms"))]
+        {
+            let _ = (peer_id, number);
+            Err(CoreError::Config("this build has no SMS support".into()).into())
+        }
+    }
+}
+
+impl TacitEngine {
+    #[cfg(feature = "sms")]
+    fn apply_sms_config(
+        &self,
+        node: &mut NodeConfig,
+        sc: &crate::sms::FfiSmsConfig,
+    ) -> CoreResult<()> {
+        let host = self.sms_host.lock().clone().ok_or_else(|| {
+            CoreError::Config("SMS enabled but no SMS host registered (ffi_set_sms_host)".into())
+        })?;
+        node.sms = Some(sc.to_node_config(&host));
+        Ok(())
+    }
+
+    #[cfg(not(feature = "sms"))]
+    fn apply_sms_config(
+        &self,
+        _node: &mut NodeConfig,
+        _sc: &crate::sms::FfiSmsConfig,
+    ) -> CoreResult<()> {
+        Err(CoreError::Config(
+            "this build has no SMS support (cargo feature `sms`)".into(),
+        ))
     }
 }
