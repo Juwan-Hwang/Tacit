@@ -261,6 +261,21 @@ impl TacitEngine {
         Ok(())
     }
 
+    /// Current group key epoch (`0` before the first rotation).
+    pub fn group_key_epoch(&self) -> CoreResult<u64> {
+        Ok(self.sync_engine().group_key()?.map_or(0, |g| g.epoch))
+    }
+
+    /// Relay admission secret derived from the current group key (`None` before the
+    /// first rotation, when the configured secret is still in use). Install it on
+    /// the relay (and retire the old one) after a `GroupKeyRotated` event.
+    pub fn relay_admission_secret(&self) -> CoreResult<Option<Vec<u8>>> {
+        Ok(self
+            .sync_engine()
+            .group_key()?
+            .map(|g| tacit_sync::relay_admission_secret(&g.key).to_vec()))
+    }
+
     /// Devices this device currently trusts (paired and not revoked).
     pub fn trusted_devices(&self) -> CoreResult<Vec<PeerId>> {
         let mut v: Vec<PeerId> = self
@@ -370,6 +385,19 @@ impl TacitEngine {
     /// 撤销设备（签名后同步到所有已配对设备）。
     pub fn ffi_revoke_device(&self, peer_id: String) -> Result<(), TacitFfiError> {
         Ok(self.revoke_device(&PeerId::new(peer_id))?)
+    }
+
+    /// Current group key epoch (`0` before the first rotation).
+    pub fn ffi_group_key_epoch(&self) -> Result<u64, TacitFfiError> {
+        Ok(self.group_key_epoch()?)
+    }
+
+    /// Hex relay admission secret derived from the current group key, or `None`
+    /// before the first rotation. After a device is revoked the group key rotates;
+    /// write this value to the relay's secret file (the relay reloads it) and remove
+    /// the old secret so the revoked device can no longer register.
+    pub fn ffi_relay_admission_secret_hex(&self) -> Result<Option<String>, TacitFfiError> {
+        Ok(self.relay_admission_secret()?.map(hex::encode))
     }
 
     /// 网络状态；未启动返回 `None`。

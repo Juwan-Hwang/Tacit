@@ -13,7 +13,8 @@ default = ["keyring"]
 # 桌面平台默认使用系统钥匙串保存设备私钥（macOS/Windows/Linux）。
 keyring = ["tacit-crypto/keyring"]
 # Encrypt the database at rest with SQLCipher; the key lives in the same secure
-# storage as the device keys (KeyStorage::Secure). Plaintext databases are migrated.
+# storage as the device keys (KeyStorage::Secure). An existing plaintext database
+# is refused, not converted.
 sqlcipher = ["tacit-store/sqlcipher"]
 # Same, with OpenSSL built from source (Android, Windows, Linux without libcrypto).
 sqlcipher-vendored-openssl = ["sqlcipher", "tacit-store/sqlcipher-vendored-openssl"]
@@ -22,7 +23,7 @@ sqlcipher-vendored-openssl = ["sqlcipher", "tacit-store/sqlcipher-vendored-opens
 tacit-core.workspace = true
 tacit-session.workspace = true
 tacit-transport-quic.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rand.workspace = true
 hex.workspace = true
 tacit-crdt.workspace = true

@@ -9,6 +9,8 @@
 //! - [`admission`]：准入证明（群组 HMAC + 设备签名 + nonce 防重放）。
 //! - [`protocol`]：二进制线协议（有界、无 panic 解码）。
 
+#![deny(missing_docs)]
+
 pub mod admission;
 pub mod client;
 pub mod e2e;

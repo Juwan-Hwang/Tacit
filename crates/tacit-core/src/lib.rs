@@ -4,6 +4,8 @@
 //! 标识符、Frontier、领域枚举、事件与错误类型。其他 crate 依赖本 crate
 //! 而不是互相直接依赖领域定义，避免循环依赖与重复定义。
 
+#![deny(missing_docs)]
+
 pub mod config;
 pub mod error;
 pub mod event;
@@ -14,7 +16,6 @@ pub mod ids;
 pub mod model;
 pub mod presence;
 pub mod telemetry;
-pub mod version;
 
 pub use config::TacitConfig;
 pub use error::{CoreError, CoreResult};
@@ -36,8 +37,4 @@ pub use model::{
 pub use presence::{PresenceEntry, PresenceRegistry, PresenceState, DEFAULT_PRESENCE_TTL};
 pub use telemetry::{
     ChannelStats, QueueBacklog, SyncLag, TelemetryCollector, TelemetrySnapshot, DEFAULT_EMA_ALPHA,
-};
-pub use version::{
-    negotiate, NegotiatedCapabilities, NegotiationResult, ProtocolVersion, MAJOR_VERSION,
-    MINOR_VERSION,
 };

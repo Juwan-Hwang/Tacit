@@ -26,8 +26,11 @@ pub const MDNS_SERVICE_TYPE: &str = "_tacit._tcp";
 /// mDNS 发现帧（JSON 编码，用于 TXT 记录或广播 payload）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MdnsDiscoveryFrame {
+    /// Group identifier.
     pub group_id: String,
+    /// Device (peer) this refers to.
     pub peer_id: String,
+    /// Anchor / relay capabilities the device advertises.
     pub capabilities: AnchorCapabilities,
 }
 
@@ -46,11 +49,17 @@ impl MdnsDiscoveryFrame {
 /// 发现记录：记录已发现的 peer。
 #[derive(Debug, Clone)]
 pub struct DiscoveredPeer {
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
+    /// Group identifier.
     pub group_id: String,
+    /// Network endpoint.
     pub endpoint: Endpoint,
+    /// Anchor / relay capabilities the device advertises.
     pub capabilities: AnchorCapabilities,
+    /// First time the device was seen.
     pub discovered_at: SystemTime,
+    /// Last time the device was seen.
     pub last_seen: SystemTime,
 }
 
@@ -72,6 +81,7 @@ pub struct MdnsDiscovery {
 }
 
 impl MdnsDiscovery {
+    /// Creates a new `MdnsDiscovery`.
     pub fn new(group_id: String, device_id: PeerId, capabilities: AnchorCapabilities) -> Self {
         Self {
             group_id,

@@ -55,6 +55,11 @@ pub struct RelayClientConfig {
     pub reconnect_max: Duration,
     /// 入站事件通道容量。
     pub event_queue_capacity: usize,
+    /// Optional cover traffic: about once per interval (randomised ±50%) send each
+    /// peer with an established session an empty, padded, authenticated frame that
+    /// the receiver discards. Hides idle periods and the timing of real edits from
+    /// the relay at the cost of bandwidth and battery. `None` (default) disables it.
+    pub cover_traffic: Option<Duration>,
 }
 
 impl RelayClientConfig {
@@ -74,6 +79,7 @@ impl RelayClientConfig {
             reconnect_min: Duration::from_millis(250),
             reconnect_max: Duration::from_secs(30),
             event_queue_capacity: 256,
+            cover_traffic: None,
         }
     }
 }
@@ -91,6 +97,9 @@ struct Inner {
     endpoint: Endpoint,
     client_config: quinn::ClientConfig,
     link: Mutex<Option<Link>>,
+    /// Admission secrets to try, in order (current key first; older keys remain as
+    /// fallbacks until the relay operator retires them).
+    secrets: Mutex<Vec<Vec<u8>>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<ForwardStatus>>>,
     next_id: AtomicU64,
     events: mpsc::Sender<TransportEvent>,
@@ -143,6 +152,7 @@ impl RelayTransport {
         let endpoint = Endpoint::client(bind)
             .map_err(|e| CoreError::Transport(format!("创建 relay endpoint 失败: {e}")))?;
         let e2e = E2eManager::new(identity.clone(), authorizer.clone(), &config.group_id)?;
+        let initial_secrets = vec![config.secret.clone()];
         let (tx, rx) = mpsc::channel(config.event_queue_capacity);
         let inner = Arc::new(Inner {
             config,
@@ -152,6 +162,7 @@ impl RelayTransport {
             endpoint,
             client_config,
             link: Mutex::new(None),
+            secrets: Mutex::new(initial_secrets),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             events: tx,
@@ -160,6 +171,9 @@ impl RelayTransport {
             cancel: CancellationToken::new(),
         });
         tokio::spawn(supervisor(inner.clone()));
+        if let Some(every) = inner.config.cover_traffic {
+            tokio::spawn(cover_loop(inner.clone(), every));
+        }
         Ok((Self { inner }, rx))
     }
 
@@ -210,6 +224,30 @@ impl RelayTransport {
                     "经 relay 与 {peer} 建立 E2E 会话超时"
                 )));
             }
+        }
+    }
+
+    /// Switch to a new set of admission secrets (group key rotation): `secrets[0]`
+    /// is tried first, the rest are fallbacks while the relay still accepts them.
+    /// The current relay link is closed so the device re-registers at once; this also
+    /// re-keys every end-to-end session (they are re-established with fresh Noise
+    /// handshakes on the new link).
+    pub fn set_admission_secrets(&self, secrets: Vec<Vec<u8>>) -> CoreResult<()> {
+        if secrets.is_empty() || secrets.iter().any(|s| s.is_empty()) {
+            return Err(CoreError::Config(
+                "admission secrets must not be empty".into(),
+            ));
+        }
+        *self.inner.secrets.lock() = secrets;
+        self.rekey_sessions();
+        Ok(())
+    }
+
+    /// Drop every end-to-end session and re-register with the relay, so all relay
+    /// sessions are re-established with fresh handshakes (used after a revocation).
+    pub fn rekey_sessions(&self) {
+        if let Some(link) = self.inner.link.lock().as_ref() {
+            link.conn.close(0u32.into(), b"rekey");
         }
     }
 
@@ -312,6 +350,29 @@ fn jitter(d: Duration) -> Duration {
     d * pct / 100
 }
 
+/// Cover traffic: indistinguishable (to the relay) padded empty frames.
+async fn cover_loop(inner: Arc<Inner>, every: Duration) {
+    let every = every.max(Duration::from_millis(100));
+    loop {
+        let pct: u32 = rand::random::<u32>() % 101 + 50; // 50%..150%
+        tokio::select! {
+            _ = inner.cancel.cancelled() => return,
+            _ = tokio::time::sleep(every * pct / 100) => {}
+        }
+        let Some(out) = inner.out() else { continue };
+        for peer in inner.e2e.established_peers() {
+            if let Some(data) = inner.e2e.seal_cover(&peer) {
+                let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
+                let _ = out.try_send(RelayMessage::Forward {
+                    id,
+                    target: peer,
+                    data,
+                });
+            }
+        }
+    }
+}
+
 async fn supervisor(inner: Arc<Inner>) {
     let mut backoff = inner.config.reconnect_min;
     while !inner.cancel.is_cancelled() {
@@ -335,8 +396,32 @@ async fn supervisor(inner: Arc<Inner>) {
     debug!("relay 监督任务退出");
 }
 
+/// Register with the first admission secret the relay accepts.
 async fn connect(
     inner: &Arc<Inner>,
+) -> CoreResult<(quinn::Connection, quinn::SendStream, quinn::RecvStream)> {
+    let secrets = inner.secrets.lock().clone();
+    let mut last = CoreError::Config("no admission secret".into());
+    for (i, secret) in secrets.iter().enumerate() {
+        match connect_with_secret(inner, secret).await {
+            Ok(v) => {
+                if i > 0 {
+                    warn!(
+                        index = i,
+                        "relay accepted only an older admission key; the relay operator has not installed the current one yet"
+                    );
+                }
+                return Ok(v);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+async fn connect_with_secret(
+    inner: &Arc<Inner>,
+    secret: &[u8],
 ) -> CoreResult<(quinn::Connection, quinn::SendStream, quinn::RecvStream)> {
     let timeout = inner.config.op_timeout;
     let conn = tokio::time::timeout(
@@ -358,7 +443,7 @@ async fn connect(
             .open_bi()
             .await
             .map_err(|e| CoreError::Transport(format!("打开 relay 流失败: {e}")))?;
-        let proof = generate_proof(&inner.identity, &inner.config.secret)?;
+        let proof = generate_proof(&inner.identity, secret)?;
         write_message(&mut send, &RelayMessage::Register(proof)).await?;
         match read_message(&mut recv).await? {
             Some(RelayMessage::RegisterOk) => Ok((send, recv)),

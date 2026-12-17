@@ -1,4 +1,4 @@
-//! Relay 线协议（v2，二进制）。
+//! Relay 线协议（二进制）。
 //!
 //! 客户端与 relay 之间只有**一条**双向 QUIC 流：
 //!
@@ -19,7 +19,7 @@ use tacit_core::{CoreError, CoreResult, PeerId};
 use crate::admission::{AdmissionProof, PROOF_LEN};
 
 /// relay 连接的 ALPN。
-pub const ALPN_RELAY: &[u8] = b"tacit-relay/2";
+pub const ALPN_RELAY: &[u8] = b"tacit-relay/1";
 
 /// 单条 relay 消息（tag + body）上限：足够容纳一个最大帧的 E2E 密文分片。
 pub const MAX_RELAY_MESSAGE: usize = 80 * 1024;
@@ -96,21 +96,43 @@ pub enum RelayMessage {
     /// 注册成功。
     RegisterOk,
     /// 注册失败（随后关闭连接）。
-    RegisterDenied { reason: String },
+    RegisterDenied {
+        /// Why registration was refused.
+        reason: String,
+    },
     /// 请求转发。`id` 由客户端分配，用于匹配 `ForwardResult`。
     Forward {
+        /// Request identifier chosen by the client.
         id: u64,
+        /// Destination device.
         target: PeerId,
+        /// End-to-end encrypted payload.
         data: Vec<u8>,
     },
     /// 转发结果。
-    ForwardResult { id: u64, status: ForwardStatus },
+    ForwardResult {
+        /// Request identifier chosen by the client.
+        id: u64,
+        /// Outcome.
+        status: ForwardStatus,
+    },
     /// 收到其他 peer 经 relay 转发的数据（`from` 由 relay 根据注册身份填写）。
-    Incoming { from: PeerId, data: Vec<u8> },
+    Incoming {
+        /// Sender, as registered at the relay.
+        from: PeerId,
+        /// End-to-end encrypted payload.
+        data: Vec<u8>,
+    },
     /// 同一 relay 上有 peer 上线。
-    PeerOnline { peer_id: PeerId },
+    PeerOnline {
+        /// Device (peer) this refers to.
+        peer_id: PeerId,
+    },
     /// 同一 relay 上有 peer 下线。
-    PeerOffline { peer_id: PeerId },
+    PeerOffline {
+        /// Device (peer) this refers to.
+        peer_id: PeerId,
+    },
     /// 心跳。
     Ping(u64),
     /// 心跳响应。

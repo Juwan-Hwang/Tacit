@@ -25,7 +25,9 @@ const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 /// 快照安装结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallResult {
+    /// Checkpoint identifier.
     pub checkpoint_id: CheckpointId,
+    /// Whether the snapshot was installed.
     pub installed: bool,
 }
 

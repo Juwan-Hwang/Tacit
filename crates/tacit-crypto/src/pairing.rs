@@ -1,4 +1,4 @@
-//! 首次配对：面对面扫码绑定（pairing protocol v2）。
+//! 首次配对：面对面扫码绑定。
 //!
 //! # 协议
 //!
@@ -16,11 +16,7 @@
 //!    用户目视比对一致后点击确认（[`PairingSession::confirm`]）。即便二维码被他人
 //!    偷拍（盐泄露），偷拍者替换任一方公钥都会导致两端 SAS 不一致。
 //!
-//! # 与 v1 的差异（0.2.0）
-//!
-//! - v1 的 SAS 只覆盖二维码内容（发起方公钥 + 盐），**不覆盖响应方公钥**，
-//!   因而无法检测响应方公钥被替换；且只有 4 位（`mod 10000`，有取模偏差）。
-//! - v2 的 SAS 覆盖双方公钥，取 6 位十进制，并用拒绝采样消除取模偏差。
+//! SAS 覆盖双方公钥，取 6 位十进制，并用拒绝采样消除取模偏差。
 //!
 //! 所有比较均为常量时间。
 
@@ -42,9 +38,6 @@ pub const ED25519_PUBKEY_LEN: usize = 32;
 /// 绑定盐长度（字节）。
 pub const BINDING_SALT_LEN: usize = 16;
 
-/// 当前配对协议版本（写入二维码）。
-pub const PAIRING_PROTOCOL_VERSION: u8 = 2;
-
 /// SAS 位数。
 pub const SAS_DIGITS: usize = 6;
 
@@ -61,9 +54,9 @@ pub const MAX_BOOTSTRAP_HINT_LEN: usize = 256;
 /// 配对 payload 最大有效期：5 分钟（300 秒）。
 pub const MAX_PAIRING_AGE_SECS: i64 = 300;
 
-const TRANSCRIPT_DOMAIN: &[u8] = b"tacit-pairing-transcript-v2";
-const SAS_DOMAIN: &[u8] = b"tacit-pairing-sas-v2";
-const PROOF_DOMAIN: &[u8] = b"tacit-pairing-proof-v2";
+const TRANSCRIPT_DOMAIN: &[u8] = b"tacit-pairing-transcript";
+const SAS_DOMAIN: &[u8] = b"tacit-pairing-sas";
+const PROOF_DOMAIN: &[u8] = b"tacit-pairing-proof";
 
 /// 二进制字段的 hex 编解码辅助模块（用于 JSON 序列化）。
 mod hex_bytes {
@@ -81,16 +74,9 @@ mod hex_bytes {
     }
 }
 
-fn default_pairing_version() -> u8 {
-    PAIRING_PROTOCOL_VERSION
-}
-
 /// 配对载荷：编码进二维码的内容。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingPayload {
-    /// 配对协议版本。
-    #[serde(default = "default_pairing_version")]
-    pub version: u8,
     /// 群组标识（同一用户的所有设备共享）。
     pub group_id: String,
     /// 发起方 Ed25519 公钥（32 字节）。
@@ -115,7 +101,6 @@ impl PairingPayload {
         timestamp: i64,
     ) -> CoreResult<Self> {
         let payload = Self {
-            version: PAIRING_PROTOCOL_VERSION,
             group_id,
             initiator_pubkey,
             binding_salt,
@@ -127,12 +112,6 @@ impl PairingPayload {
     }
 
     fn check_fields(&self) -> CoreResult<()> {
-        if self.version != PAIRING_PROTOCOL_VERSION {
-            return Err(CoreError::Crypto(format!(
-                "不支持的配对协议版本 {}（本端为 {PAIRING_PROTOCOL_VERSION}）",
-                self.version
-            )));
-        }
         if self.initiator_pubkey.len() != ED25519_PUBKEY_LEN {
             return Err(CoreError::Crypto(format!(
                 "initiator_pubkey 长度必须为 {ED25519_PUBKEY_LEN} 字节，实际 {}",
@@ -568,9 +547,6 @@ mod tests {
         assert!(PairingPayload::from_qr_json("not json").is_err());
         let short_key = r#"{"group_id":"g","initiator_pubkey":"0102","binding_salt":"0102030405060708090a0b0c0d0e0f10","bootstrap_hints":[],"timestamp":0}"#;
         assert!(PairingPayload::from_qr_json(short_key).is_err());
-        let mut p = test_payload();
-        p.version = 1;
-        assert!(PairingPayload::from_qr_json(&p.to_qr_json().unwrap()).is_err());
         let mut p = test_payload();
         p.bootstrap_hints = vec!["x".repeat(MAX_BOOTSTRAP_HINT_LEN + 1)];
         assert!(PairingPayload::from_qr_json(&p.to_qr_json().unwrap()).is_err());

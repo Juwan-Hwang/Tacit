@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+/// Engine configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TacitConfig {
     /// 本设备 peer_id。

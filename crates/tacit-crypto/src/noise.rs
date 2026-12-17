@@ -1,9 +1,17 @@
-//! Noise 握手（Noise_XX_25519_ChaChaPoly_BLAKE2s）。
+//! Hybrid post-quantum Noise handshake
+//! (`Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` + ML-KEM-768).
 //!
-//! Noise_XX 握手流程（3 次交互）：
-//! 1. initiator -> responder: e (含 replay protection payload)
-//! 2. responder -> initiator: e, ee, s, es
-//! 3. initiator -> responder: s, se
+//! Flow (3 messages):
+//! 1. initiator -> responder: `e` ; payload = replay(24) || identity(96) || ML-KEM ek(1184)
+//! 2. responder -> initiator: `e, ee, s, es` ; payload (encrypted) = identity(96) || ML-KEM ct(1088)
+//! 3. initiator -> responder: `s, se, psk` ; `psk = SHA-256(label || ek || ct || ss)`
+//!
+//! Both sides learn the ML-KEM shared secret `ss` before message 3 and install
+//! it as the Noise `psk3` key, so the transport keys depend on X25519 *and*
+//! ML-KEM-768: recorded traffic stays confidential unless both are broken
+//! (protection against "harvest now, decrypt later"). `ek` and `ct` are hashed
+//! into the Noise transcript, so substituting either makes the handshake fail.
+//! Authentication (static keys, identity binding) remains classical X25519/Ed25519.
 //!
 //! 握手完成后双方获得对方的静态公钥，可验证身份。
 //!
@@ -28,6 +36,7 @@ use rand::RngCore;
 use snow::HandshakeState;
 use tacit_core::{CoreError, CoreResult};
 
+use crate::kem::{self, KemKeypair, MLKEM768_CT_LEN, MLKEM768_EK_LEN};
 use crate::session::Session;
 
 /// 重放保护 payload 长度：8 字节时间戳 + 16 字节随机 nonce = 24 字节。
@@ -50,7 +59,9 @@ const PRUNE_INTERVAL_SECS: u64 = 10;
 /// Noise 角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoiseRole {
+    /// Sends the first handshake message.
     Initiator,
+    /// Answers the first handshake message.
     Responder,
 }
 
@@ -338,14 +349,18 @@ pub struct NoiseHandshake {
     local_identity: ([u8; 32], [u8; 64]),
     /// 对端 Ed25519 公钥 + binding_proof（从握手 payload 中提取）。
     remote_identity: Option<([u8; 32], [u8; 64])>,
+    /// Initiator's ephemeral ML-KEM keypair (dropped once the psk is installed).
+    kem: Option<KemKeypair>,
 }
 
-/// 单条握手消息的长度上限。Noise_XX 三条消息最长约 32+48+48+payload(≈120) 字节，
-/// 1 KiB 足够并给未来扩展留余量；更长的输入直接拒绝，避免对端放大内存。
-pub const MAX_HANDSHAKE_MESSAGE_LEN: usize = 1024;
+/// Upper bound for one handshake message. The largest is message 1
+/// (32 + 24 + 96 + 1184 = 1336 bytes); longer input is rejected outright.
+pub const MAX_HANDSHAKE_MESSAGE_LEN: usize = 2048;
 
-/// Noise_XX 参数。
-const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+/// Noise parameters (the ML-KEM secret is installed as psk at position 3).
+const NOISE_PARAMS: &str = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s";
+const PSK_LOCATION: usize = 3;
+const IDENTITY_LEN: usize = 32 + 64;
 
 impl NoiseHandshake {
     /// 构造 Noise prologue：`protocol_version || group_id`。
@@ -404,6 +419,7 @@ impl NoiseHandshake {
             nonce_cache: Some(nonce_cache),
             local_identity,
             remote_identity: None,
+            kem: Some(KemKeypair::generate()?),
         })
     }
 
@@ -472,6 +488,7 @@ impl NoiseHandshake {
             nonce_cache,
             local_identity,
             remote_identity: None,
+            kem: None,
         })
     }
 
@@ -517,7 +534,24 @@ impl NoiseHandshake {
                         .map_err(|e| CoreError::Crypto(format!("read_message 失败: {e}")))?;
                     // 提取 responder 的身份绑定信息（缺失时立即失败，防止 DoS）
                     self.extract_remote_identity(&buf[..payload_len])?;
-                    // -> s, se
+                    let ct = buf
+                        .get(IDENTITY_LEN..payload_len)
+                        .filter(|c| c.len() == MLKEM768_CT_LEN)
+                        .ok_or_else(|| {
+                            CoreError::Crypto(
+                                "handshake message 2 lacks the ML-KEM ciphertext".into(),
+                            )
+                        })?;
+                    let kp = self
+                        .kem
+                        .take()
+                        .ok_or_else(|| CoreError::Crypto("ML-KEM keypair missing".into()))?;
+                    let ss = kp.decapsulate(ct)?;
+                    let psk = kem::derive_noise_psk(kp.public_bytes(), ct, &ss);
+                    self.state
+                        .set_psk(PSK_LOCATION, &psk[..])
+                        .map_err(|e| CoreError::Crypto(format!("set_psk failed: {e}")))?;
+                    // -> s, se, psk
                     let len = self
                         .state
                         .write_message(&[], &mut buf)
@@ -550,8 +584,24 @@ impl NoiseHandshake {
                         tracing::debug!("握手重放保护验证通过");
                     }
 
-                    // -> e, ee, s, es (含 responder 身份绑定)
-                    let resp_payload = self.build_responder_payload();
+                    // Hybrid PQ: encapsulate to the initiator's ML-KEM key.
+                    let ek = payload
+                        .get(replay_len + IDENTITY_LEN..)
+                        .filter(|e| e.len() == MLKEM768_EK_LEN)
+                        .ok_or_else(|| {
+                            CoreError::Crypto(
+                                "handshake message 1 lacks the ML-KEM public key".into(),
+                            )
+                        })?;
+                    let (ct, ss) = kem::encapsulate(ek)?;
+                    let psk = kem::derive_noise_psk(ek, &ct, &ss);
+                    self.state
+                        .set_psk(PSK_LOCATION, &psk[..])
+                        .map_err(|e| CoreError::Crypto(format!("set_psk failed: {e}")))?;
+
+                    // -> e, ee, s, es (identity binding || ML-KEM ciphertext)
+                    let mut resp_payload = self.build_responder_payload();
+                    resp_payload.extend_from_slice(&ct);
                     let len = self
                         .state
                         .write_message(&resp_payload, &mut buf)
@@ -585,6 +635,9 @@ impl NoiseHandshake {
         let (pubkey, proof) = &self.local_identity;
         payload.extend_from_slice(pubkey);
         payload.extend_from_slice(proof);
+        if let Some(kp) = &self.kem {
+            payload.extend_from_slice(kp.public_bytes());
+        }
         payload
     }
 
@@ -602,7 +655,6 @@ impl NoiseHandshake {
     /// 缺失身份绑定证明时立即返回错误，防止攻击者在不发送身份信息的情况下
     /// 强制对端完成昂贵的密码学操作（DoS 减缓）。
     fn extract_remote_identity(&mut self, payload: &[u8]) -> CoreResult<()> {
-        const IDENTITY_LEN: usize = 32 + 64;
         if payload.len() < IDENTITY_LEN {
             return Err(CoreError::Crypto(
                 "握手 payload 缺少对端身份绑定信息（pubkey + proof）".into(),
@@ -623,7 +675,6 @@ impl NoiseHandshake {
     /// 成功时返回 replay payload 的长度。
     fn extract_replay_and_remote_identity(&mut self, payload: &[u8]) -> CoreResult<usize> {
         const REPLAY_LEN: usize = REPLAY_PAYLOAD_LEN;
-        const IDENTITY_LEN: usize = 32 + 64;
         if payload.len() < REPLAY_LEN + IDENTITY_LEN {
             return Err(CoreError::Crypto(
                 "握手 payload 缺少对端身份绑定信息（pubkey + proof）".into(),
@@ -858,11 +909,79 @@ mod tests {
         .unwrap();
 
         let msg1 = init.step(None).unwrap();
-        // step 2: responder 读取 e（成功），发送加密的 e,ee,s,es（用错误 prologue 派生的密钥）
-        let msg2 = resp.step(Some(&msg1)).unwrap();
-        // step 3: initiator 尝试解密——prologue 不匹配导致解密失败
-        let result = init.step(Some(&msg2));
-        assert!(result.is_err(), "不同 prologue 应导致握手在解密阶段失败");
+        // With the psk modifier the message-1 payload is already AEAD-protected under a
+        // key that depends on h (which includes the prologue), so the responder rejects
+        // message 1 itself.
+        assert!(
+            resp.step(Some(&msg1)).is_err(),
+            "不同 prologue 应导致握手失败"
+        );
+    }
+
+    fn pq_pair() -> (NoiseHandshake, NoiseHandshake) {
+        let id1 = DeviceIdentity::generate().unwrap();
+        let id2 = DeviceIdentity::generate().unwrap();
+        let cache = make_nonce_cache();
+        let init = NoiseHandshake::initiator(
+            id1.static_keypair().private.as_slice(),
+            b"g",
+            cache.clone(),
+            (id1.public_key(), *id1.binding_proof()),
+        )
+        .unwrap();
+        let resp = NoiseHandshake::responder(
+            id2.static_keypair().private.as_slice(),
+            b"g",
+            cache,
+            (id2.public_key(), *id2.binding_proof()),
+        )
+        .unwrap();
+        (init, resp)
+    }
+
+    #[test]
+    fn handshake_carries_ml_kem_material() {
+        let (mut init, mut resp) = pq_pair();
+        let m1 = init.step(None).unwrap();
+        assert!(m1.len() >= 32 + REPLAY_PAYLOAD_LEN + IDENTITY_LEN + MLKEM768_EK_LEN);
+        let m2 = resp.step(Some(&m1)).unwrap();
+        assert!(m2.len() >= 32 + 48 + IDENTITY_LEN + MLKEM768_CT_LEN);
+        let m3 = init.step(Some(&m2)).unwrap();
+        resp.step(Some(&m3)).unwrap();
+        let a = init.into_stateless_transport().unwrap();
+        let b = resp.into_stateless_transport().unwrap();
+        assert_eq!(a.handshake_hash, b.handshake_hash);
+        let ct = a.transport.encrypt(1, b"pq").unwrap();
+        assert_eq!(b.transport.decrypt(1, &ct).unwrap(), b"pq");
+    }
+
+    #[test]
+    fn tampered_kem_public_key_or_ciphertext_fails() {
+        // ek sits at the end of message 1, ct at the end of message 2 (before the tag).
+        let (mut init, mut resp) = pq_pair();
+        let mut m1 = init.step(None).unwrap();
+        let n = m1.len();
+        m1[n - 16 - 100] ^= 0x01;
+        assert!(resp.step(Some(&m1)).is_err());
+
+        let (mut init, mut resp) = pq_pair();
+        let m1 = init.step(None).unwrap();
+        let mut m2 = resp.step(Some(&m1)).unwrap();
+        let n = m2.len();
+        m2[n - 16 - 100] ^= 0x01;
+        assert!(init.step(Some(&m2)).is_err());
+    }
+
+    #[test]
+    fn psk_mismatch_fails_final_message() {
+        // If the two sides ended up with different ML-KEM secrets the third message
+        // (the first one keyed by the psk) must not authenticate.
+        let (mut init, mut resp) = pq_pair();
+        let m1 = init.step(None).unwrap();
+        let m2 = resp.step(Some(&m1)).unwrap();
+        let m3 = init.step(Some(&m2)).unwrap();
+        resp.state.set_psk(PSK_LOCATION, &[7u8; 32]).unwrap();
+        assert!(resp.step(Some(&m3)).is_err());
     }
 
     #[test]

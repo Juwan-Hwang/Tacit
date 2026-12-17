@@ -1,4 +1,4 @@
-//! Benchmarks for the 0.3 sync and storage paths (informational; not a CI gate).
+//! Benchmarks for the sync and storage paths (informational; not a CI gate).
 //!
 //! - `sync/catch_up`: bringing a peer up to date after the last N of M edits, as a
 //!   version-vector delta (delta-on-reconnect) vs. a full snapshot, export + import.
@@ -194,7 +194,7 @@ fn bench_revocation(c: &mut Criterion) {
             .map(|i| RevocationEdge {
                 signer: PeerId::new(format!("p{}", i % 64)),
                 target: PeerId::new(format!("p{}", (i * 7 + 3) % 64)),
-                issued_at_ms: (i as u64 * 7919) % 10_007,
+                lamport: (i as u64 * 7919) % 10_007,
             })
             .collect();
         let me = PeerId::new("me");

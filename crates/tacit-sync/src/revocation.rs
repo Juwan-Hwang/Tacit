@@ -1,4 +1,4 @@
-//! Revocation rules (0.3).
+//! Revocation rules.
 //!
 //! Every device keeps the set of [`SignedRevocation`] records it has verified and
 //! gossips them to its trusted peers. Which of them take effect is a **pure function
@@ -6,8 +6,17 @@
 //! hold the same records reach the same decision whatever order the records arrived
 //! in. The rules:
 //!
-//! 1. **Trust-start floor.** A record revoking `T` that was issued before this device
-//!    (re)started trusting `T` is void. Re-pairing a revoked device therefore
+//! All "before/after" comparisons use **Lamport timestamps**, never wall clocks.
+//! Every device keeps a persistent Lamport clock for trust events: issuing a record
+//! or (re)starting to trust a peer ticks it, and verifying a received record merges
+//! the record's timestamp into it (`clock = max(clock, ts)`). So if a device had
+//! already seen a record when the user re-paired its target, the record's timestamp
+//! is strictly below the new trust-start floor, whatever the devices' clocks say.
+//! Concurrent events (the re-pairing device had not yet seen the record) are ordered
+//! arbitrarily but deterministically by their numbers.
+//!
+//! 1. **Trust-start floor.** A record revoking `T` whose timestamp is below this
+//!    device's trust-start floor for `T` is void. Re-pairing a revoked device therefore
 //!    restores it, while records issued after the re-pairing still apply.
 //! 2. **A revoked device cannot revoke.** A record signed by `S` at time `t` is void
 //!    if `S` was itself revoked by an effective record issued strictly before `t`...
@@ -20,10 +29,9 @@
 //!    asked to stop syncing with that device); rule 1 still voids them after a
 //!    re-pairing.
 //!
-//! Issue times are chosen by the signer. A device whose key is stolen can backdate a
-//! record, but only to a time at which it was still trusted (rule 2 compares against
-//! the earliest effective revocation of the signer) and never to before the target
-//! was (re-)paired (rule 1).
+//! Timestamps are chosen by the signer. A device whose key is stolen can pick a low
+//! timestamp, but rule 2 still voids it once it is below the earliest effective
+//! revocation of the signer, and rule 1 voids it below the target's trust-start floor.
 //!
 //! [`SignedRevocation`]: tacit_transport::SignedRevocation
 
@@ -34,9 +42,12 @@ use tacit_core::PeerId;
 /// The parts of a revocation record the rules look at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevocationEdge {
+    /// Device that signed the revocation.
     pub signer: PeerId,
+    /// Device the item is addressed to / that is revoked.
     pub target: PeerId,
-    pub issued_at_ms: u64,
+    /// Lamport timestamp of the record.
+    pub lamport: u64,
 }
 
 /// Which `edges` are effective, in input order.
@@ -51,7 +62,7 @@ pub fn effective_edges(
     // Evaluate in ascending issue time: an edge only depends on edges issued strictly
     // earlier, so every dependency is decided before it is needed.
     let mut order: Vec<usize> = (0..edges.len()).collect();
-    order.sort_by_key(|&i| edges[i].issued_at_ms);
+    order.sort_by_key(|&i| edges[i].lamport);
     let mut effective = vec![false; edges.len()];
     // signer -> issue times of the effective revocations of that signer, with
     // the revoking device (for the mutual exception).
@@ -59,21 +70,20 @@ pub fn effective_edges(
     let mut idx = 0;
     while idx < order.len() {
         // Edges with the same timestamp do not depend on each other.
-        let t = edges[order[idx]].issued_at_ms;
+        let t = edges[order[idx]].lamport;
         let mut end = idx;
-        while end < order.len() && edges[order[end]].issued_at_ms == t {
+        while end < order.len() && edges[order[end]].lamport == t {
             end += 1;
         }
         let mut decided = Vec::new();
         for &i in &order[idx..end] {
             let e = &edges[i];
-            if e.issued_at_ms < trust_start(&e.target) {
+            if e.lamport < trust_start(&e.target) {
                 continue; // rule 1
             }
-            let signer_revoked_before = revoked_at.get(&e.signer).is_some_and(|v| {
-                v.iter()
-                    .any(|(at, by)| *at < e.issued_at_ms && *by != &e.target)
-            });
+            let signer_revoked_before = revoked_at
+                .get(&e.signer)
+                .is_some_and(|v| v.iter().any(|(at, by)| *at < e.lamport && *by != &e.target));
             if e.signer == *local || !signer_revoked_before {
                 decided.push(i);
             }
@@ -84,7 +94,7 @@ pub fn effective_edges(
             revoked_at
                 .entry(&e.target)
                 .or_default()
-                .push((e.issued_at_ms, &e.signer));
+                .push((e.lamport, &e.signer));
         }
         idx = end;
     }
@@ -102,7 +112,7 @@ mod tests {
         RevocationEdge {
             signer: p(s),
             target: p(t),
-            issued_at_ms: at,
+            lamport: at,
         }
     }
     fn revoked(edges: &[RevocationEdge], floor: &[(&str, u64)], local: &str) -> Vec<String> {

@@ -72,8 +72,8 @@ impl Store {
         Self::init_connection(conn)
     }
 
-    /// PRAGMAs, schema and migrations on a freshly opened (and, for SQLCipher,
-    /// already keyed) connection.
+    /// PRAGMAs, schema-version check and schema on a freshly opened (and, for
+    /// SQLCipher, already keyed) connection.
     pub(crate) fn init_connection(conn: Connection) -> CoreResult<Self> {
         // 开启 WAL 与外键约束，提升并发与数据完整性。
         // busy_timeout=5000 避免多进程访问时立即报 locked。
@@ -81,9 +81,10 @@ impl Store {
             "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
         )
         .map_err(|e| tacit_core::CoreError::Store(format!("设置 PRAGMA 失败: {e}")))?;
+        check_schema_version(&conn)?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| tacit_core::CoreError::Store(format!("建表失败: {e}")))?;
-        run_migrations(&conn)?;
+        set_schema_version(&conn)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 conn: Mutex::new(conn),
@@ -96,19 +97,7 @@ impl Store {
     pub fn open_memory() -> CoreResult<Self> {
         let conn = Connection::open_in_memory()
             .map_err(|e| tacit_core::CoreError::Store(format!("打开内存数据库失败: {e}")))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
-        )
-        .map_err(|e| tacit_core::CoreError::Store(format!("设置 PRAGMA 失败: {e}")))?;
-        conn.execute_batch(SCHEMA)
-            .map_err(|e| tacit_core::CoreError::Store(format!("建表失败: {e}")))?;
-        run_migrations(&conn)?;
-        Ok(Self {
-            inner: Arc::new(Inner {
-                conn: Mutex::new(conn),
-                owner: AtomicUsize::new(0),
-            }),
-        })
+        Self::init_connection(conn)
     }
 
     /// 获取连接锁。所有 DAO 操作通过此方法获取连接。
@@ -144,8 +133,7 @@ impl Store {
         F: FnOnce(&Connection) -> CoreResult<T>,
     {
         // 死锁检测：parking_lot::Mutex 不可重入。只有**当前线程**已持锁时才报错；
-        // 其他线程持锁时正常阻塞等待。（0.1.x 使用 try_lock，导致多线程并发写入时
-        // 事务会随机以“锁已被占用”失败。）
+        // 其他线程持锁时正常阻塞等待（不能用 try_lock，否则并发写入时事务会随机失败）。
         if self.inner.owner.load(Ordering::Acquire) == thread_marker() {
             return Err(CoreError::Store(
                 "transaction() 在同一线程重入：当前线程已持有 conn() 锁（会死锁）。请改用 transaction_with_conn()".into(),
@@ -349,6 +337,7 @@ pub struct TxnExecutor {
 }
 
 impl TxnExecutor {
+    /// Creates a new `TxnExecutor`.
     pub fn new(store: Store) -> Self {
         Self { store }
     }
@@ -377,81 +366,37 @@ impl TxnExecutor {
     }
 }
 
-/// 执行增量迁移：为已有数据库补充新增列。
-///
-/// SQLite 的 `CREATE TABLE IF NOT EXISTS` 不会为已存在的表添加新列，
-/// 因此需要通过 `ALTER TABLE ... ADD COLUMN` 补充。
-/// 使用 `PRAGMA table_info` 检测列是否已存在，避免重复添加报错。
-fn run_migrations(conn: &Connection) -> CoreResult<()> {
-    // 迁移 1：acks 表添加 version_override 列
-    let has_version_override: bool = conn
-        .prepare("PRAGMA table_info(acks)")
-        .map_err(|e| CoreError::Store(format!("PRAGMA table_info 失败: {e}")))?
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|e| CoreError::Store(format!("查询 table_info 失败: {e}")))?
-        .filter_map(|r| r.ok())
-        .any(|name| name == "version_override");
+/// On-disk schema version (`PRAGMA user_version`). There are no migrations: a
+/// database written with a different schema is refused instead of being
+/// misread.
+pub const SCHEMA_VERSION: i64 = 1;
 
-    if !has_version_override {
-        conn.execute_batch("ALTER TABLE acks ADD COLUMN version_override INTEGER")
-            .map_err(|e| CoreError::Store(format!("迁移 acks.version_override 失败: {e}")))?;
-        tracing::info!("迁移完成：acks 表新增 version_override 列");
+fn check_schema_version(conn: &Connection) -> CoreResult<()> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| CoreError::Store(format!("读取 user_version 失败: {e}")))?;
+    if version == SCHEMA_VERSION {
+        return Ok(());
     }
-
-    // 迁移 2：peers 表添加 rotation_seq 列
-    let has_rotation_seq: bool = conn
-        .prepare("PRAGMA table_info(peers)")
-        .map_err(|e| CoreError::Store(format!("PRAGMA table_info 失败: {e}")))?
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|e| CoreError::Store(format!("查询 table_info 失败: {e}")))?
-        .filter_map(|r| r.ok())
-        .any(|name| name == "rotation_seq");
-
-    if !has_rotation_seq {
-        conn.execute_batch("ALTER TABLE peers ADD COLUMN rotation_seq INTEGER NOT NULL DEFAULT 0")
-            .map_err(|e| CoreError::Store(format!("迁移 peers.rotation_seq 失败: {e}")))?;
-        tracing::info!("迁移完成：peers 表新增 rotation_seq 列");
-    }
-
-    // 迁移 3（0.2.0）：device_identity 私钥列改为可空并新增 verifying_key / secret_ref，
-    // 以便私钥迁出到平台安全存储。SQLite 不支持 ALTER COLUMN，需要重建表。
-    let identity_cols: Vec<(String, bool)> = conn
-        .prepare("PRAGMA table_info(device_identity)")
-        .map_err(|e| CoreError::Store(format!("PRAGMA table_info 失败: {e}")))?
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)? != 0))
-        })
-        .map_err(|e| CoreError::Store(format!("查询 table_info 失败: {e}")))?
-        .filter_map(|r| r.ok())
-        .collect();
-    let has_secret_ref = identity_cols.iter().any(|(n, _)| n == "secret_ref");
-    if !has_secret_ref {
-        conn.execute_batch(
-            "BEGIN;
-             CREATE TABLE device_identity_v2 (
-                 id              TEXT PRIMARY KEY DEFAULT 'default',
-                 verifying_key   BLOB,
-                 signing_key     BLOB,
-                 static_private  BLOB,
-                 secret_ref      TEXT,
-                 static_public   BLOB NOT NULL,
-                 binding_proof   BLOB NOT NULL,
-                 created_at      INTEGER NOT NULL
-             );
-             INSERT INTO device_identity_v2 (id, signing_key, static_private, static_public, binding_proof, created_at)
-                 SELECT id, signing_key, static_private, static_public, binding_proof, created_at FROM device_identity;
-             DROP TABLE device_identity;
-             ALTER TABLE device_identity_v2 RENAME TO device_identity;
-             COMMIT;",
+    let tables: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+            [],
+            |r| r.get(0),
         )
-        .map_err(|e| {
-            let _ = conn.execute_batch("ROLLBACK;");
-            CoreError::Store(format!("迁移 device_identity 失败: {e}"))
-        })?;
-        tracing::info!("迁移完成：device_identity 表支持安全存储形态");
+        .map_err(|e| CoreError::Store(format!("读取 sqlite_master 失败: {e}")))?;
+    if version == 0 && tables == 0 {
+        return Ok(()); // fresh database
     }
+    Err(CoreError::Store(format!(
+        "database schema version {version} is not supported (expected {SCHEMA_VERSION}); \
+         this build has no migrations — start from a fresh database"
+    )))
+}
 
-    Ok(())
+fn set_schema_version(conn: &Connection) -> CoreResult<()> {
+    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+        .map_err(|e| CoreError::Store(format!("写入 user_version 失败: {e}")))
 }
 
 /// 建表 SQL。对应蓝图 7.1 推荐表结构。
@@ -493,21 +438,39 @@ CREATE TABLE IF NOT EXISTS checkpoint_log (
     PRIMARY KEY (doc_id, checkpoint_id)
 );
 
--- 0.3: signed device revocations (gossiped). One row per (signer, target); the
--- newest record wins. `record` is the JSON-encoded SignedRevocation.
+-- Signed device revocations (gossiped). One row per (signer, target); the record
+-- with the highest Lamport timestamp wins. `record` is the JSON-encoded SignedRevocation.
 CREATE TABLE IF NOT EXISTS revocations (
     signer        TEXT NOT NULL,
     target        TEXT NOT NULL,
-    issued_at_ms  INTEGER NOT NULL,
+    lamport       INTEGER NOT NULL,
     record        TEXT NOT NULL,
     PRIMARY KEY (signer, target)
 );
 
--- 0.3: when this device (re)started trusting a peer (ms since epoch). Revocations
--- of the peer issued before this time are void (they predate the re-pairing).
+-- Local Lamport time at which this device (re)started trusting a peer. Revocations
+-- of the peer whose Lamport timestamp is lower are void (they causally precede
+-- the re-pairing). No wall clock is involved.
 CREATE TABLE IF NOT EXISTS peer_trust_start (
-    peer_id           TEXT PRIMARY KEY,
-    trusted_since_ms  INTEGER NOT NULL
+    peer_id                TEXT PRIMARY KEY,
+    trusted_since_lamport  INTEGER NOT NULL
+);
+
+-- Current group key (single row) and the one it replaced (kept as a relay
+-- admission fallback until the relay operator installs the new one).
+CREATE TABLE IF NOT EXISTS group_key (
+    id        INTEGER PRIMARY KEY CHECK (id = 0),
+    epoch     INTEGER NOT NULL,
+    key       BLOB NOT NULL,
+    prev_key  BLOB,
+    -- JSON array of peer ids that must never receive this key (revoked devices).
+    excluded  TEXT NOT NULL DEFAULT '[]'
+);
+
+-- This device's Lamport clock for trust events (single row).
+CREATE TABLE IF NOT EXISTS lamport_clock (
+    id      INTEGER PRIMARY KEY CHECK (id = 0),
+    value   INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS peers (
@@ -566,7 +529,7 @@ CREATE INDEX IF NOT EXISTS idx_sync_log_ack ON sync_log(acknowledged_at);
 -- 引用名（secret_ref）。只有显式选择不安全模式时私钥列才非空。
 CREATE TABLE IF NOT EXISTS device_identity (
     id              TEXT PRIMARY KEY DEFAULT 'default',
-    verifying_key   BLOB,
+    verifying_key   BLOB NOT NULL,
     signing_key     BLOB,
     static_private  BLOB,
     secret_ref      TEXT,
@@ -764,7 +727,7 @@ mod tests {
 
     #[test]
     fn transaction_waits_for_other_threads_instead_of_failing() {
-        // 回归：0.1.x 用 try_lock，其他线程持锁时 transaction() 会直接失败。
+        // 其他线程持锁时 transaction() 必须等待而不是失败。
         let store = Store::open_memory().unwrap();
         let holder = store.clone();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
@@ -1011,7 +974,7 @@ mod tests {
 
     fn plaintext_identity_rec(seed: u8) -> dao::DeviceIdentityRecord {
         dao::DeviceIdentityRecord {
-            verifying_key: None,
+            verifying_key: [0x02; 32],
             plaintext: Some(dao::PlaintextIdentityKeys {
                 signing_key: zeroize::Zeroizing::new([seed; 32]),
                 static_private: zeroize::Zeroizing::new([seed.wrapping_add(1); 32]),
@@ -1066,57 +1029,6 @@ mod tests {
         let mut neither = plaintext_identity_rec(1);
         neither.plaintext = None;
         assert!(dao::save_device_identity(&conn, &neither).is_err());
-    }
-
-    #[test]
-    fn dao_device_identity_scrub_removes_private_keys() {
-        let store = Store::open_memory().unwrap();
-        let conn = store.conn();
-        dao::save_device_identity(&conn, &plaintext_identity_rec(7)).unwrap();
-        dao::scrub_plaintext_identity(&conn, "tacit/device-identity/abc", &[9u8; 32]).unwrap();
-        let loaded = dao::load_device_identity(&conn).unwrap().unwrap();
-        assert!(loaded.plaintext.is_none());
-        assert_eq!(
-            loaded.secret_ref.as_deref(),
-            Some("tacit/device-identity/abc")
-        );
-        assert_eq!(loaded.verifying_key, Some([9u8; 32]));
-        let raw: Option<Vec<u8>> = conn
-            .query_row("SELECT signing_key FROM device_identity", [], |r| r.get(0))
-            .unwrap();
-        assert!(raw.is_none(), "私钥列必须被置空");
-        // 第二次 scrub 没有明文行可迁移，必须报错而不是静默成功
-        assert!(dao::scrub_plaintext_identity(&conn, "x", &[0u8; 32]).is_err());
-    }
-
-    #[test]
-    fn legacy_device_identity_table_is_migrated() {
-        // 0.1.x 的表结构：私钥列 NOT NULL，没有 secret_ref。
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.db");
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE device_identity (
-                    id TEXT PRIMARY KEY DEFAULT 'default',
-                    signing_key BLOB NOT NULL,
-                    static_private BLOB NOT NULL,
-                    static_public BLOB NOT NULL,
-                    binding_proof BLOB NOT NULL,
-                    created_at INTEGER NOT NULL);
-                 INSERT INTO device_identity VALUES ('default', zeroblob(32), zeroblob(32), zeroblob(32), zeroblob(64), 5);",
-            )
-            .unwrap();
-        }
-        let store = Store::open(path.to_str().unwrap()).unwrap();
-        let conn = store.conn();
-        let rec = dao::load_device_identity(&conn).unwrap().unwrap();
-        assert!(
-            rec.plaintext.is_some(),
-            "旧数据必须原样保留，等待迁移到安全存储"
-        );
-        assert!(rec.secret_ref.is_none());
-        dao::scrub_plaintext_identity(&conn, "r", &[1u8; 32]).unwrap();
     }
 
     #[test]

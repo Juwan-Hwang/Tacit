@@ -62,6 +62,7 @@ impl MetaDoc {
         })
     }
 
+    /// Document this MetaDoc belongs to.
     pub fn doc_id(&self) -> &DocId {
         &self.doc_id
     }

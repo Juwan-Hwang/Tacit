@@ -209,7 +209,7 @@ mod tests {
         // 验证 logical 不再被截断为 16 位（旧 bug：65536+ 会丢失）
         let hlc = Hlc {
             physical_ms: 123456,
-            logical: 100_000, // > 65535，旧实现会截断
+            logical: 100_000, // > 65535，不得截断
         };
         let compact = hlc.to_compact();
         let restored = Hlc::from_compact(compact);

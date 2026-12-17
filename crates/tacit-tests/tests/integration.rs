@@ -365,7 +365,7 @@ fn dependency_wait_and_retry() {
         )
         .unwrap();
 
-    // 请求同步：0.3 起先交换版本向量摘要（delta-on-reconnect），数据由对端按摘要推送
+    // 请求同步：先交换版本向量摘要（delta-on-reconnect），数据由对端按摘要推送
     engine
         .request_sync(pid(2), SyncReason::UserForeground)
         .unwrap();

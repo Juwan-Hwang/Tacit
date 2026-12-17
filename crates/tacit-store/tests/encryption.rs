@@ -68,45 +68,17 @@ fn encrypted_database_roundtrip_and_wrong_key() {
 }
 
 #[test]
-fn plaintext_database_is_migrated_in_place() {
+fn plaintext_and_encrypted_databases_do_not_open_each_other() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("plain.db");
     let p = path.to_str().unwrap();
     {
         let s = Store::open(p).unwrap();
         dao::upsert_doc(&s.conn(), &doc(MARKER)).unwrap();
-        for i in 0..50 {
-            dao::upsert_doc(&s.conn(), &doc(&format!("doc-{i}"))).unwrap();
-        }
     }
     assert!(is_plaintext_sqlite(&path).unwrap());
-    assert!(
-        file_contains(&path, MARKER),
-        "precondition: plaintext on disk"
-    );
-    // A stale temporary file from an interrupted earlier attempt is discarded.
-    let tmp = format!("{p}.tacit-encrypting");
-    std::fs::write(&tmp, b"garbage").unwrap();
-
-    let key = [42u8; 32];
-    let s = Store::open_encrypted(p, &key).unwrap();
-    assert!(has_marker(&s));
-    assert_eq!(dao::list_docs(&s.conn()).unwrap().len(), 51);
-    drop(s);
-    assert!(!is_plaintext_sqlite(&path).unwrap());
-    assert!(!file_contains(&path, MARKER));
-    assert!(!std::path::Path::new(&tmp).exists());
-    // Reopen: no second migration, same data; plain open fails.
-    let s = Store::open_encrypted(p, &key).unwrap();
-    assert!(has_marker(&s));
-    assert!(Store::open(p).is_err());
-}
-
-#[test]
-fn explicit_migration_refuses_non_plaintext() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("x.db");
-    let p = path.to_str().unwrap();
-    drop(Store::open_encrypted(p, &[1u8; 32]).unwrap());
-    assert!(encryption::encrypt_plaintext_database(p, &[1u8; 32]).is_err());
+    assert!(Store::open_encrypted(p, &[42u8; 32]).is_err());
+    // The refused database is left untouched.
+    assert!(is_plaintext_sqlite(&path).unwrap());
+    assert!(has_marker(&Store::open(p).unwrap()));
 }

@@ -309,6 +309,17 @@ impl QuicTransport {
         }
     }
 
+    /// Force a TLS 1-RTT key update on every open connection (used after a
+    /// revocation as defence in depth: the new traffic keys are derived forward
+    /// from the current ones, so the old ones are discarded).
+    pub fn rekey_all(&self) -> usize {
+        let conns = self.inner.conns.lock();
+        for entry in conns.values() {
+            entry.conn.force_key_update();
+        }
+        conns.len()
+    }
+
     /// 关闭全部连接（网络切换时使用），保留地址以便重连。
     pub fn close_all(&self) {
         for entry in self.inner.conns.lock().values() {

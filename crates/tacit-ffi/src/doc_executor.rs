@@ -130,6 +130,7 @@ impl Default for DocExecutorRegistry {
 }
 
 impl DocExecutorRegistry {
+    /// Creates a new `DocExecutorRegistry`.
     pub fn new() -> Self {
         Self {
             actors: Mutex::new(HashMap::new()),

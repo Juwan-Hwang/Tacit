@@ -116,11 +116,7 @@ async fn paired_devices_connect_and_exchange_frames_both_ways() {
         TransportEvent::Data { peer_id, frame } => {
             assert_eq!(peer_id, a.id.peer_id());
             assert_eq!(frame.actor_id, a.id.peer_id(), "actor_id 必须来自认证身份");
-            assert_eq!(
-                frame.doc_id,
-                DocId::new("doc-1"),
-                "doc_id 必须原样还原（v2 帧）"
-            );
+            assert_eq!(frame.doc_id, DocId::new("doc-1"), "doc_id 必须原样还原");
             assert_eq!(&frame.payload[..], b"hello");
         }
         other => panic!("意外事件 {other:?}"),

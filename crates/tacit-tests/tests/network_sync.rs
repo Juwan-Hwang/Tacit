@@ -328,21 +328,31 @@ fn engine_without_identity_cannot_start_network() {
 
 const RELAY_SECRET: &[u8] = b"network-sync-relay-secret";
 
-/// 在独立线程的 runtime 上运行 relay 服务端，返回 (endpoint 信息, runtime 守卫)。
 fn start_relay() -> (RelayEndpoint, tokio::runtime::Runtime) {
+    let (e, rt, _server) = start_relay_server();
+    (e, rt)
+}
+
+/// 在独立线程的 runtime 上运行 relay 服务端，返回 (endpoint 信息, runtime 守卫, server)。
+fn start_relay_server() -> (
+    RelayEndpoint,
+    tokio::runtime::Runtime,
+    Arc<tacit_transport_relay::RelayServer>,
+) {
     use tacit_transport_relay::{RelayServer, RelayServerConfig};
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .unwrap();
-    let (cert, addr) = rt.block_on(async {
+    let (cert, addr, server) = rt.block_on(async {
         let cfg = RelayServerConfig::new("127.0.0.1:0".parse().unwrap(), RELAY_SECRET.to_vec());
         let server = Arc::new(RelayServer::bind_ephemeral(cfg).unwrap());
         let cert = server.certificate();
         let addr = server.local_addr().unwrap();
-        tokio::spawn(async move { server.run().await });
-        (cert, addr)
+        let s = server.clone();
+        tokio::spawn(async move { s.run().await });
+        (cert, addr, server)
     });
     (
         RelayEndpoint {
@@ -351,6 +361,7 @@ fn start_relay() -> (RelayEndpoint, tokio::runtime::Runtime) {
             secret: RELAY_SECRET.to_vec(),
         },
         rt,
+        server,
     )
 }
 
@@ -393,6 +404,66 @@ fn devices_without_direct_path_sync_via_relay() {
     });
     a.stop_network().unwrap();
     b.stop_network().unwrap();
+}
+
+fn relay_connected(e: &TacitEngine) -> bool {
+    e.network_status()
+        .unwrap()
+        .is_some_and(|s| s.relay_connected)
+}
+
+/// Revocation over the relay: the revoking device rotates the group key, the other
+/// device receives it end to end, the operator installs the derived admission secret
+/// and retires the old one, and the revoked device is evicted from the relay for
+/// good while the remaining devices keep syncing through it.
+#[test]
+fn revoked_device_is_excluded_from_the_relay_after_key_rotation() {
+    let (relay, _rt, server) = start_relay_server();
+    let a = mem_engine();
+    let b = mem_engine();
+    let x = mem_engine();
+    pair(&a, &b);
+    pair(&a, &x);
+    pair(&b, &x);
+    for e in [&a, &b, &x] {
+        start_with_relay(e, &relay);
+    }
+    wait_connected(&a, &b);
+    wait_connected(&a, &x);
+    wait_connected(&b, &x);
+    assert_eq!(server.online_count(), 3);
+
+    a.revoke_device(x.peer_id()).unwrap();
+    wait_until("B revokes X", || !trusts(&b, &x));
+    wait_until("B receives the rotated group key", || {
+        b.group_key_epoch().unwrap() == 1
+            && b.relay_admission_secret().unwrap() == a.relay_admission_secret().unwrap()
+    });
+    assert_eq!(x.group_key_epoch().unwrap(), 0);
+
+    // The operator installs the new admission secret and retires the old one.
+    let new_secret = a.relay_admission_secret().unwrap().unwrap();
+    server.set_admission_secrets(vec![new_secret]).unwrap();
+    wait_until("X is evicted from the relay", || !relay_connected(&x));
+    wait_until("A and B re-register with the new secret", || {
+        relay_connected(&a) && relay_connected(&b)
+    });
+    wait_connected(&a, &b);
+
+    a.create_document("r".into(), "note".into()).unwrap();
+    a.create_block("r".into(), "t".into(), "text".into())
+        .unwrap();
+    a.apply_user_edit("r".into(), "t".into(), b"after rotation".to_vec())
+        .unwrap();
+    wait_until("B still syncs through the relay", || {
+        text(&b, "r", "t").as_deref() == Some("after rotation")
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!relay_connected(&x), "X must not get back onto the relay");
+    assert!(x.open_document("r".into()).is_err());
+    for e in [&a, &b, &x] {
+        e.stop_network().unwrap();
+    }
 }
 
 /// 未配对设备即使注册到同一 relay（持有 relay 密钥）也拿不到任何数据。
@@ -644,6 +715,18 @@ fn signed_revocation_propagates_across_hops_and_to_late_devices() {
     wait_connected(c, d);
     wait_until("late device D revokes X", || !trusts(d, x));
     assert!(trusts(d, a) && trusts(d, c));
+
+    // Forward exclusion: A rotated the group key; every remaining device (including
+    // the late one) converged on it, X never received it.
+    wait_until("group key reaches every remaining device", || {
+        [b, c, d].iter().all(|e| {
+            e.group_key_epoch().unwrap() == 1
+                && e.relay_admission_secret().unwrap() == a.relay_admission_secret().unwrap()
+        })
+    });
+    assert_eq!(a.group_key_epoch().unwrap(), 1);
+    assert_eq!(x.group_key_epoch().unwrap(), 0);
+    assert!(x.relay_admission_secret().unwrap().is_none());
 
     for e in &devs {
         e.stop_network().unwrap();

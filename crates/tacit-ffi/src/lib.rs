@@ -9,6 +9,8 @@
 //! - 回调事件桥接：CoreEvent 转发到平台层监听器。
 //! - 不返回 LoroDoc 指针，平台层只通过 doc_id 与 blob 交互。
 
+#![deny(missing_docs)]
+
 pub mod ble;
 pub mod command_bus;
 #[cfg(feature = "sqlcipher")]

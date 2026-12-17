@@ -198,6 +198,9 @@ impl SyncNode {
             config,
         });
 
+        // A group key rotated earlier replaces the configured relay secret.
+        inner.apply_group_key();
+
         // 引擎里记录过地址的受信任 peer：自动加入拨号表（重启后自动重连）。
         for peer in engine.trusted_peers()? {
             if let Some(ep) = &peer.last_endpoint {
@@ -287,6 +290,9 @@ impl SyncNode {
     /// 停止拨号某 peer 并断开所有路径。
     pub fn remove_peer(&self, peer_id: &PeerId) {
         self.inner.disconnect_peer(peer_id);
+        if !self.inner.session.engine().is_peer_trusted(peer_id) {
+            self.inner.rekey_after_revocation();
+        }
     }
 
     /// 通知节点有本地变更待发送（低延迟路径；不调用也会在下个 tick 发送）。
@@ -433,6 +439,10 @@ impl NodeInner {
                         .entry(peer_id.clone())
                         .or_insert_with(|| Instant::now() + self.config.revocation_grace);
                 }
+                if let CoreEvent::GroupKeyRotated { epoch } = &ev {
+                    info!(epoch, "group key rotated: re-registering with the relay");
+                    self.apply_group_key();
+                }
                 if let Some(cb) = &self.on_event {
                     cb(ev);
                 }
@@ -455,11 +465,48 @@ impl NodeInner {
             }
             due
         };
+        let mut closed = 0;
         for peer in due {
             // Re-trusted in the meantime (re-pairing, void revocation): keep it.
             if !self.session.engine().is_peer_trusted(&peer) {
                 self.disconnect_peer(&peer);
+                closed += 1;
             }
+        }
+        if closed > 0 {
+            self.rekey_after_revocation();
+        }
+    }
+
+    /// After a revocation: fresh keys on every remaining link. QUIC connections
+    /// perform a TLS key update; relay end-to-end sessions are torn down and
+    /// re-established with new Noise handshakes.
+    fn rekey_after_revocation(&self) {
+        let n = self.transport.rekey_all();
+        if let Some(r) = &self.relay {
+            r.rekey_sessions();
+        }
+        debug!(quic_connections = n, "re-keyed sessions after revocation");
+    }
+
+    /// Point the relay client at the admission secrets derived from the current
+    /// group key (newest first), keeping the configured secret as the last fallback.
+    fn apply_group_key(&self) {
+        let (Some(relay), Some(rc)) = (&self.relay, &self.config.relay) else {
+            return;
+        };
+        match self.session.engine().group_key() {
+            Ok(Some(g)) => {
+                let mut secrets = g.admission_secrets();
+                if !secrets.contains(&rc.secret) {
+                    secrets.push(rc.secret.clone());
+                }
+                if let Err(e) = relay.set_admission_secrets(secrets) {
+                    warn!(error = %e, "failed to apply the rotated relay admission secret");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => warn!(error = %e, "failed to read the group key"),
         }
     }
 

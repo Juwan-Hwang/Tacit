@@ -14,22 +14,23 @@
 //! - Store-and-forward 使用 [`store_forward`] 模块（v1.0 规范第 15 节）。
 //! - Snapshot 分片重组使用 [`snapshot_reassembly`] 模块（v1.0 规范第 8 节）。
 
+#![deny(missing_docs)]
+
 pub mod batch;
 pub mod control;
 pub mod event;
 pub mod frame_codec;
 pub mod mdns;
 pub mod multiplexer;
-pub mod negotiation;
 pub mod snapshot_reassembly;
 pub mod store_forward;
 pub mod transport;
 
 pub use batch::{BatchSigner, BatchVerifier};
 pub use control::{
-    BlockVersion, ControlMsg, DigestHashes, DocHash, IntroducePeer, KeyRotateNotice, NeedRanges,
-    PeerAnnouncement, RelayHints, RevokePeer, SignedRevocation, SyncDigest, TransportHints,
-    MAX_DIGEST_JSON,
+    BlockVersion, ControlMsg, DigestHashes, DocHash, GroupKeyUpdate, IntroducePeer,
+    KeyRotateNotice, NeedRanges, PeerAnnouncement, RelayHints, RevokePeer, SignedRevocation,
+    SyncDigest, TransportHints, MAX_DIGEST_JSON,
 };
 pub use event::TransportEvent;
 pub use frame_codec::{
@@ -38,7 +39,6 @@ pub use frame_codec::{
 };
 pub use mdns::{DiscoveredPeer, MdnsDiscovery, MDNS_SERVICE_TYPE};
 pub use multiplexer::{ChannelKind, TransportMultiplexer};
-pub use negotiation::CapabilityNegotiator;
 pub use snapshot_reassembly::SnapshotReassembler;
 pub use store_forward::StoreAndForward;
 pub use transport::{PathPreference, SyncTransport, TransportManager};

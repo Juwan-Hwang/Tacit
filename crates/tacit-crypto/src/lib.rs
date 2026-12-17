@@ -8,7 +8,10 @@
 //!
 //! v1.0 安全模型：设备公钥即身份，群组内预信任所有已配对设备公钥。
 
+#![deny(missing_docs)]
+
 pub mod identity;
+pub mod kem;
 pub mod noise;
 pub mod pairing;
 pub mod secret_storage;
@@ -23,7 +26,7 @@ pub use noise::{
 pub use pairing::{
     compute_binding_digest, compute_pairing_transcript, confirm_sas_code, derive_sas_code,
     format_sas_code, generate_binding_salt, validate_payload_structure, PairingPayload,
-    PairingRole, PairingSession, PAIRING_PROTOCOL_VERSION, SAS_DIGITS,
+    PairingRole, PairingSession, SAS_DIGITS,
 };
 /// 仅在桌面平台（macOS / Windows / Linux）上导出 KeyringStorage。
 /// `keyring` crate 的 target-specific 依赖只在桌面平台声明，

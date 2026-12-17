@@ -23,6 +23,7 @@ pub struct Frontier {
 }
 
 impl Frontier {
+    /// Creates a new `Frontier`.
     pub fn new() -> Self {
         Self::default()
     }

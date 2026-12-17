@@ -16,11 +16,9 @@ use crate::model::{AnchorCapabilities, DataFrame, DataFrameKind};
 /// 协议 magic number: "TC"。
 pub const MAGIC: [u8; 2] = [0x54, 0x43];
 
-/// 当前协议主版本。
-///
-/// v2 变更：Data Frame 的 `doc_id` / `actor_id` 从固定 8 字节 SHA256 截断
-/// 改为变长原始字节（`len(1) + bytes(n)`），消除哈希不可逆问题。
-pub const PROTOCOL_VERSION: u8 = 2;
+/// Wire-format identifier carried in every frame header. Decoders accept only
+/// this value; there is no negotiation and no other format.
+pub const PROTOCOL_VERSION: u8 = 1;
 
 /// Bounds-checked big-endian reader used by every frame decoder.
 ///
@@ -97,6 +95,7 @@ impl<'a> Cursor<'a> {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryFrame {
+    /// Wire-format identifier (must equal `PROTOCOL_VERSION`).
     pub version: u8,
     /// group_id 的 4 字节标识。
     pub group_id: [u8; 4],
@@ -172,25 +171,38 @@ impl DiscoveryFrame {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum ControlType {
+    /// Capabilities announcement (sent on connect).
     Capabilities = 1,
+    /// Latest checkpoint the sender has.
     KnownCheckpoint = 2,
+    /// Per-document acknowledgements.
     AckSummary = 3,
+    /// Request for missing data.
     NeedRanges = 4,
+    /// Address hints.
     TransportHints = 5,
+    /// Relay hints.
     RelayHints = 6,
+    /// Introduce one device to another.
     Introduce = 7,
+    /// Local revoke intent.
     Revoke = 8,
+    /// Identity key rotation notice.
     KeyRotate = 9,
+    /// Why a sync was requested.
     SyncIntent = 10,
-    /// 0.3: per-document version-vector digest (delta-on-reconnect / anti-entropy).
+    /// Per-document version-vector digest (delta-on-reconnect / anti-entropy).
     SyncDigest = 11,
-    /// 0.3: compact per-document digest hashes (periodic anti-entropy probe).
+    /// Compact per-document digest hashes (periodic anti-entropy probe).
     DigestHashes = 12,
-    /// 0.3: signed device revocation record (gossiped to every trusted device).
+    /// Signed device revocation record (gossiped to every trusted device).
     SignedRevocation = 13,
+    /// Group key update (rotated after a revocation, sent only to trusted devices).
+    GroupKey = 14,
 }
 
 impl ControlType {
+    /// Parses the wire value; `None` if it is unknown.
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::Capabilities),
@@ -206,6 +218,7 @@ impl ControlType {
             11 => Some(Self::SyncDigest),
             12 => Some(Self::DigestHashes),
             13 => Some(Self::SignedRevocation),
+            14 => Some(Self::GroupKey),
             _ => None,
         }
     }
@@ -217,12 +230,14 @@ impl ControlType {
 /// magic(2) | version(1) | ctrl_type(1) | session_id(8) | payload_len(2) | payload(n)
 /// ```
 ///
-/// #3: mac 字段已移除。传输层完整性由 QUIC TLS 1.3 保证，
-/// 应用层 E2E 加密由 Noise Session AEAD 保证，per-frame mac 冗余。
+/// 帧本身不带 MAC：完整性由 QUIC/TLS 1.3 会话或 relay E2E 的 AEAD 保证。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlFrame {
+    /// Wire-format identifier (must equal `PROTOCOL_VERSION`).
     pub version: u8,
+    /// Control message type.
     pub ctrl_type: ControlType,
+    /// Sender session identifier.
     pub session_id: u64,
     /// TLV 编码的 payload。
     pub payload: Vec<u8>,
@@ -293,6 +308,7 @@ pub enum BatchFlag {
 }
 
 impl BatchFlag {
+    /// Extracts the batch flag from the low two bits of `flags`.
     pub fn from_flags(flags: u8) -> Self {
         match flags & 0b11 {
             0b00 => Self::Single,
@@ -302,6 +318,7 @@ impl BatchFlag {
         }
     }
 
+    /// Wire value of the flag.
     pub fn as_u8(&self) -> u8 {
         *self as u8
     }
@@ -309,7 +326,7 @@ impl BatchFlag {
 
 /// Data Frame（规范 13.3）。
 ///
-/// v2 格式（变长 ID）：
+/// 格式（变长 ID）：
 /// ```text
 /// magic(2) | version(1) | flags(1)
 /// | doc_id_len(1) | doc_id(n) | actor_id_len(1) | actor_id(m)
@@ -317,19 +334,19 @@ impl BatchFlag {
 /// | ref(8) | sig_len(2) | sig(batch)
 /// ```
 ///
-/// v1 使用固定 8 字节 SHA256 截断作为 doc_id/actor_id，导致 ID 不可逆。
-/// v2 直接传输原始 UTF-8 字节（变长），接收方可无损还原 DocId/PeerId 字符串。
+/// `doc_id` / `actor_id` 以原始 UTF-8 字节（变长）传输，接收方可无损还原
+/// DocId/PeerId 字符串。
 ///
-/// #3: mac 字段已移除。传输层完整性由 QUIC TLS 1.3 保证，
-/// 应用层 E2E 加密由 Noise Session AEAD 保证，per-frame mac 冗余。
+/// 帧本身不带 MAC：完整性由 QUIC/TLS 1.3 会话或 relay E2E 的 AEAD 保证。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataFrameWire {
+    /// Wire-format identifier (must equal `PROTOCOL_VERSION`).
     pub version: u8,
     /// flags：低 2 位为 BatchFlag，高 6 位保留。
     pub flags: u8,
-    /// doc_id 原始字节（变长，v2）。
+    /// doc_id 原始字节（变长）。
     pub doc_id: Vec<u8>,
-    /// actor_id（发送方 peer）原始字节（变长，v2）。
+    /// actor_id（发送方 peer）原始字节（变长）。
     pub actor_id: Vec<u8>,
     /// 序号。
     pub seq: u32,
@@ -420,7 +437,7 @@ impl DataFrameWire {
         }
     }
 
-    /// 编码为字节流（v2 变长 ID 格式）。
+    /// 编码为字节流（变长 ID 格式）。
     ///
     /// 返回 `FrameError::FrameTooLarge` 若 `doc_id` 或 `actor_id` 超过 255 字节。
     pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
@@ -466,7 +483,7 @@ impl DataFrameWire {
         Ok(buf)
     }
 
-    /// 从字节流解码（v2 变长 ID 格式）。
+    /// 从字节流解码（变长 ID 格式）。
     ///
     /// 帧布局：`magic(2) | version(1) | flags(1) | doc_id_len(1) | doc_id(n)
     /// | actor_id_len(1) | actor_id(m) | seq(4) | kind(1) | payload_len(4)
@@ -569,24 +586,34 @@ impl Tlv {
 /// 帧编解码错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FrameError {
+    /// Input ended before the frame did.
     #[error("数据过短")]
     TooShort,
+    /// Magic bytes are not `TC`.
     #[error("magic 不匹配")]
     BadMagic,
+    /// Checksum does not match.
     #[error("checksum 不匹配")]
     ChecksumMismatch,
+    /// Unknown control type byte.
     #[error("未知控制类型: {0}")]
     UnknownControlType(u8),
+    /// Unknown data frame kind byte.
     #[error("未知数据帧类型: {0}")]
     UnknownDataFrameKind(u8),
+    /// Version byte is not `PROTOCOL_VERSION`.
     #[error("版本不兼容: {0}")]
     VersionMismatch(u8),
+    /// Frame exceeds the size limit.
     #[error("帧过大: {0} 字节，超过最大限制")]
     FrameTooLarge(usize),
+    /// Payload could not be encoded.
     #[error("序列化失败: {0}")]
     Serialize(String),
+    /// Payload could not be decoded.
     #[error("反序列化失败: {0}")]
     Deserialize(String),
+    /// Bytes left over after the frame.
     #[error("帧尾部存在 {0} 个多余字节")]
     TrailingBytes(usize),
 }
@@ -752,7 +779,7 @@ mod tests {
 
     #[test]
     fn data_frame_id_reversibility() {
-        // v2 核心保证：doc_id/actor_id 编码后解码可无损还原
+        // 核心保证：doc_id/actor_id 编码后解码可无损还原
         let doc_id = DocId::new("my-document-123");
         let actor_id = PeerId::new("peer-abc-xyz");
         let frame = DataFrameWire::new(
@@ -911,10 +938,10 @@ mod tests {
         let mut ctrl = ControlFrame::new(ControlType::SyncIntent, 7, vec![])
             .encode()
             .unwrap();
-        ctrl[2] = 1;
+        ctrl[2] = 0;
         assert_eq!(
             ControlFrame::decode(&ctrl),
-            Err(FrameError::VersionMismatch(1))
+            Err(FrameError::VersionMismatch(0))
         );
     }
 

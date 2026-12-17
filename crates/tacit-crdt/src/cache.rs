@@ -36,6 +36,7 @@ pub struct BlockDocCache {
 }
 
 impl BlockDocCache {
+    /// Creates a new `BlockDocCache`.
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),

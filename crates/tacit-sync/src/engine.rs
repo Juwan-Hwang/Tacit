@@ -33,7 +33,9 @@ use crate::pending::{PendingBlockFetch, PendingFetchQueue};
 use crate::priority_queue::PriorityQueue;
 use crate::watermarks::WatermarkCalculator;
 
+mod group_key;
 mod revocation_sync;
+pub use group_key::{relay_admission_secret, GroupKey, GROUP_KEY_LEN};
 
 mod reconcile;
 
@@ -91,18 +93,28 @@ pub enum SyncAction {
     /// `entry_id`：若此动作来自 store-and-forward 重发，携带 sync_log entry_id，
     /// 供传输层在**成功发送后**标记 delivered。若为 None 则非 store-and-forward 来源。
     SendData {
+        /// Device (peer) this refers to.
         peer_id: PeerId,
+        /// Document identifier.
         doc_id: DocId,
+        /// Block identifier.
         block_id: Option<BlockId>,
+        /// Encoded payload.
         bytes: Vec<u8>,
+        /// Scheduling priority.
         priority: Priority,
+        /// Preferred transport path.
         path: PathPreference,
+        /// Store-and-forward entry identifier.
         entry_id: Option<String>,
     },
     /// 发送控制消息。
     SendControl {
+        /// Device (peer) this refers to.
         peer_id: PeerId,
+        /// Control message.
         msg: ControlMsg,
+        /// Scheduling priority.
         priority: Priority,
     },
     /// 请求对端发送自 since 之后的 delta。
@@ -110,10 +122,15 @@ pub enum SyncAction {
     /// `priority` 由调用方按场景指定：活跃文档同步用 High，
     /// 冷文档追赶/后台补齐用 Low。
     RequestDelta {
+        /// Device (peer) this refers to.
         peer_id: PeerId,
+        /// Document identifier.
         doc_id: DocId,
+        /// Block identifier.
         block_id: Option<BlockId>,
+        /// Frontier the peer already has.
         since: Frontier,
+        /// Scheduling priority.
         priority: Priority,
     },
     /// 事件通知（供 UI/日志）。
@@ -186,9 +203,13 @@ pub struct DefaultSyncEngine {
 /// 引擎配置。
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
+    /// How long a device may be stale before it is ignored by the soft watermark.
     pub soft_watermark_timeout: Duration,
+    /// Initial retry backoff.
     pub backoff_init: Duration,
+    /// Maximum retry backoff.
     pub backoff_max: Duration,
     /// Interval between anti-entropy probes per peer (`0` disables anti-entropy).
     pub anti_entropy_interval: Duration,
@@ -303,13 +324,15 @@ impl DefaultSyncEngine {
         // 1. 更新 DB 中的 trust_state
         let conn = self.doc_store.store().conn();
         let existing = tacit_store::dao::get_peer(&conn, peer_id)?;
-        // (Re)starting to trust a peer sets its trust-start floor: revocations of it
-        // issued before now are void (see `crate::revocation`).
+        // (Re)starting to trust a peer sets its trust-start floor to a fresh Lamport
+        // tick: revocations of it that causally precede this moment are void (see
+        // `crate::revocation`).
         if existing
             .as_ref()
             .is_none_or(|r| r.trust_state != tacit_core::TrustState::Trusted)
         {
-            tacit_store::dao::set_trust_start(&conn, peer_id, revocation_sync::now_ms())?;
+            let at = tacit_store::dao::lamport_tick(&conn)?;
+            tacit_store::dao::set_trust_start(&conn, peer_id, at)?;
         }
         match existing {
             Some(mut record) => {
@@ -786,6 +809,7 @@ impl DefaultSyncEngine {
         });
     }
 
+    /// Imports a MetaDoc delta received from a device.
     pub fn apply_remote_meta_delta(
         &self,
         doc_id: &DocId,

@@ -33,7 +33,10 @@ use crate::view::{
 pub enum FfiKeyStorage {
     /// 系统钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service）。
     /// `service` 为钥匙串条目的服务名，例如 `"com.example.app"`。
-    PlatformKeyring { service: String },
+    PlatformKeyring {
+        /// Keyring service name.
+        service: String,
+    },
     /// **不安全**：私钥明文保存在数据库中。只有在没有任何安全存储且接受该风险时使用。
     InsecurePlaintextDatabase,
     /// 仅进程内存（测试/演示）；只能搭配内存数据库。

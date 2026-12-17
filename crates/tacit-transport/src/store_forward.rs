@@ -20,6 +20,7 @@ pub struct StoreAndForward {
 }
 
 impl StoreAndForward {
+    /// Creates a new `StoreAndForward`.
     pub fn new(store: Arc<Store>) -> Self {
         Self { store }
     }

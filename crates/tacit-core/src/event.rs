@@ -40,56 +40,96 @@ pub enum SyncStage {
 /// 错误作用域，用于事件分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ErrorScope {
+    /// Storage layer.
     Store,
+    /// CRDT layer.
     Crdt,
+    /// Transport layer.
     Transport,
+    /// Cryptography.
     Crypto,
+    /// Sync engine.
     Sync,
+    /// Configuration.
     Config,
 }
 
 /// 核心事件。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CoreEvent {
+    /// A sync with a device started.
     SyncStarted {
+        /// Device concerned.
         peer_id: PeerId,
+        /// Why it happened.
         reason: SyncReason,
     },
+    /// Progress of a document sync.
     SyncProgress {
+        /// Document identifier.
         doc_id: DocId,
+        /// Current stage.
         stage: SyncStage,
+        /// Progress from 0.0 to 1.0.
         progress: f32,
     },
+    /// A block waits for data it depends on.
     SyncBlockedOnDependency {
+        /// Document identifier.
         doc_id: DocId,
+        /// Block identifier.
         block_id: BlockId,
     },
+    /// A sync with a device completed.
     SyncCompleted {
+        /// Device concerned.
         peer_id: PeerId,
     },
+    /// A device went online or offline.
     PeerStatusChanged {
+        /// Device concerned.
         peer_id: PeerId,
+        /// Whether the device / network is reachable.
         online: bool,
     },
+    /// The anchor device changed.
     AnchorChanged {
+        /// Previous value.
         old: Option<PeerId>,
+        /// New value.
         new: Option<PeerId>,
     },
+    /// Concurrent edits were merged.
     ConflictMerged {
+        /// Document identifier.
         doc_id: DocId,
+        /// Block identifier.
         block_id: Option<BlockId>,
     },
+    /// An error the host should know about.
     ErrorRaised {
+        /// Subsystem the error came from.
         scope: ErrorScope,
+        /// Human-readable description.
         message: String,
     },
+    /// A device was revoked.
     PeerRevoked {
+        /// Device concerned.
         peer_id: PeerId,
     },
     /// A device revoked only by signed revocations that turned out to be void (their
     /// signer had itself been revoked earlier) is trusted again.
     PeerTrustRestored {
+        /// Device concerned.
         peer_id: PeerId,
+    },
+    /// The group key moved to a new epoch (a device was revoked somewhere in the
+    /// group). The relay admission secret derived from it should be installed on the
+    /// relay and the old one retired, so revoked devices lose relay access.
+    GroupKeyRotated {
+        /// Group key epoch (rotation counter).
+        epoch: u64,
     },
     /// 远程信任链引入：收到 IntroducePeer 后发射，供上层（PeerRegistry）将新 peer
     /// 注册为 Pending 状态，等待后续直接连接验证。

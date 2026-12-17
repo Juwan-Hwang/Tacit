@@ -81,6 +81,7 @@ pub struct HotPathController {
 }
 
 impl HotPathController {
+    /// Creates a new `HotPathController`.
     pub fn new(config: HotPathConfig) -> Self {
         Self {
             mode: Mutex::new(HotPathMode::Normal),

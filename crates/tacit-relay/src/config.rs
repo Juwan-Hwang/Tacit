@@ -25,8 +25,11 @@ pub struct RelayOptions {
     pub listen: SocketAddr,
     pub cert: PathBuf,
     pub key: PathBuf,
-    /// Admission secret (raw bytes, ≥ 16).
-    pub secret: Vec<u8>,
+    /// Accepted admission secrets (raw bytes, each ≥ 16), at least one.
+    pub secrets: Vec<Vec<u8>>,
+    /// File the secrets were read from; it is re-read when it changes, so a
+    /// rotated group key can be installed (and old ones retired) without a restart.
+    pub secret_file: Option<PathBuf>,
     pub max_connections: usize,
     pub proof_max_age_secs: u64,
     pub nonce_cache_capacity: usize,
@@ -50,8 +53,9 @@ OPTIONS (each also settable through the environment variable in brackets):
     --listen ADDR             [TACIT_RELAY_LISTEN]          default 0.0.0.0:4433
     --cert FILE               [TACIT_RELAY_CERT]            DER certificate, default relay-cert.der
     --key FILE                [TACIT_RELAY_KEY]             DER PKCS#8 key, default relay-key.der
-    --secret-file FILE        [TACIT_RELAY_SECRET_FILE]     file holding the admission secret as hex
-                              [TACIT_RELAY_SECRET]          ... or the hex secret itself
+    --secret-file FILE        [TACIT_RELAY_SECRET_FILE]     admission secrets as hex, one per line
+                                                            ('#' comments allowed); reloaded on change
+                              [TACIT_RELAY_SECRET]          ... or hex secrets separated by commas
     --max-connections N       [TACIT_RELAY_MAX_CONNECTIONS] default 1024
     --proof-max-age SECS      [TACIT_RELAY_PROOF_MAX_AGE]   default 60 (also the tolerated clock skew)
     --nonce-cache N           [TACIT_RELAY_NONCE_CACHE]     default 100000
@@ -137,18 +141,13 @@ pub fn parse(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Co
         _ => {}
     }
 
-    let secret_hex = match get("--secret-file", "TACIT_RELAY_SECRET_FILE") {
-        Some(path) => std::fs::read_to_string(&path)
-            .map_err(|e| format!("cannot read secret file {path}: {e}"))?,
-        None => env("TACIT_RELAY_SECRET").ok_or(
+    let secret_file = get("--secret-file", "TACIT_RELAY_SECRET_FILE").map(PathBuf::from);
+    let secrets = match &secret_file {
+        Some(path) => read_secret_file(path)?,
+        None => parse_secrets(&env("TACIT_RELAY_SECRET").ok_or(
             "an admission secret is required: --secret-file FILE or TACIT_RELAY_SECRET (hex)",
-        )?,
+        )?)?,
     };
-    let secret = hex::decode(secret_hex.trim())
-        .map_err(|_| "the admission secret must be hex encoded".to_string())?;
-    if secret.len() < 16 {
-        return Err("the admission secret must be at least 16 bytes (32 hex characters)".into());
-    }
     let listen: SocketAddr = get("--listen", "TACIT_RELAY_LISTEN")
         .unwrap_or("0.0.0.0:4433".into())
         .parse()
@@ -157,7 +156,8 @@ pub fn parse(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Co
         listen,
         cert,
         key,
-        secret,
+        secrets,
+        secret_file,
         max_connections: num(
             get("--max-connections", "TACIT_RELAY_MAX_CONNECTIONS"),
             "--max-connections",
@@ -207,6 +207,42 @@ pub fn parse(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Co
     Ok(Command::Run(Box::new(opts)))
 }
 
+/// Parse admission secrets: hex values separated by newlines or commas; blank lines
+/// and `#` comments are ignored. Each must decode to at least 16 bytes.
+pub fn parse_secrets(text: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        for item in line.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let s = hex::decode(item)
+                .map_err(|_| "the admission secret must be hex encoded".to_string())?;
+            if s.len() < 16 {
+                return Err(
+                    "the admission secret must be at least 16 bytes (32 hex characters)".into(),
+                );
+            }
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("no admission secret found".into());
+    }
+    Ok(out)
+}
+
+/// Read and parse a secret file.
+pub fn read_secret_file(path: &std::path::Path) -> Result<Vec<Vec<u8>>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read secret file {}: {e}", path.display()))?;
+    parse_secrets(&text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,7 +259,7 @@ mod tests {
             panic!()
         };
         assert_eq!(o.listen, "0.0.0.0:4433".parse().unwrap());
-        assert_eq!(o.secret.len(), 16);
+        assert_eq!(o.secrets[0].len(), 16);
         assert_eq!(o.max_connections, 1024);
         assert_eq!(o.cert, PathBuf::from("relay-cert.der"));
     }
@@ -288,6 +324,18 @@ mod tests {
     }
 
     #[test]
+    fn multiple_secrets_and_comments() {
+        let a = "00112233445566778899aabbccddeeff";
+        let b = "ffeeddccbbaa99887766554433221100";
+        let v = parse_secrets(&format!("# current\n{b}\n\n{a} # old\n{a}\n")).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(hex::encode(&v[0]), b);
+        assert_eq!(parse_secrets(&format!("{a},{b}")).unwrap().len(), 2);
+        assert!(parse_secrets("# nothing\n").is_err());
+        assert!(parse_secrets(&format!("{a}\nabcd")).is_err());
+    }
+
+    #[test]
     fn secret_file() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s");
@@ -297,6 +345,6 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(hex::encode(o.secret), SECRET);
+        assert_eq!(hex::encode(&o.secrets[0]), SECRET);
     }
 }

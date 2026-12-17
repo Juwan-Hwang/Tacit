@@ -60,9 +60,13 @@ pub struct SyncStatus {
 /// 发送数据动作（对应 SyncAction::SendData）。
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSendDataAction {
+    /// Device (peer) this refers to.
     pub peer_id: String,
+    /// Document identifier.
     pub doc_id: String,
+    /// Block identifier.
     pub block_id: Option<String>,
+    /// Raw bytes.
     pub data: Vec<u8>,
     /// 优先级：0=High, 1=Medium, 2=Low。
     pub priority: u8,
@@ -77,6 +81,7 @@ pub struct FfiSendDataAction {
 /// 发送控制消息动作（对应 SyncAction::SendControl）。
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSendControlAction {
+    /// Device (peer) this refers to.
     pub peer_id: String,
     /// 控制消息的 JSON 序列化。
     pub msg_json: String,
@@ -87,8 +92,11 @@ pub struct FfiSendControlAction {
 /// 请求 delta 动作（对应 SyncAction::RequestDelta）。
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiRequestDeltaAction {
+    /// Device (peer) this refers to.
     pub peer_id: String,
+    /// Document identifier.
     pub doc_id: String,
+    /// Block identifier.
     pub block_id: Option<String>,
     /// since frontier 的 JSON 序列化。
     pub since_json: String,
@@ -116,11 +124,23 @@ pub struct FfiDevicePublicInfo {
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiSyncAction {
     /// 发送数据帧。
-    SendData { action: FfiSendDataAction },
+    SendData {
+        /// Action details.
+        action: FfiSendDataAction,
+    },
     /// 发送控制消息。
-    SendControl { action: FfiSendControlAction },
+    SendControl {
+        /// Action details.
+        action: FfiSendControlAction,
+    },
     /// 请求对端发送 delta。
-    RequestDelta { action: FfiRequestDeltaAction },
+    RequestDelta {
+        /// Action details.
+        action: FfiRequestDeltaAction,
+    },
     /// 事件通知（JSON 序列化的 CoreEvent）。
-    EmitEvent { event_json: String },
+    EmitEvent {
+        /// Event serialised as JSON.
+        event_json: String,
+    },
 }

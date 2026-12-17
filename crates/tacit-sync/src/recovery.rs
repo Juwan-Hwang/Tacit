@@ -49,8 +49,11 @@ pub enum RecoveryStage {
 /// stale peer 恢复状态。
 #[derive(Debug, Clone)]
 pub struct RecoveryState {
+    /// Device (peer) this refers to.
     pub peer_id: PeerId,
+    /// Document identifier.
     pub doc_id: DocId,
+    /// Current stage.
     pub stage: RecoveryStage,
     /// peer 报告的旧 frontier（落在剪裁点之前）。
     pub stale_frontier: Frontier,
@@ -81,6 +84,7 @@ pub struct RecoveryCoordinator {
 }
 
 impl RecoveryCoordinator {
+    /// Creates a new `RecoveryCoordinator`.
     pub fn new(doc_store: Arc<DocStore>) -> Self {
         Self { doc_store }
     }

@@ -63,6 +63,7 @@ pub struct PriorityQueue {
 }
 
 impl PriorityQueue {
+    /// Creates a new `PriorityQueue`.
     pub fn new() -> Self {
         Self {
             heap: parking_lot::Mutex::new(BinaryHeap::new()),

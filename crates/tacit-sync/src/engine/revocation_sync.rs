@@ -1,4 +1,4 @@
-//! Revocation sync (0.3): verify, store, apply and gossip [`SignedRevocation`]s.
+//! Revocation sync: verify, store, apply and gossip [`SignedRevocation`]s.
 //!
 //! The decision which records take effect lives in [`crate::revocation`]; this
 //! module checks records against what this device knows (signer key, target key),
@@ -6,7 +6,6 @@
 //! records to the other online trusted peers (multi-hop).
 
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use tacit_core::{CoreError, CoreResult, PeerId, Priority, TrustState};
 use tacit_crypto::identity::DeviceIdentity;
@@ -19,15 +18,11 @@ use crate::revocation::{effective_edges, RevocationEdge};
 /// Upper bound on stored records (one per signer/target pair, so this is far
 /// beyond any realistic device group).
 pub const MAX_REVOCATIONS: u64 = 4096;
+/// Largest accepted Lamport timestamp (2^48): far beyond any honest clock, and keeps
+/// the stored clock clear of SQLite's 64-bit integer limit however it is merged.
+pub const MAX_LAMPORT: u64 = 1 << 48;
 /// Upper bound on the free-form reason.
 pub const MAX_REASON_BYTES: usize = 256;
-
-pub(super) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 fn parse_pubkey(hex_str: &str) -> CoreResult<[u8; 32]> {
     let v = hex::decode(hex_str)
@@ -75,13 +70,16 @@ impl DefaultSyncEngine {
         }
         let signer = self.peer_id().clone();
         let signer_pubkey_hex = hex::encode(identity.public_key());
-        let issued_at_ms = now_ms();
+        let lamport = {
+            let conn = self.doc_store.store().conn();
+            tacit_store::dao::lamport_tick(&conn)?
+        };
         let msg = SignedRevocation::signing_bytes(
             &signer,
             &signer_pubkey_hex,
             target,
             &target_pubkey_hex,
-            issued_at_ms,
+            lamport,
             &reason,
         );
         let rec = SignedRevocation {
@@ -89,11 +87,14 @@ impl DefaultSyncEngine {
             signer_pubkey_hex,
             target: target.clone(),
             target_pubkey_hex,
-            issued_at_ms,
+            lamport,
             reason,
             signature: tacit_crypto::sign(identity, &msg).to_vec(),
         };
         self.ingest_revocation(&rec, None)?;
+        // Forward exclusion: the revoked device still knows the current group key
+        // (and the relay admission secret derived from it); move the group on.
+        self.rotate_group_key()?;
         Ok(rec)
     }
 
@@ -119,6 +120,11 @@ impl DefaultSyncEngine {
         if rec.signature.len() != 64 {
             return Err(CoreError::Crypto(
                 "revocation signature must be 64 bytes".into(),
+            ));
+        }
+        if rec.lamport == 0 || rec.lamport > MAX_LAMPORT {
+            return Err(CoreError::Sync(
+                "revocation Lamport timestamp out of range".into(),
             ));
         }
         if rec.signer == rec.target {
@@ -160,6 +166,9 @@ impl DefaultSyncEngine {
                 }
             }
             tacit_crypto::verify(&rec.message(), &rec.signature, &signer_key)?;
+            // Lamport merge: anything this device does from now on is ordered after
+            // this record (in particular a later re-pairing of its target).
+            tacit_store::dao::lamport_observe(&conn, rec.lamport)?;
             // Target: if we know it, the key must match (a record for another key
             // under the same id is bogus).
             if rec.target == me {
@@ -175,14 +184,14 @@ impl DefaultSyncEngine {
                     return Err(CoreError::Crypto("revocation target key mismatch".into()));
                 }
             }
-            match tacit_store::dao::get_revocation_issued_at(&conn, &rec.signer, &rec.target)? {
-                Some(at) if at >= rec.issued_at_ms => false,
+            match tacit_store::dao::get_revocation_lamport(&conn, &rec.signer, &rec.target)? {
+                Some(at) if at >= rec.lamport => false,
                 Some(_) => {
                     tacit_store::dao::upsert_revocation(
                         &conn,
                         &rec.signer,
                         &rec.target,
-                        rec.issued_at_ms,
+                        rec.lamport,
                         &json,
                     )?;
                     true
@@ -195,7 +204,7 @@ impl DefaultSyncEngine {
                         &conn,
                         &rec.signer,
                         &rec.target,
-                        rec.issued_at_ms,
+                        rec.lamport,
                         &json,
                     )?;
                     true
@@ -277,7 +286,7 @@ impl DefaultSyncEngine {
             .map(|r| RevocationEdge {
                 signer: r.signer.clone(),
                 target: r.target.clone(),
-                issued_at_ms: r.issued_at_ms,
+                lamport: r.lamport,
             })
             .collect();
         let eff = effective_edges(&edges, |p| floors.get(p).copied().unwrap_or(0), &me);
@@ -322,7 +331,7 @@ impl DefaultSyncEngine {
             .entry(peer_id.clone())
             .or_insert_with(|| super::PeerSyncState {
                 known_frontier: Default::default(),
-                last_seen: SystemTime::now(),
+                last_seen: std::time::SystemTime::now(),
                 online: false,
                 block_frontiers: Default::default(),
                 meta_frontiers: Default::default(),
@@ -428,7 +437,7 @@ mod tests {
             signer_pubkey_hex: signer.hex(),
             target: target.pid(),
             target_pubkey_hex: target.hex(),
-            issued_at_ms: at,
+            lamport: at,
             reason: reason.into(),
             signature: tacit_crypto::sign(&signer.id, &msg).to_vec(),
         }
@@ -437,7 +446,7 @@ mod tests {
     /// Issue times after every trust start in the test.
     fn t(k: u64) -> u64 {
         static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *BASE.get_or_init(|| now_ms() + 60_000) + k
+        *BASE.get_or_init(|| 1_000_000) + k
     }
 
     fn sent_revocations(actions: &[SyncAction]) -> Vec<(PeerId, PeerId)> {
@@ -476,6 +485,134 @@ mod tests {
             SyncAction::EmitEvent(tacit_core::CoreEvent::PeerRevoked { peer_id }) if *peer_id == x.pid()
         )));
         assert_eq!(a.engine.revocations().unwrap(), vec![rec]);
+    }
+
+    fn sent_group_keys(actions: &[SyncAction]) -> Vec<(PeerId, tacit_transport::GroupKeyUpdate)> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                SyncAction::SendControl {
+                    peer_id,
+                    msg: ControlMsg::GroupKey(k),
+                    ..
+                } => Some((peer_id.clone(), k.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn local_revoke_rotates_group_key_to_remaining_peers_only() {
+        let g = group(4);
+        let (a, b, c, x) = (&g[0], &g[1], &g[2], &g[3]);
+        a.online(b);
+        a.online(x);
+        a.engine.revoke_device_signed(&a.id, &x.pid(), "").unwrap();
+        let acts = a.drain();
+        let keys = sent_group_keys(&acts);
+        assert_eq!(keys.len(), 1, "{acts:?}");
+        assert_eq!(keys[0].0, b.pid(), "never to the revoked device");
+        assert_eq!(keys[0].1.epoch, 1);
+        let ga = a.engine.group_key().unwrap().unwrap();
+        assert_eq!(hex::encode(&*ga.key), keys[0].1.key_hex);
+        assert!(acts.iter().any(|e| matches!(
+            e,
+            SyncAction::EmitEvent(tacit_core::CoreEvent::GroupKeyRotated { epoch: 1 })
+        )));
+
+        // b accepts it from a, forwards it to its other online peer c, not back to a.
+        b.online(a);
+        b.online(c);
+        assert!(b.engine.ingest_group_key(&keys[0].1, &a.pid()).unwrap());
+        let fwd = sent_group_keys(&b.drain());
+        assert_eq!(
+            fwd.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+            vec![c.pid()]
+        );
+        assert_eq!(
+            b.engine.group_key().unwrap().unwrap().admission_secrets()[0],
+            ga.admission_secrets()[0]
+        );
+        // Duplicate: no change, nothing sent.
+        assert!(!b.engine.ingest_group_key(&keys[0].1, &a.pid()).unwrap());
+        assert!(sent_group_keys(&b.drain()).is_empty());
+        // The key carries x in its exclusion list...
+        assert_eq!(keys[0].1.excluded, vec![x.pid()]);
+        // ...so c, which has not seen the revocation yet and still trusts x, takes the
+        // key but never hands it to x, and refuses keys coming from x.
+        c.online(b);
+        c.online(x);
+        assert!(c.trusts(x));
+        assert!(c.engine.ingest_group_key(&keys[0].1, &b.pid()).unwrap());
+        let fwd = sent_group_keys(&c.drain());
+        assert!(fwd.iter().all(|(p, _)| *p != x.pid()), "{fwd:?}");
+        c.engine.announce_group_key(&x.pid()).unwrap();
+        assert!(sent_group_keys(&c.drain()).is_empty());
+        assert!(c.engine.ingest_group_key(&keys[0].1, &x.pid()).is_err());
+    }
+
+    #[test]
+    fn concurrent_rotations_converge_on_the_higher_key() {
+        let g = group(3);
+        let (a, b, _c) = (&g[0], &g[1], &g[2]);
+        a.engine.rotate_group_key().unwrap();
+        b.engine.rotate_group_key().unwrap();
+        a.online(b);
+        b.online(a);
+        a.drain();
+        b.drain();
+        let ka = a.engine.group_key().unwrap().unwrap();
+        let kb = b.engine.group_key().unwrap().unwrap();
+        assert_eq!((ka.epoch, kb.epoch), (1, 1));
+        let ua = tacit_transport::GroupKeyUpdate {
+            epoch: 1,
+            key_hex: hex::encode(&*ka.key),
+            excluded: vec![],
+        };
+        let ub = tacit_transport::GroupKeyUpdate {
+            epoch: 1,
+            key_hex: hex::encode(&*kb.key),
+            excluded: vec![],
+        };
+        let a_took = a.engine.ingest_group_key(&ub, &b.pid()).unwrap();
+        let b_took = b.engine.ingest_group_key(&ua, &a.pid()).unwrap();
+        assert!(a_took ^ b_took, "exactly one side adopts the other's key");
+        // The side that kept its key answered the other with it.
+        let a_now = a.engine.group_key().unwrap().unwrap();
+        let b_now = b.engine.group_key().unwrap().unwrap();
+        assert_eq!(*a_now.key, *b_now.key);
+        let replies = if a_took {
+            sent_group_keys(&b.drain())
+        } else {
+            sent_group_keys(&a.drain())
+        };
+        assert_eq!(replies.len(), 1);
+    }
+
+    #[test]
+    fn malformed_group_key_rejected() {
+        let g = group(2);
+        let (a, b) = (&g[0], &g[1]);
+        for u in [
+            tacit_transport::GroupKeyUpdate {
+                epoch: 0,
+                key_hex: hex::encode([1u8; 32]),
+                excluded: vec![],
+            },
+            tacit_transport::GroupKeyUpdate {
+                epoch: 1,
+                key_hex: hex::encode([1u8; 16]),
+                excluded: vec![],
+            },
+            tacit_transport::GroupKeyUpdate {
+                epoch: 1,
+                key_hex: "zz".into(),
+                excluded: vec![],
+            },
+        ] {
+            assert!(b.engine.ingest_group_key(&u, &a.pid()).is_err());
+        }
+        assert!(b.engine.group_key().unwrap().is_none());
     }
 
     #[test]
@@ -619,6 +756,62 @@ mod tests {
     }
 
     #[test]
+    fn re_pairing_after_seeing_a_record_restores_trust_without_any_clock() {
+        // The signer's counter is far ahead (in the old wall-clock design this was a
+        // signer whose clock ran fast, which kept the re-paired device revoked until
+        // the local clock caught up). Causal order makes the re-pairing win at once.
+        let g = group(3);
+        let (a, b, x) = (&g[0], &g[1], &g[2]);
+        let rec = sign(a, x, 900_000_000, "");
+        assert!(b.engine.ingest_revocation(&rec, None).unwrap());
+        assert!(!b.trusts(x));
+        b.trust(x); // real re-pairing path: floor = Lamport tick after the merge
+        let floor = {
+            let conn = b.engine.doc_store.store().conn();
+            tacit_store::dao::get_trust_start(&conn, &x.pid()).unwrap()
+        };
+        assert!(
+            floor > rec.lamport,
+            "floor {floor} must follow the seen record"
+        );
+        assert!(b.trusts(x));
+        // Re-gossip of the old record changes nothing.
+        assert!(!b.engine.ingest_revocation(&rec, None).unwrap());
+        assert!(b.trusts(x));
+        // A record a issues afterwards (its clock merged ours via gossip) applies.
+        let later = sign(a, x, floor + 1, "");
+        assert!(b.engine.ingest_revocation(&later, None).unwrap());
+        assert!(!b.trusts(x));
+    }
+
+    #[test]
+    fn locally_issued_record_follows_everything_seen() {
+        let g = group(3);
+        let (a, b, x) = (&g[0], &g[1], &g[2]);
+        // b has seen a high timestamp from a; its own next record must be ordered after it.
+        b.engine
+            .ingest_revocation(&sign(a, x, 5_000, ""), None)
+            .unwrap();
+        let own = b.engine.revoke_device_signed(&b.id, &a.pid(), "").unwrap();
+        assert!(own.lamport > 5_000);
+    }
+
+    #[test]
+    fn out_of_range_lamport_rejected() {
+        let g = group(3);
+        let (a, b, x) = (&g[0], &g[1], &g[2]);
+        assert!(b
+            .engine
+            .ingest_revocation(&sign(a, x, 0, ""), None)
+            .is_err());
+        assert!(b
+            .engine
+            .ingest_revocation(&sign(a, x, MAX_LAMPORT + 1, ""), None)
+            .is_err());
+        assert!(b.trusts(x));
+    }
+
+    #[test]
     fn upgrade_sets_trust_start_only_when_trust_is_new() {
         let g = group(2);
         let (a, x) = (&g[0], &g[1]);
@@ -626,8 +819,7 @@ mod tests {
             let conn = a.engine.doc_store.store().conn();
             tacit_store::dao::get_trust_start(&conn, &x.pid()).unwrap()
         };
-        assert!(start > 0 && start <= now_ms());
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(start > 0);
         a.trust(x); // already trusted: floor unchanged
         let again = {
             let conn = a.engine.doc_store.store().conn();

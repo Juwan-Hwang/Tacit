@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::admission::{verify_proof_with_replay, AdmissionNonceCache};
+use crate::admission::{verify_proof, AdmissionNonceCache};
 use crate::protocol::{read_message, write_message, ForwardStatus, RelayMessage, ALPN_RELAY};
 
 /// Relay 服务端配置。
@@ -32,7 +32,8 @@ use crate::protocol::{read_message, write_message, ForwardStatus, RelayMessage, 
 pub struct RelayServerConfig {
     /// 监听地址。
     pub listen_addr: SocketAddr,
-    /// 群组共享密钥（准入 HMAC）。
+    /// Admission secret (group HMAC key). More secrets can be accepted at the same
+    /// time (key rotation) via [`RelayServer::set_admission_secrets`].
     pub secret: Vec<u8>,
     /// admission proof 有效期（秒），也是允许的时钟误差。
     pub proof_max_age_secs: u64,
@@ -138,10 +139,22 @@ struct PeerConn {
     tx: mpsc::Sender<RelayMessage>,
     token: u64,
     conn: Connection,
+    /// Fingerprint of the admission secret this connection registered with.
+    secret_fp: [u8; 32],
+}
+
+fn secret_fingerprint(secret: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"tacit-relay-secret-fp");
+    h.update(secret);
+    h.finalize().into()
 }
 
 struct State {
     config: RelayServerConfig,
+    /// Accepted admission secrets (rotation: new and not-yet-retired keys).
+    secrets: parking_lot::RwLock<Vec<Vec<u8>>>,
     nonces: AdmissionNonceCache,
     peers: Mutex<HashMap<PeerId, PeerConn>>,
     buckets: Mutex<HashMap<PeerId, TokenBucket>>,
@@ -193,6 +206,7 @@ impl RelayServer {
                 AdmissionNonceCache::without_floor(nonce_ttl, config.nonce_cache_capacity)
             },
             slots: Arc::new(Semaphore::new(config.max_connections)),
+            secrets: parking_lot::RwLock::new(vec![config.secret.clone()]),
             config,
             peers: Mutex::new(HashMap::new()),
             buckets: Mutex::new(HashMap::new()),
@@ -227,6 +241,57 @@ impl RelayServer {
     /// 当前在线（已注册）peer 数。
     pub fn online_count(&self) -> usize {
         self.state.peers.lock().len()
+    }
+
+    /// Replace the set of accepted admission secrets (group key rotation).
+    ///
+    /// New registrations must use one of `secrets`. Connections that registered with
+    /// a secret that is no longer in the set are closed at once (close code 3,
+    /// "admission key retired"), so a revoked device holding only a retired key loses
+    /// relay access immediately rather than at its next reconnect. Returns the number
+    /// of evicted connections.
+    pub fn set_admission_secrets(&self, secrets: Vec<Vec<u8>>) -> CoreResult<usize> {
+        if secrets.is_empty() || secrets.iter().any(|s| s.len() < 16) {
+            return Err(CoreError::Config(
+                "at least one admission secret of >= 16 bytes is required".into(),
+            ));
+        }
+        let fps: Vec<[u8; 32]> = secrets.iter().map(|s| secret_fingerprint(s)).collect();
+        *self.state.secrets.write() = secrets;
+        let mut evicted = 0;
+        self.state.peers.lock().retain(|peer, pc| {
+            if fps.contains(&pc.secret_fp) {
+                true
+            } else {
+                info!(peer = %peer, "admission key retired: closing relay connection");
+                pc.conn.close(3u32.into(), b"admission key retired");
+                evicted += 1;
+                false
+            }
+        });
+        Ok(evicted)
+    }
+
+    /// How many registered devices use each accepted admission secret, in the order
+    /// of the current secret list. Lets an operator see when every remaining device
+    /// has moved to a rotated key before retiring the old one.
+    pub fn admission_secret_usage(&self) -> Vec<usize> {
+        let fps: Vec<[u8; 32]> = self
+            .state
+            .secrets
+            .read()
+            .iter()
+            .map(|s| secret_fingerprint(s))
+            .collect();
+        let peers = self.state.peers.lock();
+        fps.iter()
+            .map(|fp| peers.values().filter(|p| p.secret_fp == *fp).count())
+            .collect()
+    }
+
+    /// Number of accepted admission secrets.
+    pub fn admission_secret_count(&self) -> usize {
+        self.state.secrets.read().len()
     }
 
     /// 当前 admission nonce 缓存条目数（监控用）。
@@ -307,12 +372,12 @@ async fn handle_connection(state: Arc<State>, conn: Connection) {
         Some((send_first(&state, &mut send, first).await?, send, recv))
     })
     .await;
-    let Ok(Some((peer, send, recv))) = accepted else {
+    let Ok(Some(((peer, fp), send, recv))) = accepted else {
         debug!(%remote, "relay 注册失败或超时");
         conn.close(1u32.into(), b"register failed");
         return;
     };
-    serve_peer(state, conn, peer, send, recv).await;
+    serve_peer(state, conn, peer, fp, send, recv).await;
 }
 
 /// 处理第一条消息（必须是 Register）。成功返回注册身份。
@@ -320,17 +385,34 @@ async fn send_first(
     state: &State,
     send: &mut quinn::SendStream,
     first: RelayMessage,
-) -> Option<PeerId> {
+) -> Option<(PeerId, [u8; 32])> {
     let RelayMessage::Register(proof) = first else {
         return None;
     };
-    match verify_proof_with_replay(
-        &proof,
-        &state.config.secret,
-        state.config.proof_max_age_secs,
-        &state.nonces,
-    ) {
-        Ok(peer) => Some(peer),
+    let verdict = {
+        let secrets = state.secrets.read().clone();
+        let mut last_err = None;
+        let mut ok = None;
+        for secret in &secrets {
+            match verify_proof(&proof, secret, state.config.proof_max_age_secs) {
+                Ok(peer) => {
+                    ok = Some((peer, secret_fingerprint(secret)));
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        match ok {
+            Some(v) => state
+                .nonces
+                .check_and_insert(&proof.nonce, proof.timestamp_ms)
+                .map(|()| v),
+            None => Err(last_err
+                .unwrap_or_else(|| CoreError::Crypto("no admission secret configured".into()))),
+        }
+    };
+    match verdict {
+        Ok(v) => Some(v),
         Err(e) => {
             warn!(error = %e, "relay 拒绝注册");
             let _ = write_message(
@@ -350,6 +432,7 @@ async fn serve_peer(
     state: Arc<State>,
     conn: Connection,
     peer: PeerId,
+    secret_fp: [u8; 32],
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {
@@ -359,6 +442,17 @@ async fn serve_peer(
     let _ = tx.try_send(RelayMessage::RegisterOk);
     let others: Vec<PeerId> = {
         let mut peers = state.peers.lock();
+        // The key may have been retired while this registration was being verified.
+        if !state
+            .secrets
+            .read()
+            .iter()
+            .any(|k| secret_fingerprint(k) == secret_fp)
+        {
+            drop(peers);
+            conn.close(3u32.into(), b"admission key retired");
+            return;
+        }
         let others: Vec<PeerId> = peers.keys().filter(|p| **p != peer).cloned().collect();
         if let Some(old) = peers.insert(
             peer.clone(),
@@ -366,6 +460,7 @@ async fn serve_peer(
                 tx: tx.clone(),
                 token,
                 conn: conn.clone(),
+                secret_fp,
             },
         ) {
             debug!(peer = %peer, "同一设备重新注册，关闭旧连接");

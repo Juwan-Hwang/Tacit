@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::mesh::{fast_config, pid, Mesh, Rng};
@@ -60,9 +61,7 @@ fn reconnect_sends_only_missing_operations() {
     assert!(m.node(1).text("doc", "b7").ends_with("[edit from 2]"));
     assert!(m.node(2).text("doc", "b3").ends_with("[edit from 1]"));
     assert_eq!(m.node(1).text("doc", "new-on-2"), "fresh block");
-    // v0.2 re-sent every changed block as a full snapshot on reconnect (and every
-    // block on the runtime path). The digest exchange must send far less than one
-    // full copy of the document.
+    // The digest exchange must send far less than one full copy of the document.
     assert!(
         sent * 10 < full,
         "reconnect sent {sent} data bytes, a full copy is {full}"
@@ -136,13 +135,28 @@ fn anti_entropy_disabled_does_not_heal_lost_frames() {
         ..fast_config(p)
     });
     m.node(1).create_doc("doc", &["a"]);
+    // Give the block content before the drop window: a registered-but-empty block
+    // is fetched by the pending-fetch queue (a separate, intended repair path),
+    // which would heal the loss below on its own.
+    m.node(1).edit("doc", "a", "base ");
     m.link(1, 2);
     assert!(m.settle(Duration::from_secs(10)));
+    assert_eq!(m.node(2).text("doc", "a"), "base ");
     m.hub.set_drop_rate(1.0);
+    let sent_before = m.hub.stats.data_frames.load(Ordering::SeqCst);
     m.node(1).edit("doc", "a", "lost");
+    // Edits may be batched on a timer: keep stepping until the edit has actually
+    // gone out (and been dropped), otherwise it would simply be sent after the
+    // drop window closes.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while m.hub.stats.data_frames.load(Ordering::SeqCst) == sent_before {
+        assert!(std::time::Instant::now() < deadline, "edit was never sent");
+        m.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     m.run_quiet(10);
     m.hub.set_drop_rate(0.0);
-    assert!(!m.settle(Duration::from_millis(400)));
+    assert!(!m.settle(Duration::from_millis(400)), "{}", m.dump());
     // A reconnect still repairs it (delta-on-reconnect).
     m.unlink(1, 2);
     m.run_quiet(5);
@@ -307,9 +321,8 @@ fn run_random(seed: u64) {
     }
 }
 
-/// Regression (0.2): after a restart the MetaDoc was restored from the *latest*
-/// snapshot row of the document, which is usually a block snapshot, so the block
-/// list vanished until a peer re-sent the MetaDoc.
+/// After a restart the MetaDoc must be restored from its own snapshot row, not
+/// from the latest snapshot of the document (usually a block snapshot).
 #[test]
 fn meta_doc_survives_restart_after_block_writes() {
     use tacit_core::{BlockKind, PeerId};

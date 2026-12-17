@@ -71,6 +71,9 @@ jobs:
         run: cargo test --workspace --locked --no-run
       - name: Run tests
         run: cargo test --workspace --locked --no-fail-fast
+      - name: Run tests (all features)
+        if: runner.os == 'Linux'
+        run: cargo test --workspace --all-features --locked --no-fail-fast
 
   sqlcipher:
     name: test (SQLCipher, Linux)
@@ -173,6 +176,78 @@ jobs:
         run: |
           cargo build -p tacit-ffi --features sqlcipher --target ${{ matrix.target }} --locked --release
           ls -l target/${{ matrix.target }}/release/libtacit_ffi.a
+
+  android-emulator:
+    name: Android emulator tests (x86_64, API 30)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add Rust target
+        run: rustup target add x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-emulator
+      - name: Build test executables (incl. SQLCipher with vendored OpenSSL)
+        run: |
+          # Plain cargo with the NDK toolchain (cargo-ndk consumes cargo's JSON
+          # output itself, so the test executable paths would be lost).
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:?NDK not found on runner}"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          tc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="$tc:$PATH"
+          export CC_x86_64_linux_android="$tc/x86_64-linux-android24-clang"
+          export CXX_x86_64_linux_android="$tc/x86_64-linux-android24-clang++"
+          export AR_x86_64_linux_android="$tc/llvm-ar"
+          export RANLIB_x86_64_linux_android="$tc/llvm-ranlib"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+          cargo test --target x86_64-linux-android --locked --no-run --message-format=json \
+            -p tacit-crypto -p tacit-store -p tacit-transport-quic -p tacit-transport-relay -p tacit-ffi \
+            --features tacit-store/sqlcipher-vendored-openssl,tacit-ffi/sqlcipher-vendored-openssl \
+            > build.json
+          ci/list-test-executables.sh < build.json > tests.txt
+          cat tests.txt
+          test -s tests.txt
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run tests on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          script: ci/android-run-tests.sh tests.txt
+
+  ios-simulator:
+    name: iOS simulator tests (aarch64-apple-ios-sim)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add Rust target
+        run: rustup target add aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-simulator
+      - name: Build test executables (incl. SQLCipher with CommonCrypto)
+        run: |
+          cargo test --target aarch64-apple-ios-sim --locked --no-run --message-format=json \
+            -p tacit-crypto -p tacit-store -p tacit-transport-quic -p tacit-transport-relay -p tacit-ffi \
+            --features tacit-store/sqlcipher,tacit-ffi/sqlcipher \
+            > build.json
+          ci/list-test-executables.sh < build.json > tests.txt
+          cat tests.txt
+      - name: Run tests in the simulator
+        run: ci/ios-sim-run-tests.sh tests.txt
 
   deny:
     name: cargo-deny
