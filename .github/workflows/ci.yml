@@ -71,6 +71,9 @@ jobs:
         run: cargo test --workspace --locked --no-run
       - name: Run tests
         run: cargo test --workspace --locked --no-fail-fast
+      - name: Run tests (all features)
+        if: runner.os == 'Linux'
+        run: cargo test --workspace --all-features --locked --no-fail-fast
 
   sqlcipher:
     name: test (SQLCipher, Linux)
