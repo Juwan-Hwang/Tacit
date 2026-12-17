@@ -1,173 +1,273 @@
-//! SMS 分片 / 重组 codec。
+//! SMS segment codec: how one link message is cut into SMS and how the pieces
+//! are recognised again. Pure functions, no state.
 //!
-//! Data SMS 单条二进制 payload 上限 140 字节（GSM 03.40 TP-UD）。
+//! # Segment formats (version 1)
 //!
-//! 本 codec 实现自定义的简单分片协议（不依赖 UDH）：
-//! - 每段前 4 字节为头：
-//!   `segment_index(u8) | total_segments(u8) | message_id(u8) | frame_type(u8)`
-//! - 后续为有效载荷切片（每段最多 136 字节）
-//! - `message_id` 由发送端分配，用于区分并发分片流
-//! - `frame_type` 区分控制帧（0x01）与数据帧（0x02），接收端据此分路重组
+//! Every segment starts with `ver_kind = (1 << 4) | kind`:
 //!
-//! 接收端按 `(message_id, frame_type, segment_index)` 重组，
-//! 收齐 `total_segments` 段后拼接还原。
+//! ```text
+//! DATA  ver_kind(0x10) msg_id(u32 BE) index(u8) count(u8) payload
+//! ACK   ver_kind(0x11) n(u8, 1..=MAX_ACK_IDS) msg_id(u32 BE) × n
+//! NACK  ver_kind(0x12) msg_id(u32 BE) count(u8) received_bitmap(ceil(count/8))
+//! ```
 //!
-//! 段数上限 255（u8 范围 1..=255），超过则拒绝。
+//! - `msg_id` is random per message and sender; `index < count ≤ MAX_SEGMENTS`.
+//! - ACK confirms completely received messages; NACK lists which segments of a
+//!   partially received message arrived (bit `i` of byte `i / 8`, LSB first), so
+//!   the sender repeats only the missing ones.
+//!
+//! # Carriers
+//!
+//! - **Data SMS** (port-addressed binary SMS, Android `sendDataMessage`): one
+//!   segment per SMS, at most [`DATA_SMS_CAPACITY`] bytes (140 bytes of user data
+//!   minus the 7-byte port-addressing header the platform adds).
+//! - **Text fallback** (for carriers or devices without data SMS): the segment as
+//!   standard base64 behind the [`TEXT_PREFIX`], at most 160 GSM-7 characters
+//!   ([`TEXT_SMS_CAPACITY`] = 117 segment bytes). Every character used is in the
+//!   GSM 03.38 basic alphabet, so the message is never sent as UCS-2.
 
-use tacit_core::{CoreError, CoreResult};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 
-/// 单条 SMS 二进制 payload 最大长度（字节）。
-pub const MAX_SMS_PAYLOAD_LEN: usize = 140;
+/// Format version.
+pub const VERSION: u8 = 1;
+const K_DATA: u8 = 0;
+const K_ACK: u8 = 1;
+const K_NACK: u8 = 2;
 
-/// 多段 SMS 每段有效载荷最大长度（扣除 4 字节分片头）。
-pub const MAX_SEGMENT_PAYLOAD_LEN: usize = MAX_SMS_PAYLOAD_LEN - SEGMENT_HEADER_LEN;
+/// DATA segment header bytes.
+pub const DATA_HEADER: usize = 1 + 4 + 1 + 1;
+/// Largest number of segments one message may have.
+pub const MAX_SEGMENTS: usize = 64;
+/// Largest number of message ids in one ACK.
+pub const MAX_ACK_IDS: usize = 24;
+/// Segment bytes in one data SMS.
+pub const DATA_SMS_CAPACITY: usize = 133;
+/// Prefix of text-fallback SMS.
+pub const TEXT_PREFIX: &str = "TC1:";
+/// GSM-7 characters in one single-part text SMS.
+pub const TEXT_SMS_CHARS: usize = 160;
+/// Segment bytes in one text-fallback SMS (156 base64 characters).
+pub const TEXT_SMS_CAPACITY: usize = (TEXT_SMS_CHARS - TEXT_PREFIX.len()) / 4 * 3;
 
-/// 分片头长度。
-const SEGMENT_HEADER_LEN: usize = 4;
-
-/// 分片头中 index 的最大值（含）。
-pub const MAX_SEGMENT_INDEX: u8 = 255;
-
-/// 帧类型：控制帧。
-pub const FRAME_TYPE_CONTROL: u8 = 0x01;
-
-/// 帧类型：数据帧。
-pub const FRAME_TYPE_DATA: u8 = 0x02;
-
-/// 分片头解析结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SegmentHeader {
-    /// Segment index.
-    pub index: u8,
-    /// Number of segments.
-    pub total: u8,
-    /// Message identifier shared by all segments.
-    pub message_id: u8,
-    /// Frame type of the reassembled message.
-    pub frame_type: u8,
+/// One decoded segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Segment {
+    /// A piece of a message.
+    Data {
+        /// Message id.
+        msg_id: u32,
+        /// Position of this piece.
+        index: u8,
+        /// Number of pieces.
+        count: u8,
+        /// The bytes.
+        payload: Vec<u8>,
+    },
+    /// These messages arrived completely.
+    Ack(Vec<u32>),
+    /// Which segments of a message arrived so far.
+    Nack {
+        /// Message id.
+        msg_id: u32,
+        /// Number of pieces.
+        count: u8,
+        /// `received[i]`: segment `i` arrived.
+        received: Vec<bool>,
+    },
 }
 
-/// 分片 codec：将 payload 切分为 SMS 段，或从段重组 payload。
-#[derive(Debug, Clone, Default)]
-pub struct SmsSegmentCodec;
+/// Why a segment could not be decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecError {
+    /// Empty or truncated.
+    Truncated,
+    /// Unknown version or kind.
+    Unknown,
+    /// Field values out of range.
+    Invalid,
+    /// Not a Tacit text message (missing prefix) or bad base64.
+    NotTacit,
+}
 
-impl SmsSegmentCodec {
-    /// 将 payload 分片为若干 SMS 段。
-    ///
-    /// - `message_id`：0..=255，由调用端分配，用于区分并发分片流
-    /// - `frame_type`：`FRAME_TYPE_CONTROL` 或 `FRAME_TYPE_DATA`
-    /// - 返回的每个 `Vec<u8>` 长度 ≤ [`MAX_SMS_PAYLOAD_LEN`]
-    ///
-    /// 若 payload 为空，返回单个空段（`total=1, index=0`）。
-    pub fn segment(payload: &[u8], message_id: u8, frame_type: u8) -> CoreResult<Vec<Vec<u8>>> {
-        if payload.is_empty() {
-            return Ok(vec![vec![0, 1, message_id, frame_type]]);
-        }
-
-        let total = payload.len().div_ceil(MAX_SEGMENT_PAYLOAD_LEN);
-        // u8 范围为 0..=255，但 total=0 无意义，total=256 会溢出为 0。
-        // 因此最大允许 255 段（index 0..=254）。
-        if total > MAX_SEGMENT_INDEX as usize {
-            return Err(CoreError::Transport(format!(
-                "payload 过大，需 {} 段，超过最大段数 {}",
-                total, MAX_SEGMENT_INDEX
-            )));
-        }
-        let total_u8 = total as u8;
-
-        let mut segments = Vec::with_capacity(total);
-        for (i, chunk) in payload.chunks(MAX_SEGMENT_PAYLOAD_LEN).enumerate() {
-            let mut seg = Vec::with_capacity(SEGMENT_HEADER_LEN + chunk.len());
-            seg.push(i as u8); // segment_index
-            seg.push(total_u8); // total_segments
-            seg.push(message_id); // message_id
-            seg.push(frame_type); // frame_type
-            seg.extend_from_slice(chunk);
-            segments.push(seg);
-        }
-        Ok(segments)
-    }
-
-    /// 解析单段的分片头。
-    pub fn parse_header(seg: &[u8]) -> CoreResult<SegmentHeader> {
-        if seg.len() < SEGMENT_HEADER_LEN {
-            return Err(CoreError::Transport(format!(
-                "分片过短: {} 字节 (最少 {})",
-                seg.len(),
-                SEGMENT_HEADER_LEN
-            )));
-        }
-        Ok(SegmentHeader {
-            index: seg[0],
-            total: seg[1],
-            message_id: seg[2],
-            frame_type: seg[3],
+impl std::fmt::Display for CodecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Truncated => "truncated SMS segment",
+            Self::Unknown => "unknown SMS segment version or kind",
+            Self::Invalid => "invalid SMS segment",
+            Self::NotTacit => "not a Tacit SMS",
         })
     }
+}
 
-    /// 重组 SMS 段为完整 payload。
-    ///
-    /// - 所有段必须具有相同的 `message_id` 和 `frame_type`
-    /// - 段数必须等于 `total_segments`
-    /// - 段索引必须 0..total 连续
-    ///
-    /// 返回重组后的 payload。
-    pub fn reassemble(segments: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
-        if segments.is_empty() {
-            return Err(CoreError::Transport("无分片可重组".into()));
-        }
+impl std::error::Error for CodecError {}
 
-        // 解析头部
-        let headers: Vec<SegmentHeader> = segments
-            .iter()
-            .map(|s| Self::parse_header(s))
-            .collect::<CoreResult<Vec<_>>>()?;
+/// Segment payload bytes per SMS for a carrier capacity.
+pub fn payload_per_segment(capacity: usize) -> usize {
+    capacity.saturating_sub(DATA_HEADER)
+}
 
-        // 校验 message_id + frame_type + total 一致
-        let msg_id = headers[0].message_id;
-        let ftype = headers[0].frame_type;
-        let total = headers[0].total;
-        if !headers
-            .iter()
-            .all(|h| h.message_id == msg_id && h.frame_type == ftype && h.total == total)
-        {
-            return Err(CoreError::Transport(
-                "分片元数据 (message_id, frame_type, total) 不一致".into(),
-            ));
-        }
+/// Number of segments `len` message bytes need.
+pub fn segments_for(len: usize, capacity: usize) -> usize {
+    let per = payload_per_segment(capacity).max(1);
+    len.div_ceil(per).max(1)
+}
 
-        if segments.len() != total as usize {
-            return Err(CoreError::Transport(format!(
-                "分片数不匹配: 期望 {} 段，实际 {} 段",
-                total,
-                segments.len()
-            )));
-        }
-
-        // 按 index 排序
-        let mut indexed: Vec<(u8, &[u8])> = segments
-            .iter()
-            .map(|s| (s[0], &s[SEGMENT_HEADER_LEN..]))
-            .collect();
-        indexed.sort_by_key(|(i, _)| *i);
-
-        // 校验连续性
-        for (expected, (actual, _)) in indexed.iter().enumerate() {
-            if *actual != expected as u8 {
-                return Err(CoreError::Transport(format!(
-                    "分片索引不连续: 期望 {}，实际 {}",
-                    expected, actual
-                )));
-            }
-        }
-
-        let total_len: usize = indexed.iter().map(|(_, data)| data.len()).sum();
-        let mut out = Vec::with_capacity(total_len);
-        for (_, data) in indexed {
-            out.extend_from_slice(data);
-        }
-        Ok(out)
+/// Cut a message into DATA segments of at most `capacity` bytes each. `None` if
+/// the capacity is too small or the message needs more than `max_segments`
+/// (≤ [`MAX_SEGMENTS`]).
+pub fn split(
+    msg_id: u32,
+    msg: &[u8],
+    capacity: usize,
+    max_segments: usize,
+) -> Option<Vec<Vec<u8>>> {
+    let per = payload_per_segment(capacity);
+    if per == 0 {
+        return None;
     }
+    let count = segments_for(msg.len(), capacity);
+    if count > max_segments.min(MAX_SEGMENTS) {
+        return None;
+    }
+    let count_u8 = u8::try_from(count).ok()?;
+    let mut out = Vec::with_capacity(count);
+    let mut chunks: Vec<&[u8]> = msg.chunks(per).collect();
+    if chunks.is_empty() {
+        chunks.push(&[]);
+    }
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let mut s = Vec::with_capacity(DATA_HEADER + chunk.len());
+        s.push((VERSION << 4) | K_DATA);
+        s.extend_from_slice(&msg_id.to_be_bytes());
+        s.push(u8::try_from(i).ok()?);
+        s.push(count_u8);
+        s.extend_from_slice(chunk);
+        out.push(s);
+    }
+    Some(out)
+}
+
+/// Encode an ACK (at most [`MAX_ACK_IDS`] ids are taken).
+pub fn encode_ack(ids: &[u32]) -> Vec<u8> {
+    let ids = &ids[..ids.len().min(MAX_ACK_IDS)];
+    let mut s = Vec::with_capacity(2 + ids.len() * 4);
+    s.push((VERSION << 4) | K_ACK);
+    s.push(ids.len() as u8);
+    for id in ids {
+        s.extend_from_slice(&id.to_be_bytes());
+    }
+    s
+}
+
+/// Encode a NACK. `received.len()` is the message's segment count.
+pub fn encode_nack(msg_id: u32, received: &[bool]) -> Option<Vec<u8>> {
+    let count = u8::try_from(received.len()).ok()?;
+    if count == 0 || received.len() > MAX_SEGMENTS {
+        return None;
+    }
+    let mut s = vec![(VERSION << 4) | K_NACK];
+    s.extend_from_slice(&msg_id.to_be_bytes());
+    s.push(count);
+    let mut bitmap = vec![0u8; received.len().div_ceil(8)];
+    for (i, r) in received.iter().enumerate() {
+        if *r {
+            bitmap[i / 8] |= 1 << (i % 8);
+        }
+    }
+    s.extend_from_slice(&bitmap);
+    Some(s)
+}
+
+/// Decode one segment.
+pub fn decode(buf: &[u8]) -> Result<Segment, CodecError> {
+    let (&vk, rest) = buf.split_first().ok_or(CodecError::Truncated)?;
+    if vk >> 4 != VERSION {
+        return Err(CodecError::Unknown);
+    }
+    match vk & 0x0f {
+        K_DATA => {
+            if rest.len() < DATA_HEADER - 1 {
+                return Err(CodecError::Truncated);
+            }
+            let msg_id = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            let (index, count) = (rest[4], rest[5]);
+            if count == 0 || usize::from(count) > MAX_SEGMENTS || index >= count {
+                return Err(CodecError::Invalid);
+            }
+            Ok(Segment::Data {
+                msg_id,
+                index,
+                count,
+                payload: rest[6..].to_vec(),
+            })
+        }
+        K_ACK => {
+            let (&n, ids) = rest.split_first().ok_or(CodecError::Truncated)?;
+            let n = usize::from(n);
+            if n == 0 || n > MAX_ACK_IDS {
+                return Err(CodecError::Invalid);
+            }
+            if ids.len() != n * 4 {
+                return Err(CodecError::Truncated);
+            }
+            Ok(Segment::Ack(
+                ids.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_be_bytes(*c))
+                    .collect(),
+            ))
+        }
+        K_NACK => {
+            if rest.len() < 5 {
+                return Err(CodecError::Truncated);
+            }
+            let msg_id = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            let count = rest[4];
+            let c = usize::from(count);
+            if c == 0 || c > MAX_SEGMENTS {
+                return Err(CodecError::Invalid);
+            }
+            let bitmap = &rest[5..];
+            if bitmap.len() != c.div_ceil(8) {
+                return Err(CodecError::Truncated);
+            }
+            let received = (0..c)
+                .map(|i| bitmap[i / 8] & (1 << (i % 8)) != 0)
+                .collect();
+            Ok(Segment::Nack {
+                msg_id,
+                count,
+                received,
+            })
+        }
+        _ => Err(CodecError::Unknown),
+    }
+}
+
+/// Wrap a segment for the text fallback. `None` if it does not fit one SMS.
+pub fn to_text(segment: &[u8]) -> Option<String> {
+    if segment.len() > TEXT_SMS_CAPACITY {
+        return None;
+    }
+    let mut s = String::with_capacity(TEXT_SMS_CHARS);
+    s.push_str(TEXT_PREFIX);
+    STANDARD.encode_string(segment, &mut s);
+    Some(s)
+}
+
+/// Unwrap a text-fallback SMS. Texts without the prefix are not Tacit's.
+pub fn from_text(text: &str) -> Result<Vec<u8>, CodecError> {
+    let body = text
+        .trim()
+        .strip_prefix(TEXT_PREFIX)
+        .ok_or(CodecError::NotTacit)?;
+    if body.len() > TEXT_SMS_CHARS {
+        return Err(CodecError::NotTacit);
+    }
+    STANDARD.decode(body).map_err(|_| CodecError::NotTacit)
 }
 
 #[cfg(test)]
@@ -175,129 +275,91 @@ mod tests {
     use super::*;
 
     #[test]
-    fn segment_single_small_payload() {
-        let payload = vec![1, 2, 3];
-        let segs = SmsSegmentCodec::segment(&payload, 42, FRAME_TYPE_CONTROL).unwrap();
-        assert_eq!(segs.len(), 1);
-        assert_eq!(segs[0][0], 0); // index
-        assert_eq!(segs[0][1], 1); // total
-        assert_eq!(segs[0][2], 42); // message_id
-        assert_eq!(segs[0][3], FRAME_TYPE_CONTROL); // frame_type
-        assert_eq!(&segs[0][4..], &[1, 2, 3]);
-    }
-
-    #[test]
-    fn segment_empty_payload() {
-        let segs = SmsSegmentCodec::segment(&[], 0, FRAME_TYPE_DATA).unwrap();
-        assert_eq!(segs.len(), 1);
-        assert_eq!(segs[0][1], 1); // total = 1
-        assert_eq!(segs[0][3], FRAME_TYPE_DATA); // frame_type
-    }
-
-    #[test]
-    fn segment_multi_part() {
-        // 136 * 2 + 1 = 273 bytes -> 3 segments
-        let payload = vec![0xAB; MAX_SEGMENT_PAYLOAD_LEN * 2 + 1];
-        let segs = SmsSegmentCodec::segment(&payload, 7, FRAME_TYPE_DATA).unwrap();
-        assert_eq!(segs.len(), 3);
-        assert_eq!(segs[0][1], 3); // total
-        assert_eq!(segs[1][0], 1); // index
-        assert_eq!(segs[2][0], 2); // index
-                                   // 每段不超过 140 字节
-        for seg in &segs {
-            assert!(seg.len() <= MAX_SMS_PAYLOAD_LEN);
+    fn split_and_decode_roundtrip() {
+        let msg: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
+        let segs = split(7, &msg, DATA_SMS_CAPACITY, MAX_SEGMENTS).unwrap();
+        assert_eq!(segs.len(), segments_for(msg.len(), DATA_SMS_CAPACITY));
+        let mut back = Vec::new();
+        for (i, s) in segs.iter().enumerate() {
+            assert!(s.len() <= DATA_SMS_CAPACITY);
+            match decode(s).unwrap() {
+                Segment::Data {
+                    msg_id,
+                    index,
+                    count,
+                    payload,
+                } => {
+                    assert_eq!(
+                        (msg_id, usize::from(index), usize::from(count)),
+                        (7, i, segs.len())
+                    );
+                    back.extend(payload);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
         }
+        assert_eq!(back, msg);
     }
 
     #[test]
-    fn reassemble_roundtrip() {
-        let payload = vec![0x42; 300];
-        let segs = SmsSegmentCodec::segment(&payload, 99, FRAME_TYPE_CONTROL).unwrap();
-        let reassembled = SmsSegmentCodec::reassemble(&segs).unwrap();
-        assert_eq!(reassembled, payload);
+    fn empty_message_is_one_segment() {
+        let segs = split(1, &[], DATA_SMS_CAPACITY, 4).unwrap();
+        assert_eq!(segs.len(), 1);
     }
 
     #[test]
-    fn reassemble_single() {
-        let payload = vec![1, 2, 3];
-        let segs = SmsSegmentCodec::segment(&payload, 0, FRAME_TYPE_CONTROL).unwrap();
-        let out = SmsSegmentCodec::reassemble(&segs).unwrap();
-        assert_eq!(out, payload);
+    fn too_many_segments_is_refused() {
+        assert!(split(1, &[0u8; 1000], DATA_SMS_CAPACITY, 4).is_none());
+        assert!(split(1, &[0u8; 10], DATA_HEADER, 4).is_none());
     }
 
     #[test]
-    fn reassemble_empty() {
-        let segs = SmsSegmentCodec::segment(&[], 0, FRAME_TYPE_DATA).unwrap();
-        let out = SmsSegmentCodec::reassemble(&segs).unwrap();
-        assert!(out.is_empty());
+    fn ack_and_nack_roundtrip() {
+        assert_eq!(
+            decode(&encode_ack(&[1, 2, 3])).unwrap(),
+            Segment::Ack(vec![1, 2, 3])
+        );
+        let ids: Vec<u32> = (0..100).collect();
+        match decode(&encode_ack(&ids)).unwrap() {
+            Segment::Ack(v) => assert_eq!(v.len(), MAX_ACK_IDS),
+            other => panic!("unexpected {other:?}"),
+        }
+        let rx = vec![
+            true, false, true, true, false, false, false, false, true, false,
+        ];
+        let n = encode_nack(9, &rx).unwrap();
+        assert_eq!(
+            decode(&n).unwrap(),
+            Segment::Nack {
+                msg_id: 9,
+                count: 10,
+                received: rx
+            }
+        );
     }
 
     #[test]
-    fn reassemble_rejects_missing_segment() {
-        let payload = vec![0xFF; MAX_SEGMENT_PAYLOAD_LEN * 2 + 1];
-        let mut segs = SmsSegmentCodec::segment(&payload, 1, FRAME_TYPE_DATA).unwrap();
-        segs.remove(1); // 丢掉中间段
-        let result = SmsSegmentCodec::reassemble(&segs);
-        assert!(result.is_err());
+    fn text_fallback_fits_one_gsm7_sms() {
+        let seg = vec![0xffu8; TEXT_SMS_CAPACITY];
+        let t = to_text(&seg).unwrap();
+        assert!(t.len() <= TEXT_SMS_CHARS);
+        assert!(t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+/=:".contains(c)));
+        assert_eq!(from_text(&t).unwrap(), seg);
+        assert!(to_text(&[0u8; TEXT_SMS_CAPACITY + 1]).is_none());
+        assert_eq!(from_text("see you at 8"), Err(CodecError::NotTacit));
+        assert_eq!(from_text("TC1:@@@"), Err(CodecError::NotTacit));
     }
 
     #[test]
-    fn reassemble_rejects_mixed_message_id() {
-        // 需要多段才能检测 message_id 不一致
-        let payload = vec![0xAB; MAX_SEGMENT_PAYLOAD_LEN * 2 + 1];
-        let mut segs = SmsSegmentCodec::segment(&payload, 1, FRAME_TYPE_CONTROL).unwrap();
-        assert!(segs.len() >= 2);
-        segs[1][2] = 2; // 篡改第二段的 message_id
-        let result = SmsSegmentCodec::reassemble(&segs);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn reassemble_rejects_mixed_frame_type() {
-        let payload = vec![0xAB; MAX_SEGMENT_PAYLOAD_LEN * 2 + 1];
-        let mut segs = SmsSegmentCodec::segment(&payload, 1, FRAME_TYPE_CONTROL).unwrap();
-        assert!(segs.len() >= 2);
-        segs[1][3] = FRAME_TYPE_DATA; // 篡改第二段的 frame_type
-        let result = SmsSegmentCodec::reassemble(&segs);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn parse_header_works() {
-        let segs = SmsSegmentCodec::segment(&[1, 2, 3], 42, FRAME_TYPE_DATA).unwrap();
-        let hdr = SmsSegmentCodec::parse_header(&segs[0]).unwrap();
-        assert_eq!(hdr.index, 0);
-        assert_eq!(hdr.total, 1);
-        assert_eq!(hdr.message_id, 42);
-        assert_eq!(hdr.frame_type, FRAME_TYPE_DATA);
-    }
-
-    #[test]
-    fn segment_rejects_oversized() {
-        // 255 段 * 136 = 34680 bytes：允许
-        // 256 段会 u8 溢出为 0，现在被拒绝
-        // 257 段同样超出
-        let payload = vec![0x00; MAX_SEGMENT_PAYLOAD_LEN * 257];
-        let result = SmsSegmentCodec::segment(&payload, 0, FRAME_TYPE_DATA);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn segment_rejects_exactly_256_segments() {
-        // 256 段时 total as u8 = 0，导致接收端永远无法重组
-        // 修复后应拒绝 256 段
-        let payload = vec![0x00; MAX_SEGMENT_PAYLOAD_LEN * 256];
-        let result = SmsSegmentCodec::segment(&payload, 0, FRAME_TYPE_DATA);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn segment_allows_exactly_255_segments() {
-        // 255 段是最大允许值（index 0..=254）
-        let payload = vec![0x00; MAX_SEGMENT_PAYLOAD_LEN * 255];
-        let segs = SmsSegmentCodec::segment(&payload, 0, FRAME_TYPE_DATA).unwrap();
-        assert_eq!(segs.len(), 255);
-        assert_eq!(segs[0][1], 255); // total = 255
-        assert_eq!(segs[254][0], 254); // last index = 254
+    fn malformed_input_is_rejected() {
+        assert_eq!(decode(&[]), Err(CodecError::Truncated));
+        assert_eq!(decode(&[0x20]), Err(CodecError::Unknown));
+        assert_eq!(decode(&[0x1f]), Err(CodecError::Unknown));
+        assert_eq!(decode(&[0x10, 0, 0, 0, 1, 3, 3]), Err(CodecError::Invalid));
+        assert_eq!(decode(&[0x10, 0, 0, 0, 1, 0, 0]), Err(CodecError::Invalid));
+        assert_eq!(decode(&[0x11, 2, 0, 0, 0, 1]), Err(CodecError::Truncated));
+        assert_eq!(decode(&[0x12, 0, 0, 0, 1, 9]), Err(CodecError::Truncated));
     }
 }

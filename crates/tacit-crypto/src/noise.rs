@@ -99,6 +99,8 @@ struct NonceCacheInner {
 /// 内部使用 `parking_lot::Mutex`（无中毒，无 `.unwrap()`）。
 pub struct NonceCache {
     inner: Mutex<NonceCacheInner>,
+    /// Accepted clock difference for handshake timestamps, in seconds.
+    window_secs: u64,
 }
 
 impl Default for NonceCache {
@@ -108,15 +110,29 @@ impl Default for NonceCache {
 }
 
 impl NonceCache {
-    /// 创建空的 nonce 缓存。
+    /// 创建空的 nonce 缓存（时间窗口 ±60 s）。
     pub fn new() -> Self {
+        Self::with_window(std::time::Duration::from_secs(REPLAY_WINDOW_SECS))
+    }
+
+    /// Empty cache accepting handshakes whose timestamp is within `window` of the
+    /// local clock. Carriers with long delivery delays (SMS) need more than the
+    /// default 60 s; the nonce set keeps every entry for the whole window, so a
+    /// wider window also means more memory per handshake rate.
+    pub fn with_window(window: std::time::Duration) -> Self {
         Self {
+            window_secs: window.as_secs().max(1),
             inner: Mutex::new(NonceCacheInner {
                 set: HashSet::new(),
                 last_prune: None,
                 max_seen_timestamp: 0,
             }),
         }
+    }
+
+    /// The accepted clock difference for handshake timestamps.
+    pub fn window(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.window_secs)
     }
 
     /// 验证重放保护 payload：检查时间戳窗口 + nonce 唯一性。
@@ -127,6 +143,7 @@ impl NonceCache {
                 payload.len()
             )));
         }
+        let window = self.window_secs;
         let mut ts_bytes = [0u8; 8];
         ts_bytes.copy_from_slice(&payload[..8]);
         let timestamp = u64::from_be_bytes(ts_bytes);
@@ -141,15 +158,15 @@ impl NonceCache {
 
         // 时间窗口检查
         if timestamp > now {
-            if timestamp - now > REPLAY_WINDOW_SECS {
+            if timestamp - now > window {
                 return Err(CoreError::Crypto(format!(
-                    "握手时间戳超前过多 ({}s > {REPLAY_WINDOW_SECS}s)，拒绝",
+                    "握手时间戳超前过多 ({}s > {window}s)，拒绝",
                     timestamp - now
                 )));
             }
-        } else if now - timestamp > REPLAY_WINDOW_SECS {
+        } else if now - timestamp > window {
             return Err(CoreError::Crypto(format!(
-                "握手时间戳过期 ({}s > {REPLAY_WINDOW_SECS}s)，拒绝重放",
+                "握手时间戳过期 ({}s > {window}s)，拒绝重放",
                 now - timestamp
             )));
         }
@@ -160,7 +177,7 @@ impl NonceCache {
 
             // #13: 时钟回拨检测。
             // 注意：max_seen_timestamp 是全局的（跨所有 peer），不同 peer 间的正常时钟偏移
-            // 可能触发此警告。这是可接受的——REPLAY_WINDOW_SECS 已严格限制可接受的时间范围，
+            // 可能触发此警告。这是可接受的——window 已严格限制可接受的时间范围，
             // 此警告仅用于诊断，不影响接受/拒绝逻辑。
             //
             // 必须先检查回拨告警，再执行 reset——否则当回拨 > 120s 时，
@@ -181,7 +198,7 @@ impl NonceCache {
 
             // 2. 防止日志洪泛：如果 max_seen_timestamp 远超当前系统时间（NTP 回拨），
             //    将其重置为 now，避免后续每次握手都触发 warn 日志。
-            if guard.max_seen_timestamp > now + REPLAY_WINDOW_SECS {
+            if guard.max_seen_timestamp > now + window {
                 guard.max_seen_timestamp = now;
             } else if timestamp > guard.max_seen_timestamp {
                 guard.max_seen_timestamp = timestamp;
@@ -199,7 +216,7 @@ impl NonceCache {
             if should_prune || guard.set.len() >= MAX_NONCE_CACHE_ENTRIES {
                 guard.set.retain(|(ts_bytes, _)| {
                     let ts = u64::from_be_bytes(*ts_bytes);
-                    now.saturating_sub(ts) <= REPLAY_WINDOW_SECS
+                    now.saturating_sub(ts) <= window
                 });
                 guard.last_prune = Some(now_instant);
             }

@@ -6,22 +6,22 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Data SMS 实验性传输适配器（§2.2 / §11.1 优先级 X）"
-
-[features]
-default = []
+description = "SMS last-resort sync transport for Tacit (segmented data/text SMS, encrypted sessions, cost caps)"
 
 [dependencies]
 tacit-core.workspace = true
+tacit-crypto.workspace = true
+tacit-link.workspace = true
 tacit-transport.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
-bytes.workspace = true
 parking_lot.workspace = true
 async-trait = "0.1"
-serde.workspace = true
-serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+rand.workspace = true
+base64 = "0.22"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
+proptest.workspace = true

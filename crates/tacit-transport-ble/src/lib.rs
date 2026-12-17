@@ -1,31 +1,53 @@
-//! Tacit-transport-ble：BLE Presence 适配。
+//! Tacit-transport-ble: Bluetooth Low Energy as an authenticated sync path.
 //!
-//! 职责：
-//! - 仅广播/扫描 presence。
-//! - 支持最小 rendezvous hint。
-//! - 后台能力差异由平台层处理，不向上承诺数据面能力。
+//! Two paired devices in radio range sync over a GATT connection without any
+//! network infrastructure. Both devices act as central **and** peripheral; the
+//! layers are:
 //!
-//! 平台后端：
-//! - [`MockPresenceBackend`]：内存 mock，用于测试与单机回放。
-//! - [`BluerBackend`]（feature `linux-bluez`）：Linux bluez 真实 BLE 后端。
+//! | Layer | Module |
+//! |---|---|
+//! | discovery (rotating keyed tag), connection policy, duty-cycled scanning | [`transport`], [`gatt`] |
+//! | hybrid Noise session (same handshake as the relay E2E path), replay window, rekey | [`tacit_link::secure`] |
+//! | length-prefixed messages | [`tacit_link::framing`] |
+//! | reliable ordered byte stream, flow control, retransmission | [`tacit_link::arq`] |
+//! | GATT packets (one characteristic value = one packet) | [`backend`] |
+//!
+//! Backends:
+//!
+//! - [`loopback`]: simulated medium (MTU, loss, reordering, disconnects) for tests;
+//! - [`host`]: the host app drives its own BLE stack through callbacks (Android);
+//! - `bluez` feature, Linux: BlueZ over D-Bus (`bluer`);
+//! - `corebluetooth` feature, macOS/iOS: `CBCentralManager` + `CBPeripheralManager`;
+//! - `winrt` feature, Windows: `GattServiceProvider`, `BluetoothLEAdvertisementWatcher`,
+//!   `GattSession`.
 
 #![deny(missing_docs)]
 
 pub mod backend;
-pub mod platform;
-pub mod presence;
+pub mod gatt;
+pub mod host;
+mod link;
+pub mod loopback;
 pub mod transport;
 
-#[cfg(feature = "linux-bluez")]
-pub mod bluer_backend;
+#[cfg(all(feature = "corebluetooth", target_vendor = "apple"))]
+pub mod apple;
+#[cfg(all(feature = "bluez", target_os = "linux"))]
+pub mod bluez;
+#[cfg(all(feature = "winrt", target_os = "windows"))]
+pub mod winrt;
 
-pub use backend::{DiscoveryEvent, MockPresenceBackend, PresenceBackend};
-pub use platform::{
-    clear_platform_backend, get_platform_backend, has_platform_backend, require_platform_backend,
-    set_platform_backend, PlatformBackendFactory,
+pub use backend::{
+    Advertisement, BackendEvent, BleBackend, BleLink, DeviceHandle, LinkRole, RadioMode, ScanParams,
 };
-pub use presence::BlePresence;
-pub use transport::BleTransport;
+pub use host::{BleHost, HostBleBackend};
+pub use link::MAX_ATT_PAYLOAD;
+pub use loopback::{LinkConditions, LoopbackBackend, LoopbackMedium};
+pub use transport::{BleConfig, BlePeers, BleStats, BleTransport, BLE_SESSION_LABEL};
 
-#[cfg(feature = "linux-bluez")]
-pub use bluer_backend::BluerBackend;
+#[cfg(all(feature = "corebluetooth", target_vendor = "apple"))]
+pub use apple::CoreBluetoothBackend;
+#[cfg(all(feature = "bluez", target_os = "linux"))]
+pub use bluez::BluezBackend;
+#[cfg(all(feature = "winrt", target_os = "windows"))]
+pub use winrt::WinRtBackend;

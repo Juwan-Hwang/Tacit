@@ -18,6 +18,12 @@ keyring = ["tacit-crypto/keyring"]
 sqlcipher = ["tacit-store/sqlcipher"]
 # Same, with OpenSSL built from source (Android, Windows, Linux without libcrypto).
 sqlcipher-vendored-openssl = ["sqlcipher", "tacit-store/sqlcipher-vendored-openssl"]
+# Native BLE backends usable with `FfiBleConfig::native` (Linux / Apple / Windows).
+ble-bluez = ["tacit-transport-ble/bluez"]
+ble-corebluetooth = ["tacit-transport-ble/corebluetooth"]
+ble-winrt = ["tacit-transport-ble/winrt"]
+# SMS as a last-resort sync path (off by default; also needs the SMS network setting).
+sms = ["tacit-session/sms", "dep:tacit-transport-sms"]
 
 [dependencies]
 tacit-core.workspace = true
@@ -32,6 +38,7 @@ tacit-store.workspace = true
 tacit-sync.workspace = true
 tacit-transport.workspace = true
 tacit-transport-ble.workspace = true
+tacit-transport-sms = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 bytes.workspace = true

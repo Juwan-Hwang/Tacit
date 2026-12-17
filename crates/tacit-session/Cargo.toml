@@ -8,6 +8,12 @@ authors.workspace = true
 repository.workspace = true
 description = "Engine-to-transport wiring and the networked SyncNode runtime for Tacit"
 
+[features]
+default = []
+# SMS as a last-resort path (off by default: it costs money and exposes
+# metadata to carriers). Also needs `NodeConfig::sms`.
+sms = ["dep:tacit-transport-sms"]
+
 [dependencies]
 tacit-core = { workspace = true }
 tacit-crypto = { workspace = true }
@@ -15,6 +21,8 @@ tacit-sync = { workspace = true }
 tacit-transport = { workspace = true }
 tacit-transport-quic = { workspace = true }
 tacit-transport-relay = { workspace = true }
+tacit-transport-ble = { workspace = true }
+tacit-transport-sms = { workspace = true, optional = true }
 tacit-store = { workspace = true }
 tokio-util = { workspace = true }
 rand = { workspace = true }

@@ -1,384 +1,1250 @@
-//! SmsTransport：实现 [`SyncTransport`] trait。
+//! [`SmsTransport`]: sessions, reliability, ordering, cost caps and the
+//! [`SyncTransport`] implementation.
 //!
-//! Data SMS 作为极端离线场景的兜底通道，**同时承担控制面与小型数据面**：
-//! - `send_control`：序列化控制消息，若超 SMS 单条上限则分片发送
-//! - `send_data`：用 `frame_codec::encode_data` 编码 DataFrame 后分片发送
-//!   - 超过 `MAX_SMS_DATA_PAYLOAD`（10 KB）的帧拒绝，避免 SMS 洪水
-//! - `reconnect_peer`：SMS 无连接概念，返回 Ok
-//! - `notify_network_changed`：SMS 独立于 IP 网络，忽略
+//! # Layers (outbound)
 //!
-//! ## SMS 数据面可行性
+//! 1. A Tacit frame (data or control) gets an `(epoch, seq)` header
+//!    ([`crate::ordering`]).
+//! 2. It is sealed by the peer's [`SecureSession`] (hybrid Noise, timestamped
+//!    handshake binding, replay window; see `tacit_link::secure`).
+//! 3. The sealed message is cut into segments ([`crate::codec`]) under a random
+//!    message id; each segment is one SMS (data SMS, or base64 text fallback).
+//! 4. The message stays in flight until the receiver ACKs it. Without an ACK it
+//!    is sent again after `retransmit_timeout`, doubling each time, at most
+//!    `max_retransmits` times; a NACK makes the sender repeat only the missing
+//!    segments at once.
 //!
-//! | 指标 | 数值 |
-//! |------|------|
-//! | 单段有效载荷 | 136 字节 |
-//! | 10 KB delta 所需 SMS 条数 | ~75 条 |
-//! | SMS 发送间隔（Android） | ~100ms/条 |
-//! | 10 KB delta 传输时间 | ~7.5 秒 |
-//! | 200 字节小 delta | 2 条 SMS，~0.2 秒 |
+//! # Presence
 //!
-//! 小型文本编辑（待办勾选、短文本修改）在 SMS 上是可行的。
-//! 大 snapshot / 大 delta 被拒绝，等待 IP 恢复后走 QUIC。
+//! A peer is *online* on SMS while its session is established and an
+//! authenticated message arrived within `idle_timeout`. Nothing happens on its
+//! own: [`SmsTransport::probe`] (called by the node when SMS is the last resort)
+//! starts a handshake, or sends one encrypted ping over an existing session.
+//! Sessions are kept for `session_lifetime`, so re-announcing costs one SMS
+//! each way rather than a handshake (≈ 4 messages of ≈ 10 SMS each).
+//!
+//! # Cost and abuse limits
+//!
+//! - Outbound SMS (every segment, retransmissions and ACKs included) are capped
+//!   per hour and per day in total, and per hour per peer. When the budget is
+//!   exhausted, sends fail and retransmissions wait.
+//! - Frames above the message size cap and (unless allowed) low-priority frames
+//!   are refused; the sync engine catches up on a better path later.
+//! - Inbound SMS are accepted only from numbers mapped to a device that is
+//!   still trusted; everything else is dropped unread. Per sender, inbound SMS
+//!   and handshake starts are rate limited, reassembly is bounded, and nothing
+//!   is ever sent in reply to a message that did not authenticate (no RESETs,
+//!   no ACKs for garbage).
 
-use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
-use tacit_core::{CoreError, CoreResult, DataFrame, NetworkType, PeerId, PresenceHint, Priority};
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use tacit_core::{CoreError, CoreResult, DataFrame, NetworkType, PeerId, Priority};
+use tacit_crypto::{DeviceIdentity, NonceCache, PeerAuthorizer};
+use tacit_link::{
+    secure::{MAX_BODY, SEAL_OVERHEAD},
+    Binding, MessageKind, PadPolicy, SecureSession, SessionConfig, SessionOutput, SessionRole,
+};
 use tacit_transport::{
-    encode_data, ControlMsg, PathPreference, SyncTransport, TransportEvent, TransportManager,
+    decode_authenticated_frame, encode_control, encode_data_frame, ControlMsg, PathPreference,
+    SyncTransport, TransportEvent,
 };
-use tracing::{debug, warn};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
 
-use crate::backend::{extract_phone_from_hint, SmsBackend, SmsMessage};
-use crate::codec::{
-    SmsSegmentCodec, FRAME_TYPE_CONTROL, FRAME_TYPE_DATA, MAX_SEGMENT_INDEX,
-    MAX_SEGMENT_PAYLOAD_LEN,
-};
+use crate::codec::{self, Segment};
+use crate::host::{normalize_number, SmsHost, SmsPayload};
+use crate::limits::{Budget, Window};
+use crate::ordering::{self, Reorder, SEQ_HEADER};
+use crate::reassembly::{Push, Reassembler, ReassemblyLimits};
 
-/// SMS 数据帧 payload 上限（10 KB）。
-///
-/// 超过此大小的 DataFrame 被拒绝，避免单次同步产生数百条 SMS。
-/// 10 KB 对应约 75 条 SMS，覆盖绝大多数文本 delta 和小型 snapshot 分片。
-pub const MAX_SMS_DATA_PAYLOAD: usize = 10 * 1024;
+/// Noise prologue label of SMS sessions.
+pub const SMS_SESSION_LABEL: &[u8] = b"tacit-sms-noise";
+/// Default application port of data SMS.
+pub const DEFAULT_DATA_PORT: u16 = 7464;
+/// First byte of a handshake-initiation link message (`HS1`).
+const LINK_HS1: u8 = 0x02;
+const HOUR: Duration = Duration::from_secs(3600);
+const DAY: Duration = Duration::from_secs(86_400);
 
-/// 重组缓冲条目。
-#[derive(Debug)]
-struct ReassemblyEntry {
-    frame_type: u8,
-    /// 按 segment_index 去重存储的段。
-    segments: Vec<Option<Vec<u8>>>,
-    total: u8,
-    /// 发送方 peer_id（重组完成后直接使用，免去再次查锁）。
-    peer_id: PeerId,
-    /// 已收到的段数（去重后）。
-    received: usize,
-    /// 最近活跃时间（用于 LRU 驱逐 + 超时 GC）。
-    last_active: Instant,
+/// How segments are carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SmsEncoding {
+    /// Port-addressed binary SMS (133 segment bytes per SMS).
+    #[default]
+    Data,
+    /// Base64 text SMS behind a prefix (117 segment bytes per SMS); for
+    /// carriers or devices without data SMS. Visible in the messaging app.
+    Text,
 }
 
-/// 重组缓冲全局容量上限。
-const REASSEMBLY_MAX_ENTRIES: usize = 64;
-/// 单个 peer 的最大并发重组条目数。
-const REASSEMBLY_MAX_PER_PEER: usize = 4;
-/// 重组条目超时时间（60 秒未活跃则 GC）。
-const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
+impl SmsEncoding {
+    /// Segment bytes per SMS.
+    pub fn capacity(self) -> usize {
+        match self {
+            Self::Data => codec::DATA_SMS_CAPACITY,
+            Self::Text => codec::TEXT_SMS_CAPACITY,
+        }
+    }
+}
 
-/// SMS 传输：控制面 + 小型数据面。
+/// SMS transport settings. The defaults are deliberately frugal.
+#[derive(Debug, Clone)]
+pub struct SmsConfig {
+    /// Device group; must match the peers' (part of the Noise prologue).
+    pub group_id: String,
+    /// Carrier encoding of outbound segments (inbound accepts both).
+    pub encoding: SmsEncoding,
+    /// Application port of data SMS.
+    pub data_port: u16,
+    /// Segments per message at most (≤ [`codec::MAX_SEGMENTS`]); bounds the
+    /// largest frame.
+    pub max_segments: usize,
+    /// Outbound SMS per hour, all peers.
+    pub max_per_hour: usize,
+    /// Outbound SMS per day, all peers.
+    pub max_per_day: usize,
+    /// Outbound SMS per hour to one peer.
+    pub max_per_peer_per_hour: usize,
+    /// Inbound SMS accepted per hour from one sender.
+    pub inbound_per_sender_per_hour: usize,
+    /// Handshake initiations accepted per hour from one sender.
+    pub handshakes_per_sender_per_hour: usize,
+    /// Least time between two handshakes this side starts with one peer.
+    pub handshake_min_interval: Duration,
+    /// Least time between two presence pings to one peer.
+    pub probe_min_interval: Duration,
+    /// A peer is offline after this long without an authenticated message.
+    pub idle_timeout: Duration,
+    /// Session keys are discarded after this long.
+    pub session_lifetime: Duration,
+    /// A handshake that does not complete within this time is abandoned.
+    pub handshake_timeout: Duration,
+    /// Accepted age of a handshake initiation (timestamp anti-replay window).
+    pub replay_window: Duration,
+    /// First retransmission after this long without an ACK.
+    pub retransmit_timeout: Duration,
+    /// Retransmissions of one message at most.
+    pub max_retransmits: u32,
+    /// ACKs are batched for this long.
+    pub ack_delay: Duration,
+    /// A partial message that waited this long is NACKed.
+    pub nack_after: Duration,
+    /// NACKs per partial message at most.
+    pub max_nacks: u32,
+    /// Pause between two outbound SMS (carrier pacing).
+    pub send_interval: Duration,
+    /// Unacknowledged messages per peer at most.
+    pub max_in_flight_per_peer: usize,
+    /// Carry `Priority::Low` frames (catch-up, checkpoints) too.
+    pub allow_low_priority: bool,
+    /// Out-of-order messages held per peer.
+    pub reorder_window: usize,
+    /// A gap in the message order is skipped after this long.
+    pub reorder_timeout: Duration,
+    /// Reassembly limits.
+    pub reassembly: ReassemblyLimits,
+    /// Capacity of the event channel returned by [`SmsTransport::start`].
+    pub event_queue: usize,
+    /// Received SMS waiting to be processed at most.
+    pub inbound_queue: usize,
+    /// Outbound SMS waiting for the host at most.
+    pub send_queue: usize,
+    /// Timer resolution (retransmissions, ACK batching, expiry).
+    pub tick: Duration,
+}
+
+impl Default for SmsConfig {
+    fn default() -> Self {
+        Self {
+            group_id: String::new(),
+            encoding: SmsEncoding::Data,
+            data_port: DEFAULT_DATA_PORT,
+            max_segments: 16,
+            max_per_hour: 60,
+            max_per_day: 200,
+            max_per_peer_per_hour: 40,
+            inbound_per_sender_per_hour: 300,
+            handshakes_per_sender_per_hour: 2,
+            handshake_min_interval: Duration::from_secs(15 * 60),
+            probe_min_interval: Duration::from_secs(2 * 3600),
+            idle_timeout: Duration::from_secs(3600),
+            session_lifetime: DAY,
+            handshake_timeout: Duration::from_secs(30 * 60),
+            replay_window: Duration::from_secs(6 * 3600),
+            retransmit_timeout: Duration::from_secs(120),
+            max_retransmits: 3,
+            ack_delay: Duration::from_secs(5),
+            nack_after: Duration::from_secs(60),
+            max_nacks: 2,
+            send_interval: Duration::from_millis(300),
+            max_in_flight_per_peer: 16,
+            allow_low_priority: false,
+            reorder_window: 32,
+            reorder_timeout: Duration::from_secs(10 * 60),
+            reassembly: ReassemblyLimits::default(),
+            event_queue: 256,
+            inbound_queue: 256,
+            send_queue: 256,
+            tick: Duration::from_secs(1),
+        }
+    }
+}
+
+impl SmsConfig {
+    fn validate(&self) -> CoreResult<()> {
+        let bad = |m: &str| Err(CoreError::Config(format!("SMS: {m}")));
+        if self.max_segments == 0 || self.max_segments > codec::MAX_SEGMENTS {
+            return bad("max_segments must be in 1..=64");
+        }
+        if self.max_per_hour == 0 || self.max_per_day == 0 || self.max_per_peer_per_hour == 0 {
+            return bad("SMS budgets must be > 0");
+        }
+        if self.max_segments > self.max_per_peer_per_hour.min(self.max_per_hour) {
+            return bad("a single message must fit in the hourly budgets");
+        }
+        if self.retransmit_timeout.is_zero()
+            || self.tick.is_zero()
+            || self.idle_timeout.is_zero()
+            || self.handshake_timeout.is_zero()
+        {
+            return bad("timeouts must be > 0");
+        }
+        if self.event_queue == 0 || self.inbound_queue == 0 || self.send_queue == 0 {
+            return bad("queues must be > 0");
+        }
+        if self.max_in_flight_per_peer == 0 {
+            return bad("max_in_flight_per_peer must be > 0");
+        }
+        if self.max_body() <= SEQ_HEADER {
+            return bad("max_segments too small for any frame");
+        }
+        Ok(())
+    }
+
+    fn per_segment(&self) -> usize {
+        codec::payload_per_segment(self.encoding.capacity())
+    }
+
+    /// Largest sealed-message body (frame + ordering header).
+    fn max_body(&self) -> usize {
+        (self.max_segments * self.per_segment())
+            .saturating_sub(SEAL_OVERHEAD)
+            .min(MAX_BODY)
+    }
+
+    /// Largest Tacit frame the transport carries.
+    pub fn max_frame(&self) -> usize {
+        self.max_body().saturating_sub(SEQ_HEADER)
+    }
+}
+
+/// A monotonically increasing counter.
+#[derive(Debug, Default)]
+struct Counter(AtomicU64);
+
+impl Counter {
+    fn inc(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+    fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Stats {
+    sms_sent: Counter,
+    sms_received: Counter,
+    messages_sent: Counter,
+    messages_delivered: Counter,
+    frames_in: Counter,
+    frames_out: Counter,
+    retransmits: Counter,
+    gave_up: Counter,
+    budget_refusals: Counter,
+    unknown_sender: Counter,
+    rate_limited: Counter,
+    malformed: Counter,
+    duplicates: Counter,
+    handshakes_started: Counter,
+    sessions_established: Counter,
+    send_errors: Counter,
+    inbound_dropped: Counter,
+}
+
+/// Snapshot of the transport's counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SmsStats {
+    /// SMS handed to the host.
+    pub sms_sent: u64,
+    /// SMS received from mapped numbers.
+    pub sms_received: u64,
+    /// Link messages sent (first transmissions).
+    pub messages_sent: u64,
+    /// Link messages reassembled and accepted.
+    pub messages_delivered: u64,
+    /// Tacit frames delivered to the engine.
+    pub frames_in: u64,
+    /// Tacit frames sent.
+    pub frames_out: u64,
+    /// Messages (or their missing segments) sent again.
+    pub retransmits: u64,
+    /// Messages given up on after `max_retransmits`.
+    pub gave_up: u64,
+    /// Sends refused or postponed because a budget was exhausted.
+    pub budget_refusals: u64,
+    /// SMS from numbers not mapped to a trusted device.
+    pub unknown_sender: u64,
+    /// SMS dropped by a per-sender rate limit.
+    pub rate_limited: u64,
+    /// Undecodable segments or frames.
+    pub malformed: u64,
+    /// Duplicate segments or messages.
+    pub duplicates: u64,
+    /// Handshakes this side started.
+    pub handshakes_started: u64,
+    /// Sessions that became usable.
+    pub sessions_established: u64,
+    /// SMS the host refused to send.
+    pub send_errors: u64,
+    /// Received SMS dropped because the inbound queue was full.
+    pub inbound_dropped: u64,
+    /// SMS still allowed by the hourly/daily budget now.
+    pub budget_remaining: u64,
+    /// Peers online on SMS now.
+    pub online: usize,
+}
+
+#[derive(Debug)]
+struct OutMsg {
+    segments: Vec<Vec<u8>>,
+    attempts: u32,
+    next_retry: Instant,
+}
+
+struct PeerState {
+    number: String,
+    session: Option<SecureSession>,
+    online: bool,
+    last_auth: Option<Instant>,
+    last_handshake: Option<Instant>,
+    last_probe: Option<Instant>,
+    tx_epoch: u32,
+    tx_seq: u32,
+    reorder: Reorder,
+    pending_acks: Vec<u32>,
+    ack_due: Option<Instant>,
+    accepted: VecDeque<u32>,
+    accepted_set: HashSet<u32>,
+    in_flight: HashMap<u32, OutMsg>,
+    budget: Budget,
+    inbound: Window,
+    handshakes_in: Window,
+}
+
+impl PeerState {
+    fn new(number: String, cfg: &SmsConfig) -> Self {
+        Self {
+            number,
+            session: None,
+            online: false,
+            last_auth: None,
+            last_handshake: None,
+            last_probe: None,
+            tx_epoch: rand::random(),
+            tx_seq: 0,
+            reorder: Reorder::new(cfg.reorder_window, cfg.reorder_timeout),
+            pending_acks: Vec::new(),
+            ack_due: None,
+            accepted: VecDeque::new(),
+            accepted_set: HashSet::new(),
+            in_flight: HashMap::new(),
+            budget: Budget::new(&[(cfg.max_per_peer_per_hour, HOUR)]),
+            inbound: Window::new(cfg.inbound_per_sender_per_hour, HOUR),
+            handshakes_in: Window::new(cfg.handshakes_per_sender_per_hour, HOUR),
+        }
+    }
+
+    fn established(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.is_established())
+    }
+
+    fn remember_accepted(&mut self, id: u32) {
+        if self.accepted_set.insert(id) {
+            self.accepted.push_back(id);
+            while self.accepted.len() > 256 {
+                if let Some(old) = self.accepted.pop_front() {
+                    self.accepted_set.remove(&old);
+                }
+            }
+        }
+    }
+}
+
+struct State {
+    peers: HashMap<PeerId, PeerState>,
+    by_number: HashMap<String, PeerId>,
+    budget: Budget,
+    reassembly: Reassembler<PeerId>,
+}
+
+type Outbox = std::sync::mpsc::SyncSender<Option<(String, SmsPayload)>>;
+
+struct Shared {
+    cfg: SmsConfig,
+    identity: Arc<DeviceIdentity>,
+    authorizer: Arc<dyn PeerAuthorizer>,
+    nonces: Arc<NonceCache>,
+    state: Mutex<State>,
+    outbox: Outbox,
+    inbound: mpsc::Sender<(String, SmsPayload)>,
+    events: mpsc::Sender<TransportEvent>,
+    cancel: CancellationToken,
+    stats: Stats,
+    sender_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// SMS sync transport. Cheap to clone. See the [module docs](self).
+#[derive(Clone)]
 pub struct SmsTransport {
-    backend: Arc<dyn SmsBackend>,
-    /// peer_id -> 电话号码映射。
-    peer_phones: RwLock<HashMap<PeerId, String>>,
-    /// 电话号码 -> peer_id 映射（接收时反查发送方）。
-    phone_peers: RwLock<HashMap<String, PeerId>>,
-    /// 分片重组缓冲：(phone, message_id) -> ReassemblyEntry
-    reassembly: RwLock<HashMap<(String, u8), ReassemblyEntry>>,
-    /// 下一个 message_id（0..=255 循环）。
-    next_msg_id: parking_lot::Mutex<u8>,
+    shared: Arc<Shared>,
 }
 
 impl SmsTransport {
-    /// 创建 SMS 传输。
-    pub fn new(backend: Arc<dyn SmsBackend>) -> Self {
-        Self {
-            backend,
-            peer_phones: RwLock::new(HashMap::new()),
-            phone_peers: RwLock::new(HashMap::new()),
-            reassembly: RwLock::new(HashMap::new()),
-            next_msg_id: parking_lot::Mutex::new(0),
+    /// Start the transport on `host`. Returns the transport and its event
+    /// stream (presence and received frames).
+    pub fn start(
+        cfg: SmsConfig,
+        host: Arc<dyn SmsHost>,
+        identity: Arc<DeviceIdentity>,
+        authorizer: Arc<dyn PeerAuthorizer>,
+    ) -> CoreResult<(Self, mpsc::Receiver<TransportEvent>)> {
+        cfg.validate()?;
+        let caps = host.capabilities();
+        let usable = match cfg.encoding {
+            SmsEncoding::Data => caps.data,
+            SmsEncoding::Text => caps.text,
+        };
+        if !usable {
+            return Err(CoreError::Config(format!(
+                "SMS: the host cannot send {:?} SMS",
+                cfg.encoding
+            )));
         }
+        let (ev_tx, ev_rx) = mpsc::channel(cfg.event_queue);
+        let (in_tx, in_rx) = mpsc::channel(cfg.inbound_queue);
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel(cfg.send_queue);
+        let shared = Arc::new(Shared {
+            nonces: Arc::new(NonceCache::with_window(cfg.replay_window)),
+            state: Mutex::new(State {
+                peers: HashMap::new(),
+                by_number: HashMap::new(),
+                budget: Budget::new(&[(cfg.max_per_hour, HOUR), (cfg.max_per_day, DAY)]),
+                reassembly: Reassembler::new(cfg.reassembly.clone()),
+            }),
+            cfg,
+            identity,
+            authorizer,
+            outbox: out_tx,
+            inbound: in_tx,
+            events: ev_tx,
+            cancel: CancellationToken::new(),
+            stats: Stats::default(),
+            sender_thread: Mutex::new(None),
+        });
+        let thread = {
+            let shared = Arc::downgrade(&shared);
+            let interval = shared
+                .upgrade()
+                .map_or(Duration::ZERO, |s| s.cfg.send_interval);
+            std::thread::Builder::new()
+                .name("tacit-sms-send".into())
+                .spawn(move || sender_loop(host, out_rx, interval, shared))
+                .map_err(|e| CoreError::Internal(format!("SMS: cannot start sender: {e}")))?
+        };
+        *shared.sender_thread.lock() = Some(thread);
+        tokio::spawn(worker(shared.clone(), in_rx));
+        info!(encoding = ?shared.cfg.encoding, max_frame = shared.cfg.max_frame(), "SMS transport started");
+        Ok((Self { shared }, ev_rx))
     }
 
-    /// 注册 peer 的电话号码。
-    ///
-    /// 在配对阶段从 `bootstrap_hints` 中提取 `sms:` 前缀的号码，
-    /// 或由集成层直接注入。
-    pub fn register_peer(&self, peer_id: PeerId, phone: String) {
-        if phone.is_empty() {
-            warn!(peer = %peer_id, "尝试注册空电话号码，忽略");
-            return;
-        }
-        // 统一锁顺序：peer_phones -> phone_peers（与 unregister_peer 一致）
-        // 直接获取写锁，避免先读后写产生的 TOCTOU 竞态
-        let mut peer_phones = self.peer_phones.write();
-        let mut phone_peers = self.phone_peers.write();
-        let old_phone = peer_phones.get(&peer_id).cloned();
-
-        // 清理旧的反向映射：如果此 peer 之前注册过不同号码，且该号码仍映射到此 peer，则移除
-        // 同时清理旧号码的残留重组缓存，防止内存泄漏或数据污染
-        if let Some(ref old) = old_phone {
-            if old != &phone && phone_peers.get(old) == Some(&peer_id) {
-                phone_peers.remove(old);
-                self.reassembly.write().retain(|(p, _), _| p != old);
+    /// Map a trusted device to its phone number (from pairing). Replaces an
+    /// earlier number of that device.
+    pub fn set_peer_number(&self, peer: PeerId, number: &str) -> CoreResult<()> {
+        let number = normalize_number(number)
+            .ok_or_else(|| CoreError::Config(format!("SMS: invalid phone number {number:?}")))?;
+        let mut st = self.shared.state.lock();
+        if let Some(other) = st.by_number.get(&number) {
+            if *other != peer {
+                return Err(CoreError::Config(
+                    "SMS: that number belongs to another device".into(),
+                ));
             }
         }
-
-        // 如果该号码已被其他 peer 绑定，解除旧 peer 的正向映射以保持双向一致
-        // 同时清理该号码的残留重组缓存，防止旧 peer 的分片与新 peer 的数据混淆
-        if let Some(existing_peer) = phone_peers.get(&phone).cloned() {
-            if existing_peer != peer_id {
-                // 仅当 existing_peer 的正向映射确实指向此号码时才移除，
-                // 避免在状态不同步时误删 existing_peer 对其他号码的合法绑定
-                if peer_phones.get(&existing_peer) == Some(&phone) {
-                    peer_phones.remove(&existing_peer);
-                }
-                self.reassembly.write().retain(|(p, _), _| p != &phone);
-                warn!(
-                    %phone, old_peer = %existing_peer, new_peer = %peer_id,
-                    "电话号码重分配，解除旧 peer 绑定并清理重组缓存"
-                );
+        if let Some(old) = st.peers.get(&peer).map(|p| p.number.clone()) {
+            st.by_number.remove(&old);
+        }
+        st.by_number.insert(number.clone(), peer.clone());
+        let cfg = &self.shared.cfg;
+        match st.peers.get_mut(&peer) {
+            Some(p) => p.number = number,
+            None => {
+                st.peers.insert(peer, PeerState::new(number, cfg));
             }
         }
-
-        phone_peers.insert(phone.clone(), peer_id.clone());
-        peer_phones.insert(peer_id, phone);
+        Ok(())
     }
 
-    /// 从配对 hints 注册 peer。
-    pub fn register_peer_from_hints(&self, peer_id: PeerId, hints: &[String]) {
-        for hint in hints {
-            if let Some(phone) = extract_phone_from_hint(hint) {
-                self.register_peer(peer_id, phone);
+    /// Forget a device's number (and its session).
+    pub fn remove_peer_number(&self, peer: &PeerId) {
+        let was_online = {
+            let mut st = self.shared.state.lock();
+            let Some(p) = st.peers.remove(peer) else {
                 return;
-            }
-        }
-        warn!(peer = %peer_id, "配对 hints 中未找到 sms: 号码");
-    }
-
-    /// 注销 peer。
-    pub fn unregister_peer(&self, peer_id: &PeerId) {
-        // 统一锁顺序：peer_phones -> phone_peers（与 register_peer 一致）
-        let mut peer_phones = self.peer_phones.write();
-        if let Some(phone) = peer_phones.remove(peer_id) {
-            let mut phone_peers = self.phone_peers.write();
-            // 仅当反向映射仍指向此 peer 时才删除，防止误删已重分配的号码
-            if phone_peers.get(&phone) == Some(peer_id) {
-                phone_peers.remove(&phone);
-                // 清理该号码的所有残留重组缓存，防止内存泄漏
-                self.reassembly.write().retain(|(p, _), _| p != &phone);
-            }
-        }
-    }
-
-    /// 获取已注册 peer 数量。
-    pub fn peer_count(&self) -> usize {
-        self.peer_phones.read().len()
-    }
-
-    /// 分配下一个 message_id（循环 0..=255）。
-    fn alloc_msg_id(&self) -> u8 {
-        let mut id = self.next_msg_id.lock();
-        let current = *id;
-        *id = id.wrapping_add(1);
-        current
-    }
-
-    /// 查找 peer 的电话号码。
-    fn lookup_phone(&self, peer_id: &PeerId) -> CoreResult<String> {
-        self.peer_phones
-            .read()
-            .get(peer_id)
-            .cloned()
-            .ok_or_else(|| {
-                CoreError::Transport(format!("peer {peer_id} 未注册电话号码，无法发送 SMS"))
-            })
-    }
-
-    /// 处理收到的 SMS 段：若分片完整则重组并反序列化。
-    ///
-    /// 返回完整的 TransportEvent（若重组完成），或 `None`（等待更多分片）。
-    fn process_incoming_segment(&self, msg: SmsMessage) -> CoreResult<Option<TransportEvent>> {
-        // 立即校验发送方电话号码是否已注册，防止未注册号码填充重组缓冲导致 DoS
-        // 同时提前获取 peer_id，存入 ReassemblyEntry 避免重组完成时再次查锁
-        let peer_id = self
-            .phone_peers
-            .read()
-            .get(&msg.phone)
-            .cloned()
-            .ok_or_else(|| {
-                CoreError::Transport(format!("收到未注册电话号码 {} 的消息，拒绝处理", msg.phone))
-            })?;
-
-        let seg = &msg.payload;
-        if seg.len() < 4 {
-            return Err(CoreError::Transport("SMS 段过短".into()));
-        }
-
-        let header = SmsSegmentCodec::parse_header(seg)?;
-        let total = header.total;
-        let msg_id = header.message_id;
-        let frame_type = header.frame_type;
-        let index = header.index;
-
-        // 校验头部合法性：total 必须非零，index 必须在 [0, total) 范围内
-        if total == 0 {
-            return Err(CoreError::Transport(format!(
-                "非法分片头：total=0 (msg_id={msg_id})"
-            )));
-        }
-        if index >= total {
-            return Err(CoreError::Transport(format!(
-                "非法分片头：index={index} >= total={total} (msg_id={msg_id})"
-            )));
-        }
-
-        if total == 1 {
-            // 单段消息，直接解析
-            let payload = &seg[4..];
-            return Ok(Some(self.decode_payload(payload, frame_type, peer_id)?));
-        }
-
-        let key = (msg.phone.clone(), msg_id);
-        let key_remove = key.clone();
-        let mut reasm = self.reassembly.write();
-
-        // 超时 GC：驱逐超过 60 秒未活跃的条目
-        let now = Instant::now();
-        reasm.retain(|_, entry| {
-            now.saturating_duration_since(entry.last_active) < REASSEMBLY_TIMEOUT
-        });
-
-        // 全局容量上限：按 LRU 驱逐最久未活跃的条目
-        if reasm.len() >= REASSEMBLY_MAX_ENTRIES && !reasm.contains_key(&key) {
-            warn!(msg_id, "重组缓冲已满，丢弃最旧条目");
-            if let Some(oldest_key) = reasm
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_active)
-                .map(|(k, _)| k.clone())
-            {
-                reasm.remove(&oldest_key);
-            }
-        }
-
-        // 每 peer 限制：同一号码最多 REASSEMBLY_MAX_PER_PEER 个并发重组条目
-        if !reasm.contains_key(&key) {
-            let peer_count = reasm.keys().filter(|(p, _)| p == &msg.phone).count();
-            if peer_count >= REASSEMBLY_MAX_PER_PEER {
-                // 驱逐该 peer 最旧的条目
-                if let Some(oldest_peer_key) = reasm
-                    .iter()
-                    .filter(|((p, _), _)| p == &msg.phone)
-                    .min_by_key(|(_, entry)| entry.last_active)
-                    .map(|(k, _)| k.clone())
-                {
-                    warn!(
-                        msg_id,
-                        phone = %msg.phone,
-                        "peer 重组条目已达上限({REASSEMBLY_MAX_PER_PEER})，丢弃最旧条目"
-                    );
-                    reasm.remove(&oldest_peer_key);
-                }
-            }
-        }
-
-        let entry = reasm.entry(key).or_insert_with(|| ReassemblyEntry {
-            frame_type,
-            segments: vec![None; total as usize],
-            total,
-            peer_id: peer_id.clone(),
-            received: 0,
-            last_active: Instant::now(),
-        });
-        entry.last_active = Instant::now();
-
-        // 校验 frame_type + total 一致性
-        if entry.frame_type != frame_type || entry.total != total {
-            warn!(msg_id, "元数据不匹配，重置重组条目");
-            entry.frame_type = frame_type;
-            entry.segments = vec![None; total as usize];
-            entry.total = total;
-            entry.peer_id = peer_id.clone();
-            entry.received = 0;
-            entry.last_active = Instant::now();
-        }
-
-        // 去重：仅在对应槽位为空时填入
-        if entry.segments[index as usize].is_none() {
-            entry.segments[index as usize] = Some(msg.payload);
-            entry.received += 1;
-        } else {
-            debug!(msg_id, index, "收到重复分片，忽略");
-        }
-
-        if entry.received == total as usize {
-            // 收齐，重组
-            let Some(entry) = reasm.remove(&key_remove) else {
-                return Ok(None);
             };
-            drop(reasm);
-            // 所有槽位均已填满（received == total）；防御性地拒绝缺片而不是 panic。
-            let segments: Vec<Vec<u8>> = entry
-                .segments
-                .into_iter()
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| CoreError::Transport("SMS 重组缺少分片".into()))?;
-            let payload = SmsSegmentCodec::reassemble(&segments)?;
-            return Ok(Some(self.decode_payload(
-                &payload,
-                entry.frame_type,
-                entry.peer_id,
-            )?));
-        }
-
-        Ok(None)
-    }
-
-    /// 根据帧类型解码 payload 为 TransportEvent。
-    fn decode_payload(
-        &self,
-        payload: &[u8],
-        frame_type: u8,
-        peer_id: PeerId,
-    ) -> CoreResult<TransportEvent> {
-        match frame_type {
-            FRAME_TYPE_CONTROL => {
-                let msg: ControlMsg = serde_json::from_slice(payload)
-                    .map_err(|e| CoreError::Transport(format!("SMS 控制消息反序列化失败: {e}")))?;
-                Ok(TransportEvent::Control { peer_id, msg })
-            }
-            FRAME_TYPE_DATA => {
-                use tacit_transport::decode_data;
-                let wire = decode_data(payload)
-                    .map_err(|e| CoreError::Transport(format!("SMS 数据帧解码失败: {e:?}")))?;
-                let frame = wire.to_data_frame();
-                Ok(TransportEvent::Data { peer_id, frame })
-            }
-            other => Err(CoreError::Transport(format!("未知 SMS 帧类型: {other}"))),
-        }
-    }
-
-    /// 轮询收件箱，返回重组完成的 TransportEvent 列表。
-    ///
-    /// 集成层应定期调用此方法（如每秒一次），将返回的事件注入 sync 层事件流。
-    pub fn poll_incoming(&self) -> CoreResult<Vec<TransportEvent>> {
-        // 无论是否有新消息，都先执行一次超时 GC，防止过期分片长期滞留内存
-        {
-            let mut reasm = self.reassembly.write();
-            let now = Instant::now();
-            reasm.retain(|_, entry| {
-                now.saturating_duration_since(entry.last_active) < REASSEMBLY_TIMEOUT
+            st.by_number.remove(&p.number);
+            st.reassembly.forget(peer);
+            p.online
+        };
+        if was_online {
+            self.shared.emit_now(TransportEvent::PeerOffline {
+                peer_id: peer.clone(),
             });
         }
+    }
 
-        let messages = self.backend.drain_inbox();
-        let mut completed = Vec::new();
-        for msg in messages {
-            match self.process_incoming_segment(msg) {
-                Ok(Some(event)) => completed.push(event),
-                Ok(None) => {} // 等待更多分片
-                Err(e) => warn!(error = %e, "SMS 段处理失败，丢弃"),
+    /// Hand a received SMS to the transport (host callback; never blocks).
+    /// Returns `true` if it looked like a Tacit SMS (right port, or text with
+    /// the Tacit prefix) and was queued; the host should not show those to the
+    /// user. Malformed or unauthorised ones are still dropped later.
+    pub fn on_sms_received(&self, from: &str, payload: SmsPayload) -> bool {
+        let ours = match &payload {
+            SmsPayload::Data { port, .. } => *port == self.shared.cfg.data_port,
+            SmsPayload::Text(t) => t.trim_start().starts_with(codec::TEXT_PREFIX),
+        };
+        if !ours || self.shared.cancel.is_cancelled() {
+            return false;
+        }
+        if self
+            .shared
+            .inbound
+            .try_send((from.to_string(), payload))
+            .is_err()
+        {
+            self.shared.stats.inbound_dropped.inc();
+            debug!("SMS inbound queue full; dropping an SMS");
+        }
+        true
+    }
+
+    /// Make `peer` reachable over SMS if it is not: start a handshake, or send
+    /// one encrypted ping over an existing session. Rate limited by
+    /// `handshake_min_interval` / `probe_min_interval`; a no-op while online.
+    pub fn probe(&self, peer: &PeerId) -> CoreResult<()> {
+        let now = Instant::now();
+        let mut st = self.shared.state.lock();
+        let State { peers, budget, .. } = &mut *st;
+        let p = peers
+            .get_mut(peer)
+            .ok_or_else(|| CoreError::PeerNotFound(format!("no SMS number for {peer}")))?;
+        if p.online {
+            return Ok(());
+        }
+        if !self.shared.authorizer.is_trusted_peer(peer) {
+            return Err(CoreError::PeerNotFound(format!("{peer} is not trusted")));
+        }
+        if p.established() {
+            if p.last_probe.is_some_and(|t| {
+                now.saturating_duration_since(t) < self.shared.cfg.probe_min_interval
+            }) {
+                return Ok(());
+            }
+            p.last_probe = Some(now);
+            let ping = match p.session.as_mut() {
+                Some(s) => s.seal_kind(MessageKind::Ping, &[])?,
+                None => return Ok(()),
+            };
+            debug!(peer = %peer, "SMS presence ping");
+            return self.shared.send_link(p, budget, ping, now);
+        }
+        if p.session.as_ref().is_some_and(|s| s.is_handshaking())
+            || p.last_handshake.is_some_and(|t| {
+                now.saturating_duration_since(t) < self.shared.cfg.handshake_min_interval
+            })
+        {
+            return Ok(());
+        }
+        p.last_handshake = Some(now);
+        let msgs = {
+            let s = self.shared.session_for(peer, p)?;
+            s.initiate(now)?
+        };
+        self.shared.stats.handshakes_started.inc();
+        info!(peer = %peer, "SMS handshake started");
+        for m in msgs {
+            self.shared.send_link(p, budget, m, now)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `peer` is online on SMS.
+    pub fn is_online(&self, peer: &PeerId) -> bool {
+        self.shared
+            .state
+            .lock()
+            .peers
+            .get(peer)
+            .is_some_and(|p| p.online)
+    }
+
+    /// Peers online on SMS.
+    pub fn online_peers(&self) -> Vec<PeerId> {
+        let mut v: Vec<PeerId> = self
+            .shared
+            .state
+            .lock()
+            .peers
+            .iter()
+            .filter(|(_, p)| p.online)
+            .map(|(k, _)| k.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Whether a number is configured for `peer`.
+    pub fn has_number(&self, peer: &PeerId) -> bool {
+        self.shared.state.lock().peers.contains_key(peer)
+    }
+
+    /// Discard the session with `peer` (revocation, user request). The number
+    /// stays mapped; a later [`Self::probe`] starts a new handshake.
+    pub fn forget_session(&self, peer: &PeerId) {
+        let was_online = {
+            let mut st = self.shared.state.lock();
+            st.reassembly.forget(peer);
+            match st.peers.get_mut(peer) {
+                Some(p) => {
+                    p.session = None;
+                    p.in_flight.clear();
+                    p.pending_acks.clear();
+                    p.ack_due = None;
+                    std::mem::replace(&mut p.online, false)
+                }
+                None => false,
+            }
+        };
+        if was_online {
+            self.shared.emit_now(TransportEvent::PeerOffline {
+                peer_id: peer.clone(),
+            });
+        }
+    }
+
+    /// Discard every session (after a revocation): the next use of each peer
+    /// runs a fresh handshake. Returns the number of sessions discarded.
+    pub fn rekey_all(&self) -> usize {
+        let peers: Vec<PeerId> = self
+            .shared
+            .state
+            .lock()
+            .peers
+            .iter()
+            .filter(|(_, p)| p.session.is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for p in &peers {
+            self.forget_session(p);
+        }
+        peers.len()
+    }
+
+    /// Counter snapshot.
+    pub fn stats(&self) -> SmsStats {
+        let s = &self.shared.stats;
+        let (remaining, online) = {
+            let mut st = self.shared.state.lock();
+            let online = st.peers.values().filter(|p| p.online).count();
+            (st.budget.remaining(Instant::now()) as u64, online)
+        };
+        SmsStats {
+            sms_sent: s.sms_sent.get(),
+            sms_received: s.sms_received.get(),
+            messages_sent: s.messages_sent.get(),
+            messages_delivered: s.messages_delivered.get(),
+            frames_in: s.frames_in.get(),
+            frames_out: s.frames_out.get(),
+            retransmits: s.retransmits.get(),
+            gave_up: s.gave_up.get(),
+            budget_refusals: s.budget_refusals.get(),
+            unknown_sender: s.unknown_sender.get(),
+            rate_limited: s.rate_limited.get(),
+            malformed: s.malformed.get(),
+            duplicates: s.duplicates.get(),
+            handshakes_started: s.handshakes_started.get(),
+            sessions_established: s.sessions_established.get(),
+            send_errors: s.send_errors.get(),
+            inbound_dropped: s.inbound_dropped.get(),
+            budget_remaining: remaining,
+            online,
+        }
+    }
+
+    /// Largest Tacit frame this transport carries.
+    pub fn max_frame(&self) -> usize {
+        self.shared.cfg.max_frame()
+    }
+
+    /// Stop: no more SMS are sent or processed. Sessions are dropped without a
+    /// goodbye (a Close would cost an SMS per peer). Idempotent.
+    pub async fn shutdown(&self) {
+        if self.shared.cancel.is_cancelled() {
+            return;
+        }
+        self.shared.cancel.cancel();
+        let _ = self.shared.outbox.try_send(None);
+        let thread = self.shared.sender_thread.lock().take();
+        if let Some(t) = thread {
+            let _ = tokio::task::spawn_blocking(move || t.join()).await;
+        }
+        info!("SMS transport stopped");
+    }
+
+    fn send_frame(&self, peer: &PeerId, frame: &[u8]) -> CoreResult<()> {
+        if frame.len() > self.shared.cfg.max_frame() {
+            return Err(CoreError::Transport(format!(
+                "frame of {} bytes exceeds the SMS limit of {}",
+                frame.len(),
+                self.shared.cfg.max_frame()
+            )));
+        }
+        if self.shared.cancel.is_cancelled() {
+            return Err(CoreError::Transport("SMS transport stopped".into()));
+        }
+        let now = Instant::now();
+        let mut st = self.shared.state.lock();
+        let State { peers, budget, .. } = &mut *st;
+        let p = peers
+            .get_mut(peer)
+            .filter(|p| p.online)
+            .ok_or_else(|| CoreError::Transport(format!("{peer} is not reachable over SMS")))?;
+        let body = ordering::wrap(p.tx_epoch, p.tx_seq, frame);
+        let sealed = p
+            .session
+            .as_mut()
+            .ok_or_else(|| CoreError::Transport("SMS session gone".into()))?
+            .seal(&body)?;
+        self.shared.send_link(p, budget, sealed, now)?;
+        p.tx_seq = p.tx_seq.wrapping_add(1);
+        self.shared.stats.frames_out.inc();
+        Ok(())
+    }
+}
+
+impl Shared {
+    fn emit_now(&self, ev: TransportEvent) {
+        if self.events.try_send(ev).is_err() {
+            warn!("SMS event queue full; dropping a presence event");
+        }
+    }
+
+    fn session_for<'a>(
+        &self,
+        peer: &PeerId,
+        p: &'a mut PeerState,
+    ) -> CoreResult<&'a mut SecureSession> {
+        if p.session.is_none() {
+            let per = self.cfg.per_segment();
+            let cfg = SessionConfig {
+                label: SMS_SESSION_LABEL,
+                group_id: self.cfg.group_id.clone(),
+                binding: Binding::Timestamped(self.nonces.clone()),
+                handshake_timeout: self.cfg.handshake_timeout,
+                max_body: self.cfg.max_body(),
+                // Fill the last segment: its bytes are paid for anyway.
+                pad: PadPolicy::Align {
+                    unit: per,
+                    offset: SEAL_OVERHEAD - tacit_link::secure::PLAINTEXT_HEADER,
+                },
+                previous_key_grace: self.cfg.handshake_timeout,
+                resets: false,
+            };
+            p.session = Some(SecureSession::new(
+                self.identity.clone(),
+                self.authorizer.clone(),
+                cfg,
+                SessionRole::Either,
+                Some(peer.clone()),
+            )?);
+        }
+        p.session
+            .as_mut()
+            .ok_or_else(|| CoreError::Internal("SMS session missing".into()))
+    }
+
+    /// Budget check + enqueue of `n` SMS to `number`.
+    fn enqueue(
+        &self,
+        p: &mut PeerState,
+        budget: &mut Budget,
+        segments: &[&[u8]],
+        now: Instant,
+    ) -> bool {
+        let n = segments.len();
+        if budget.remaining(now) < n || p.budget.remaining(now) < n {
+            self.stats.budget_refusals.inc();
+            return false;
+        }
+        budget.try_take(n, now);
+        p.budget.try_take(n, now);
+        for seg in segments {
+            let payload = match self.cfg.encoding {
+                SmsEncoding::Data => SmsPayload::Data {
+                    port: self.cfg.data_port,
+                    bytes: seg.to_vec(),
+                },
+                SmsEncoding::Text => match codec::to_text(seg) {
+                    Some(t) => SmsPayload::Text(t),
+                    None => {
+                        self.stats.malformed.inc();
+                        continue;
+                    }
+                },
+            };
+            if self
+                .outbox
+                .try_send(Some((p.number.clone(), payload)))
+                .is_err()
+            {
+                self.stats.send_errors.inc();
+                warn!("SMS send queue full; an SMS was dropped (it will be retransmitted)");
             }
         }
-        Ok(completed)
+        true
     }
 
-    /// 测试专用：获取 backend 引用，用于注入测试消息。
-    #[doc(hidden)]
-    pub fn backend_for_test(&self) -> Arc<dyn SmsBackend> {
-        self.backend.clone()
+    /// Send one link message reliably.
+    fn send_link(
+        &self,
+        p: &mut PeerState,
+        budget: &mut Budget,
+        msg: Vec<u8>,
+        now: Instant,
+    ) -> CoreResult<()> {
+        if p.in_flight.len() >= self.cfg.max_in_flight_per_peer {
+            return Err(CoreError::Transport("SMS link to peer is congested".into()));
+        }
+        let mut msg_id: u32 = rand::random();
+        while p.in_flight.contains_key(&msg_id) {
+            msg_id = rand::random();
+        }
+        let segments = codec::split(
+            msg_id,
+            &msg,
+            self.cfg.encoding.capacity(),
+            self.cfg.max_segments,
+        )
+        .ok_or_else(|| CoreError::Transport("message too large for SMS".into()))?;
+        let refs: Vec<&[u8]> = segments.iter().map(Vec::as_slice).collect();
+        if !self.enqueue(p, budget, &refs, now) {
+            return Err(CoreError::Transport("SMS budget exhausted".into()));
+        }
+        self.stats.messages_sent.inc();
+        p.in_flight.insert(
+            msg_id,
+            OutMsg {
+                segments,
+                attempts: 0,
+                next_retry: now + self.cfg.retransmit_timeout,
+            },
+        );
+        Ok(())
     }
+
+    fn send_control_segment(
+        &self,
+        p: &mut PeerState,
+        budget: &mut Budget,
+        seg: &[u8],
+        now: Instant,
+    ) {
+        let _ = self.enqueue(p, budget, &[seg], now);
+    }
+
+    /// Process one received SMS; returns events for the engine.
+    fn on_sms(&self, from: &str, payload: SmsPayload, out: &mut Vec<TransportEvent>) {
+        let Some(number) = normalize_number(from) else {
+            self.stats.unknown_sender.inc();
+            return;
+        };
+        let now = Instant::now();
+        let mut st = self.state.lock();
+        let Some(peer) = st.by_number.get(&number).cloned() else {
+            self.stats.unknown_sender.inc();
+            debug!("SMS from an unmapped number dropped");
+            return;
+        };
+        if !self.authorizer.is_trusted_peer(&peer) {
+            self.stats.unknown_sender.inc();
+            return;
+        }
+        let bytes = match payload {
+            SmsPayload::Data { port, bytes } if port == self.cfg.data_port => bytes,
+            SmsPayload::Data { .. } => return,
+            SmsPayload::Text(t) => match codec::from_text(&t) {
+                Ok(b) => b,
+                Err(_) => return,
+            },
+        };
+        let State {
+            peers,
+            budget,
+            reassembly,
+            ..
+        } = &mut *st;
+        let Some(p) = peers.get_mut(&peer) else {
+            return;
+        };
+        if !p.inbound.try_take(1, now) {
+            self.stats.rate_limited.inc();
+            return;
+        }
+        self.stats.sms_received.inc();
+        let seg = match codec::decode(&bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                self.stats.malformed.inc();
+                debug!(peer = %peer, error = %e, "malformed SMS segment");
+                return;
+            }
+        };
+        match seg {
+            Segment::Ack(ids) => {
+                for id in ids {
+                    p.in_flight.remove(&id);
+                }
+            }
+            Segment::Nack {
+                msg_id, received, ..
+            } => {
+                let Some(m) = p.in_flight.get(&msg_id) else {
+                    return;
+                };
+                if received.len() != m.segments.len() {
+                    return;
+                }
+                let missing: Vec<Vec<u8>> = m
+                    .segments
+                    .iter()
+                    .zip(received.iter())
+                    .filter(|(_, r)| !**r)
+                    .map(|(s, _)| s.clone())
+                    .collect();
+                if missing.is_empty() {
+                    p.in_flight.remove(&msg_id);
+                    return;
+                }
+                let refs: Vec<&[u8]> = missing.iter().map(Vec::as_slice).collect();
+                if self.enqueue(p, budget, &refs, now) {
+                    self.stats.retransmits.inc();
+                    if let Some(m) = p.in_flight.get_mut(&msg_id) {
+                        m.next_retry = now + self.cfg.retransmit_timeout;
+                    }
+                }
+            }
+            Segment::Data {
+                msg_id,
+                index,
+                count,
+                payload,
+            } => match reassembly.push(peer.clone(), msg_id, index, count, payload, now) {
+                Push::Incomplete => {}
+                Push::Duplicate => {
+                    self.stats.duplicates.inc();
+                    // Our ACK was probably lost: repeat it (only for messages
+                    // that were accepted, so garbage never costs an SMS).
+                    if p.accepted_set.contains(&msg_id) && !p.pending_acks.contains(&msg_id) {
+                        p.pending_acks.push(msg_id);
+                        p.ack_due.get_or_insert(now + self.cfg.ack_delay);
+                    }
+                }
+                Push::Complete(msg) => {
+                    self.on_link_message(&peer, p, budget, msg_id, msg, now, out);
+                }
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_link_message(
+        &self,
+        peer: &PeerId,
+        p: &mut PeerState,
+        budget: &mut Budget,
+        msg_id: u32,
+        msg: Vec<u8>,
+        now: Instant,
+        out: &mut Vec<TransportEvent>,
+    ) {
+        if msg.first() == Some(&LINK_HS1) && !p.handshakes_in.try_take(1, now) {
+            self.stats.rate_limited.inc();
+            debug!(peer = %peer, "SMS handshake rate limit hit");
+            return;
+        }
+        let o: SessionOutput = match self.session_for(peer, p) {
+            Ok(s) => s.handle(&msg, now),
+            Err(e) => {
+                warn!(peer = %peer, error = %e, "cannot create SMS session");
+                return;
+            }
+        };
+        let accepted =
+            o.authenticated || o.established || !o.replies.is_empty() || !o.delivered.is_empty();
+        if accepted {
+            self.stats.messages_delivered.inc();
+            p.remember_accepted(msg_id);
+            p.pending_acks.push(msg_id);
+            p.ack_due.get_or_insert(now + self.cfg.ack_delay);
+        }
+        for r in o.replies {
+            if let Err(e) = self.send_link(p, budget, r, now) {
+                debug!(peer = %peer, error = %e, "SMS reply not sent");
+            }
+        }
+        if o.established {
+            self.stats.sessions_established.inc();
+            // Each session starts a new ordered stream.
+            p.tx_epoch = rand::random();
+            p.tx_seq = 0;
+            info!(peer = %peer, "SMS session established");
+        }
+        if o.established || o.authenticated {
+            p.last_auth = Some(now);
+            if !p.online {
+                p.online = true;
+                out.push(TransportEvent::PeerOnline {
+                    peer_id: peer.clone(),
+                });
+            }
+        }
+        for d in o.delivered {
+            let Some((epoch, seq, body)) = ordering::unwrap(&d) else {
+                self.stats.malformed.inc();
+                continue;
+            };
+            for frame in p.reorder.push(epoch, seq, body.to_vec(), now) {
+                self.deliver(peer, &frame, out);
+            }
+        }
+        if o.rekey_requested {
+            if let Some(s) = p.session.as_mut() {
+                match s.initiate(now) {
+                    Ok(msgs) => {
+                        for m in msgs {
+                            let _ = self.send_link(p, budget, m, now);
+                        }
+                    }
+                    Err(e) => debug!(peer = %peer, error = %e, "SMS rekey not started"),
+                }
+            }
+        }
+        if o.unknown_session
+            && !p.established()
+            && !p.session.as_ref().is_some_and(|s| s.is_handshaking())
+        {
+            // The peer kept a session we lost (restart): start a new one, rate limited.
+            let allowed = p.last_handshake.is_none_or(|t| {
+                now.saturating_duration_since(t) >= self.cfg.handshake_min_interval
+            });
+            if allowed {
+                p.last_handshake = Some(now);
+                if let Some(s) = p.session.as_mut() {
+                    if let Ok(msgs) = s.initiate(now) {
+                        self.stats.handshakes_started.inc();
+                        for m in msgs {
+                            let _ = self.send_link(p, budget, m, now);
+                        }
+                    }
+                }
+            }
+        }
+        if o.closed || o.rejected || o.lost {
+            if o.rejected {
+                warn!(peer = %peer, "SMS handshake rejected");
+            }
+            p.session = None;
+            p.in_flight.clear();
+            if std::mem::replace(&mut p.online, false) {
+                out.push(TransportEvent::PeerOffline {
+                    peer_id: peer.clone(),
+                });
+            }
+        }
+    }
+
+    fn deliver(&self, peer: &PeerId, frame: &[u8], out: &mut Vec<TransportEvent>) {
+        match decode_authenticated_frame(peer, frame) {
+            Ok(ev) => {
+                self.stats.frames_in.inc();
+                out.push(ev);
+            }
+            Err(e) => {
+                self.stats.malformed.inc();
+                debug!(peer = %peer, error = %e, "undecodable frame over SMS");
+            }
+        }
+    }
+
+    /// Timers: ACK batches, NACKs, retransmissions, ordering gaps, idle and
+    /// session expiry.
+    fn tick(&self, out: &mut Vec<TransportEvent>) {
+        let now = Instant::now();
+        let mut st = self.state.lock();
+        let State {
+            peers,
+            budget,
+            reassembly,
+            ..
+        } = &mut *st;
+        reassembly.expire(now);
+        for due in reassembly.due_nacks(now, self.cfg.nack_after, self.cfg.max_nacks) {
+            if let (Some(p), Some(seg)) = (
+                peers.get_mut(&due.sender),
+                codec::encode_nack(due.msg_id, &due.received),
+            ) {
+                self.send_control_segment(p, budget, &seg, now);
+            }
+        }
+        for (peer, p) in peers.iter_mut() {
+            // ACKs.
+            let full = p.pending_acks.len() >= codec::MAX_ACK_IDS;
+            if !p.pending_acks.is_empty() && (full || p.ack_due.is_some_and(|t| t <= now)) {
+                let take = p.pending_acks.len().min(codec::MAX_ACK_IDS);
+                let ids: Vec<u32> = p.pending_acks.drain(..take).collect();
+                let seg = codec::encode_ack(&ids);
+                self.send_control_segment(p, budget, &seg, now);
+                p.ack_due = (!p.pending_acks.is_empty()).then_some(now);
+            }
+            // Retransmissions.
+            let due: Vec<u32> = p
+                .in_flight
+                .iter()
+                .filter(|(_, m)| m.next_retry <= now)
+                .map(|(k, _)| *k)
+                .collect();
+            for id in due {
+                let Some(m) = p.in_flight.get(&id) else {
+                    continue;
+                };
+                if m.attempts >= self.cfg.max_retransmits {
+                    p.in_flight.remove(&id);
+                    self.stats.gave_up.inc();
+                    debug!(peer = %peer, msg = id, "SMS message given up");
+                    continue;
+                }
+                let segs = m.segments.clone();
+                let refs: Vec<&[u8]> = segs.iter().map(Vec::as_slice).collect();
+                let sent = self.enqueue(p, budget, &refs, now);
+                if let Some(m) = p.in_flight.get_mut(&id) {
+                    if sent {
+                        m.attempts += 1;
+                        self.stats.retransmits.inc();
+                        let backoff = 1u32 << m.attempts.min(6);
+                        m.next_retry = now + self.cfg.retransmit_timeout * backoff;
+                    } else {
+                        // Budget exhausted: wait, without using up an attempt.
+                        m.next_retry = now + self.cfg.retransmit_timeout;
+                    }
+                }
+            }
+            // Ordering gaps.
+            for frame in p.reorder.tick(now) {
+                self.deliver(peer, &frame, out);
+            }
+            // Session timers.
+            if let Some(s) = p.session.as_mut() {
+                s.on_tick(now);
+            }
+            let expired = p
+                .session
+                .as_ref()
+                .and_then(|s| s.established_at())
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.cfg.session_lifetime);
+            if expired {
+                debug!(peer = %peer, "SMS session expired");
+                p.session = None;
+                p.in_flight.clear();
+            }
+            let idle = p
+                .last_auth
+                .is_none_or(|t| now.saturating_duration_since(t) >= self.cfg.idle_timeout);
+            if p.online && (idle || !p.established()) {
+                p.online = false;
+                out.push(TransportEvent::PeerOffline {
+                    peer_id: peer.clone(),
+                });
+            }
+        }
+    }
+}
+
+/// Hands queued SMS to the host, paced by `interval`.
+fn sender_loop(
+    host: Arc<dyn SmsHost>,
+    rx: std::sync::mpsc::Receiver<Option<(String, SmsPayload)>>,
+    interval: Duration,
+    shared: std::sync::Weak<Shared>,
+) {
+    while let Ok(Some((to, payload))) = rx.recv() {
+        let res = host.send(&to, payload);
+        if let Some(s) = shared.upgrade() {
+            if s.cancel.is_cancelled() {
+                break;
+            }
+            match res {
+                Ok(()) => s.stats.sms_sent.inc(),
+                Err(e) => {
+                    s.stats.send_errors.inc();
+                    warn!(error = %e, "the host failed to send an SMS");
+                }
+            }
+        } else {
+            break;
+        }
+        if !interval.is_zero() {
+            std::thread::sleep(interval);
+        }
+    }
+    debug!("SMS sender stopped");
+}
+
+async fn worker(shared: Arc<Shared>, mut inbound: mpsc::Receiver<(String, SmsPayload)>) {
+    let mut tick = tokio::time::interval(shared.cfg.tick);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let mut events = Vec::new();
+        tokio::select! {
+            _ = shared.cancel.cancelled() => break,
+            msg = inbound.recv() => {
+                let Some((from, payload)) = msg else { break };
+                shared.on_sms(&from, payload, &mut events);
+            }
+            _ = tick.tick() => shared.tick(&mut events),
+        }
+        for ev in events {
+            tokio::select! {
+                _ = shared.cancel.cancelled() => return,
+                r = shared.events.send(ev) => if r.is_err() { return },
+            }
+        }
+    }
+    debug!("SMS worker stopped");
 }
 
 #[async_trait]
@@ -387,402 +1253,39 @@ impl SyncTransport for SmsTransport {
         &self,
         peer_id: &PeerId,
         frame: DataFrame,
-        _priority: Priority,
-        _preferred_path: PathPreference,
+        priority: Priority,
+        _path: PathPreference,
     ) -> CoreResult<()> {
-        let phone = self.lookup_phone(peer_id)?;
-        let backend = self.backend.clone();
-        let msg_id = self.alloc_msg_id();
-        // SMS 后端为同步阻塞 I/O，offload 到 blocking 线程池避免饿死 async executor
-        tokio::task::spawn_blocking(move || {
-            let encoded = encode_data(
-                &frame.doc_id,
-                &frame.actor_id,
-                frame.seq,
-                frame.kind,
-                &frame.payload,
-                tacit_core::BatchFlag::Single,
-                [0u8; 8],
-            )
-            .map_err(|e| CoreError::Serialize(format!("数据帧编码失败: {e}")))?;
-            if encoded.len() > MAX_SMS_DATA_PAYLOAD {
-                return Err(CoreError::Transport(format!(
-                    "DataFrame 过大: {} 字节，超过 SMS 数据面上限 {} 字节（等待 IP 恢复后走 QUIC）",
-                    encoded.len(),
-                    MAX_SMS_DATA_PAYLOAD
-                )));
-            }
-            let segments = SmsSegmentCodec::segment(&encoded, msg_id, FRAME_TYPE_DATA)?;
-            for seg in segments {
-                backend.send(SmsMessage {
-                    phone: phone.clone(),
-                    payload: seg,
-                })?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| CoreError::Transport(format!("spawn_blocking 失败: {e}")))?
+        if priority == Priority::Low && !self.shared.cfg.allow_low_priority {
+            return Err(CoreError::Transport(
+                "low-priority frames are not sent over SMS".into(),
+            ));
+        }
+        let bytes = encode_data_frame(&frame).map_err(|e| CoreError::Transport(e.to_string()))?;
+        self.send_frame(peer_id, &bytes)
     }
 
     async fn send_control(
         &self,
         peer_id: &PeerId,
         msg: ControlMsg,
-        _priority: Priority,
+        priority: Priority,
     ) -> CoreResult<()> {
-        let phone = self.lookup_phone(peer_id)?;
-        let backend = self.backend.clone();
-        let msg_id = self.alloc_msg_id();
-        // SMS 后端为同步阻塞 I/O，offload 到 blocking 线程池避免饿死 async executor
-        tokio::task::spawn_blocking(move || {
-            let json = serde_json::to_vec(&msg)
-                .map_err(|e| CoreError::Transport(format!("控制消息序列化失败: {e}")))?;
-            if json.len() > MAX_SEGMENT_PAYLOAD_LEN * MAX_SEGMENT_INDEX as usize {
-                return Err(CoreError::Transport(format!(
-                    "控制消息过大: {} 字节，超过 SMS 最大承载能力",
-                    json.len()
-                )));
-            }
-            let segments = SmsSegmentCodec::segment(&json, msg_id, FRAME_TYPE_CONTROL)?;
-            for seg in segments {
-                backend.send(SmsMessage {
-                    phone: phone.clone(),
-                    payload: seg,
-                })?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| CoreError::Transport(format!("spawn_blocking 失败: {e}")))?
+        if priority == Priority::Low && !self.shared.cfg.allow_low_priority {
+            return Err(CoreError::Transport(
+                "low-priority frames are not sent over SMS".into(),
+            ));
+        }
+        let bytes = encode_control(&msg, 0).map_err(|e| CoreError::Transport(e.to_string()))?;
+        self.send_frame(peer_id, &bytes)
     }
 
     async fn reconnect_peer(&self, _peer_id: &PeerId) -> CoreResult<()> {
-        // SMS 是无连接的，无需重连
-        debug!("SMS 无连接概念，reconnect_peer 为空操作");
+        // SMS has no connections; presence is driven by `probe`.
         Ok(())
     }
 
-    async fn notify_network_changed(&self, online: bool, _net_type: NetworkType) -> CoreResult<()> {
-        if online {
-            debug!("IP 网络恢复，SMS 适配器不受影响");
-        } else {
-            debug!("IP 网络离线，SMS 适配器仍可工作（独立于 IP）");
-        }
+    async fn notify_network_changed(&self, _online: bool, _net: NetworkType) -> CoreResult<()> {
         Ok(())
-    }
-}
-
-#[async_trait]
-impl TransportManager for SmsTransport {
-    async fn broadcast_presence(&self, _hint: PresenceHint) -> CoreResult<()> {
-        // SMS 不支持广播，仅支持点对点
-        debug!("SMS 不支持 presence 广播，忽略");
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backend::MockSmsBackend;
-    use crate::codec::MAX_SMS_PAYLOAD_LEN;
-    use tacit_core::{
-        AckSummary, DataFrameKind, DocId, Frontier, PeerId as TacitPeerId, SessionId,
-    };
-
-    fn make_transport() -> (SmsTransport, Arc<MockSmsBackend>) {
-        let backend = Arc::new(MockSmsBackend::new());
-        let transport = SmsTransport::new(backend.clone());
-        (transport, backend)
-    }
-
-    fn make_ack() -> ControlMsg {
-        ControlMsg::AckSummary(AckSummary {
-            peer_id: TacitPeerId::new("p1"),
-            doc_id: DocId::new("d1"),
-            ack_checkpoint: None,
-            ack_frontier: Frontier::new(),
-            updated_at: std::time::SystemTime::now(),
-            version_override: None,
-        })
-    }
-
-    fn make_data_frame(payload: &[u8]) -> DataFrame {
-        DataFrame {
-            doc_id: DocId::new("d1"),
-            actor_id: TacitPeerId::new("p1"),
-            seq: 1,
-            kind: DataFrameKind::Delta,
-            payload: bytes::Bytes::copy_from_slice(payload),
-            session_id: SessionId::new(1),
-        }
-    }
-
-    #[tokio::test]
-    async fn send_control_produces_valid_segments() {
-        let (transport, backend) = make_transport();
-        transport.register_peer(TacitPeerId::new("p1"), "+8613800138000".into());
-
-        transport
-            .send_control(&TacitPeerId::new("p1"), make_ack(), Priority::Medium)
-            .await
-            .unwrap();
-
-        // AckSummary JSON 可能超过单段 136 字节，产生多个分片
-        assert!(backend.sent_count() >= 1);
-        for msg in backend.sent_messages() {
-            assert!(msg.payload.len() <= MAX_SMS_PAYLOAD_LEN);
-            assert_eq!(msg.phone, "+8613800138000");
-            // 控制帧的 frame_type 应为 0x01
-            assert_eq!(msg.payload[3], FRAME_TYPE_CONTROL);
-        }
-    }
-
-    #[tokio::test]
-    async fn send_data_small_frame_succeeds() {
-        let (transport, backend) = make_transport();
-        transport.register_peer(TacitPeerId::new("p1"), "+8613800138000".into());
-
-        let frame = make_data_frame(b"hello world");
-        transport
-            .send_data(
-                &TacitPeerId::new("p1"),
-                frame,
-                Priority::Low,
-                PathPreference::Any,
-            )
-            .await
-            .unwrap();
-
-        assert!(backend.sent_count() >= 1);
-        for msg in backend.sent_messages() {
-            assert!(msg.payload.len() <= MAX_SMS_PAYLOAD_LEN);
-            // 数据帧的 frame_type 应为 0x02
-            assert_eq!(msg.payload[3], FRAME_TYPE_DATA);
-        }
-    }
-
-    #[tokio::test]
-    async fn send_data_oversized_rejected() {
-        let (transport, _backend) = make_transport();
-        transport.register_peer(TacitPeerId::new("p1"), "+8613800138000".into());
-
-        // 11 KB payload，超过 10 KB 上限
-        let frame = make_data_frame(&vec![0xAB; 11 * 1024]);
-        let result = transport
-            .send_data(
-                &TacitPeerId::new("p1"),
-                frame,
-                Priority::Low,
-                PathPreference::Any,
-            )
-            .await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn send_data_unregistered_peer_fails() {
-        let (transport, _backend) = make_transport();
-        let frame = make_data_frame(b"hello");
-        let result = transport
-            .send_data(
-                &TacitPeerId::new("unknown"),
-                frame,
-                Priority::Low,
-                PathPreference::Any,
-            )
-            .await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn send_control_unregistered_peer_fails() {
-        let (transport, _backend) = make_transport();
-        let result = transport
-            .send_control(&TacitPeerId::new("unknown"), make_ack(), Priority::Medium)
-            .await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn register_from_hints() {
-        let (transport, _backend) = make_transport();
-        transport.register_peer_from_hints(
-            TacitPeerId::new("p1"),
-            &["relay://example.com".into(), "sms:+8613800138000".into()],
-        );
-        assert_eq!(transport.peer_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn poll_incoming_control_single_segment() {
-        let (transport, backend) = make_transport();
-        transport.register_peer(TacitPeerId::new("p1"), "+8613800138000".into());
-
-        // 发送控制消息
-        transport
-            .send_control(&TacitPeerId::new("p1"), make_ack(), Priority::Medium)
-            .await
-            .unwrap();
-
-        // 取出已发送消息，注入到收件箱模拟回环
-        let sent = backend.sent_messages();
-        for s in sent {
-            backend.inject_incoming(s);
-        }
-
-        // 轮询收件箱
-        let incoming = transport.poll_incoming().unwrap();
-        assert_eq!(incoming.len(), 1);
-        assert!(matches!(incoming[0], TransportEvent::Control { .. }));
-    }
-
-    #[tokio::test]
-    async fn poll_incoming_data_end_to_end() {
-        let (transport, backend) = make_transport();
-        transport.register_peer(TacitPeerId::new("p1"), "+8613800138000".into());
-
-        // 发送数据帧
-        let original_frame = make_data_frame(b"hello from SMS");
-        transport
-            .send_data(
-                &TacitPeerId::new("p1"),
-                original_frame.clone(),
-                Priority::Low,
-                PathPreference::Any,
-            )
-            .await
-            .unwrap();
-
-        // 模拟回环：将发送的消息注入收件箱
-        let sent = backend.sent_messages();
-        for s in sent {
-            backend.inject_incoming(s);
-        }
-
-        // 轮询收件箱
-        let incoming = transport.poll_incoming().unwrap();
-        assert_eq!(incoming.len(), 1);
-
-        match &incoming[0] {
-            TransportEvent::Data { peer_id, frame } => {
-                assert_eq!(peer_id, &TacitPeerId::new("p1"));
-                assert_eq!(frame.seq, original_frame.seq);
-                assert_eq!(frame.kind, original_frame.kind);
-                assert_eq!(frame.payload, original_frame.payload);
-            }
-            other => panic!("期望 Data 事件，得到 {:?}", other),
-        }
-    }
-
-    #[tokio::test]
-    async fn poll_incoming_data_multi_segment() {
-        let (transport, backend) = make_transport();
-        transport.register_peer(TacitPeerId::new("p1"), "+8613800138000".into());
-
-        // 发送较大的数据帧（需要多段 SMS）
-        let payload = vec![0x42; 500]; // 500 字节，需要约 4 段
-        let original_frame = make_data_frame(&payload);
-        transport
-            .send_data(
-                &TacitPeerId::new("p1"),
-                original_frame.clone(),
-                Priority::Low,
-                PathPreference::Any,
-            )
-            .await
-            .unwrap();
-
-        // 确认产生了多个分片
-        let sent = backend.sent_messages();
-        assert!(sent.len() > 1, "500 字节数据应产生多个 SMS 分片");
-
-        // 模拟回环
-        for s in &sent {
-            backend.inject_incoming(s.clone());
-        }
-
-        // 轮询收件箱
-        let incoming = transport.poll_incoming().unwrap();
-        assert_eq!(incoming.len(), 1);
-
-        match &incoming[0] {
-            TransportEvent::Data { frame, .. } => {
-                assert_eq!(frame.payload, original_frame.payload);
-            }
-            other => panic!("期望 Data 事件，得到 {:?}", other),
-        }
-    }
-
-    #[tokio::test]
-    async fn poll_incoming_control_and_data() {
-        let (transport, backend) = make_transport();
-        transport.register_peer(TacitPeerId::new("p1"), "+8613800138000".into());
-
-        // 先发送控制消息
-        transport
-            .send_control(&TacitPeerId::new("p1"), make_ack(), Priority::Medium)
-            .await
-            .unwrap();
-
-        // 再发送数据帧
-        transport
-            .send_data(
-                &TacitPeerId::new("p1"),
-                make_data_frame(b"data payload"),
-                Priority::Low,
-                PathPreference::Any,
-            )
-            .await
-            .unwrap();
-
-        // 模拟回环
-        let sent = backend.sent_messages();
-        for s in sent {
-            backend.inject_incoming(s);
-        }
-
-        // 轮询收件箱：应收到控制事件 + 数据事件
-        let incoming = transport.poll_incoming().unwrap();
-        assert_eq!(incoming.len(), 2);
-
-        let has_control = incoming
-            .iter()
-            .any(|e| matches!(e, TransportEvent::Control { .. }));
-        let has_data = incoming
-            .iter()
-            .any(|e| matches!(e, TransportEvent::Data { .. }));
-        assert!(has_control, "应包含控制事件");
-        assert!(has_data, "应包含数据事件");
-    }
-
-    #[tokio::test]
-    async fn reconnect_is_noop() {
-        let (transport, _backend) = make_transport();
-        let result = transport.reconnect_peer(&TacitPeerId::new("p1")).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn broadcast_presence_is_noop() {
-        let (transport, _backend) = make_transport();
-        let hint = PresenceHint {
-            group_id: "g1".into(),
-            device_id: "dev1".into(),
-            capabilities: Default::default(),
-            endpoint: None,
-        };
-        let result = transport.broadcast_presence(hint).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn unregister_peer_removes_both_mappings() {
-        let (transport, _backend) = make_transport();
-        transport.register_peer(TacitPeerId::new("p1"), "+8613800138000".into());
-        assert_eq!(transport.peer_count(), 1);
-        transport.unregister_peer(&TacitPeerId::new("p1"));
-        assert_eq!(transport.peer_count(), 0);
     }
 }

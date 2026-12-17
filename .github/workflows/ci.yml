@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "overhaul/**", "improve/**"]
+    branches: [main, "overhaul/**", "improve/**", "feat/**"]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -46,8 +46,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: clippy (default features)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: clippy (all features, incl. BlueZ backend)
+      - name: clippy (all features, incl. BlueZ backend and SMS)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # Test targets turn the `sms` feature on through dev-dependencies; check the
+      # libraries once more exactly as a default build compiles them.
+      - name: clippy (libraries and binaries, default features only)
+        run: cargo clippy --workspace --lib --bins --locked -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
@@ -176,6 +180,116 @@ jobs:
         run: |
           cargo build -p tacit-ffi --features sqlcipher --target ${{ matrix.target }} --locked --release
           ls -l target/${{ matrix.target }}/release/libtacit_ffi.a
+
+  ble-apple:
+    name: BLE backend (${{ matrix.name }})
+    runs-on: macos-latest
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            target: aarch64-apple-darwin
+          - name: iOS
+            target: aarch64-apple-ios
+          - name: iOS simulator
+            target: aarch64-apple-ios-sim
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ble-apple-${{ matrix.target }}
+      - name: clippy (CoreBluetooth backend)
+        run: cargo clippy -p tacit-transport-ble --features corebluetooth --target ${{ matrix.target }} --locked -- -D warnings
+      - name: Build tacit-ffi with the native BLE backend and SMS
+        run: cargo build -p tacit-ffi --features ble-corebluetooth,sms --target ${{ matrix.target }} --locked
+      - name: Test the BLE transport (macOS)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: cargo test -p tacit-transport-ble --features corebluetooth --locked
+
+  ble-windows:
+    name: BLE backend (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ble-windows
+      - name: clippy (WinRT backend)
+        run: cargo clippy -p tacit-transport-ble --features winrt --all-targets --locked -- -D warnings
+      - name: Build tacit-ffi with the native BLE backend and SMS
+        run: cargo build -p tacit-ffi --features ble-winrt,sms --locked
+      - name: Test the BLE transport
+        run: cargo test -p tacit-transport-ble --features winrt --locked
+
+  ble-android:
+    name: BLE/SMS host backends (Android ${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+          - abi: x86_64
+            target: x86_64-linux-android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ble-android-${{ matrix.target }}
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build tacit-ffi with SMS (host-driven BLE is always included)
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:?NDK not found on runner}"
+          cargo ndk -t ${{ matrix.abi }} --platform 26 build -p tacit-ffi --features sms --locked --release
+          ls -l target/${{ matrix.target }}/release/libtacit_ffi.so
+
+  android-kotlin:
+    name: Android reference hosts (Kotlin compile)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: System dependencies
+        run: |
+          # The host build links the Secret Service keyring (libdbus).
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update reported errors"
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-kotlin
+      - name: Generate the Kotlin bindings
+        run: |
+          cargo build -p tacit-ffi --features sms --locked
+          cargo run -p tacit-bindgen --locked -- generate --library target/debug/libtacit_ffi.so --language kotlin --config crates/tacit-ffi/uniffi.toml --out-dir build/kotlin
+      - name: Compile the reference hosts against android.jar
+        run: |
+          set -euo pipefail
+          platform=$(ls -d "$ANDROID_HOME"/platforms/android-* | sort -V | tail -1)
+          echo "Using $platform"
+          curl -sSfLo jna.jar https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.14.0/jna-5.14.0.jar
+          if ! command -v kotlinc >/dev/null; then
+            curl -sSfLo kotlinc.zip https://github.com/JetBrains/kotlin/releases/download/v2.1.0/kotlin-compiler-2.1.0.zip
+            unzip -q kotlinc.zip
+            export PATH="$PWD/kotlinc/bin:$PATH"
+          fi
+          kotlinc -version
+          kotlinc -jvm-target 17 -cp "$platform/android.jar:jna.jar" \
+            build/kotlin bindings/android/src/main/kotlin -d build/classes
 
   android-emulator:
     name: Android emulator tests (x86_64, API 30)

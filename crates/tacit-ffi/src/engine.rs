@@ -66,6 +66,10 @@ pub struct TacitEngine {
     online_peers: Mutex<Vec<PeerId>>,
     /// 当前网络类型。
     current_net: Mutex<NetworkType>,
+    /// Host-driven BLE stack registered with `ffi_set_ble_host`.
+    pub(crate) ble_host: Mutex<Option<Arc<crate::ble::BleHostBridge>>>,
+    /// Host SMS stack registered with `ffi_set_sms_host`.
+    pub(crate) sms_host: Mutex<Option<crate::sms::SmsHostSlot>>,
 }
 
 impl TacitEngine {
@@ -91,6 +95,8 @@ impl TacitEngine {
             doc_executor: Arc::new(DocExecutorRegistry::new()),
             online_peers: Mutex::new(Vec::new()),
             current_net: Mutex::new(NetworkType::Offline),
+            ble_host: Mutex::new(None),
+            sms_host: Mutex::new(None),
         }
     }
 

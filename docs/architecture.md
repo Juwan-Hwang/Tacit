@@ -16,8 +16,8 @@ host app (UI, OS permissions, lifecycle)
 │                network start/stop, CommandBus/EventBus            │
 ├──────────────────────────────────────────────────────────────────┤
 │ tacit-session  SyncSession (engine ↔ transport wiring),           │
-│                SyncNode (runtime), MultiPathTransport, PathTracker│
-│                LAN discovery (mDNS, opt-in)                       │
+│                SyncNode (runtime), N-path MultiPathTransport,     │
+│                PathTracker, LAN discovery (mDNS, opt-in)          │
 ├──────────────────────────────────────────────────────────────────┤
 │ tacit-sync     SyncEngine, DocStore, PeerRegistry, store-and-     │
 │                forward, dependency wait queue, dual-watermark GC, │
@@ -35,9 +35,12 @@ host app (UI, OS permissions, lifecycle)
 │ tacit-transport-quic   authenticated QUIC + pairing endpoint      │
 │ tacit-transport-relay  relay server/client + device E2E           │
 │ tacit-relay            standalone relay binary (+ Dockerfile)     │
-│ tacit-transport-ble    presence hints (mock, BlueZ) — not a data  │
-│                        path                                       │
-│ tacit-transport-sms    experimental codec — not a data path       │
+│ tacit-link             link sessions (hybrid Noise), replay       │
+│                        window, ARQ byte stream, framing           │
+│ tacit-transport-ble    BLE GATT transport: tag discovery, both    │
+│                        roles; backends: BlueZ, CoreBluetooth,     │
+│                        WinRT, host-driven (Android), simulated    │
+│ tacit-transport-sms    SMS last-resort transport (off by default) │
 ├──────────────────────────────────────────────────────────────────┤
 │ tacit-core     IDs, frames, Frontier, HLC, events, errors         │
 └──────────────────────────────────────────────────────────────────┘
@@ -112,17 +115,80 @@ per epoch; a node that recognises the tag of a *trusted* key adds that address
 as a dial target (preferring addresses on a shared subnet). Unpaired devices
 are never dialled. If the mDNS daemon cannot start, the node runs without it.
 
-If `NetworkConfig.relay` is set, a `RelayTransport` is added and wrapped with
-the QUIC transport in a `MultiPathTransport`: sends go direct when a QUIC
-connection exists and fall back to the relay otherwise. `PathTracker` reports
-a peer online when its first path comes up and offline when its last path goes
-down, so path changes are invisible to the engine.
+### Paths
+
+Every transport of a node is one *path*; `MultiPathTransport` combines them
+into the single `SyncTransport` the engine drives. Paths in order of
+preference:
+
+| Path | Enabled by | Transport |
+|---|---|---|
+| direct | always | `QuicTransport` |
+| BLE | `NodeConfig::ble` (off by default) | `BleTransport` |
+| relay | `NetworkConfig.relay` / `NodeConfig::relay` | `RelayTransport` |
+| SMS | cargo feature `sms` **and** `NodeConfig::sms` (both off by default) | `SmsTransport` |
+
+- A send uses the first path that reaches the peer (a matching
+  `PathPreference` moves its path first) and tries the next reachable path if
+  it fails. SMS is considered only when no other path reaches the peer.
+- `PathTracker` keeps one bit per path per peer: the engine sees `PeerOnline`
+  when the first path comes up and `PeerOffline` when the last goes down, so
+  path changes (Wi-Fi lost while BLE stays up) are invisible to it.
+- The events of all non-QUIC paths are merged into one bounded channel that the
+  inbound thread reads next to QUIC's, so events from every path reach the
+  engine in arrival order on one thread.
+- Revocation closes the revoked device on every path; after the grace period
+  every remaining session on every path is re-keyed (QUIC key update, new relay
+  E2E sessions, new BLE handshakes, SMS sessions discarded), and BLE rebuilds
+  its tag matcher at once.
+
+### Bluetooth LE
+
+`BleTransport` runs on a `BleBackend`, the only platform-specific part:
+
+| Backend | Platform | Enabled by |
+|---|---|---|
+| `BluezBackend` | Linux (BlueZ over D-Bus) | feature `bluez` (`tacit-ffi`: `ble-bluez`) |
+| `CoreBluetoothBackend` | macOS, iOS | feature `corebluetooth` (`ble-corebluetooth`) |
+| `WinRtBackend` | Windows | feature `winrt` (`ble-winrt`) |
+| `HostBleBackend` | Android or any host-driven stack | always; FFI `ForeignBleHost` + `BleHostBridge` |
+| `LoopbackBackend` | simulated medium for tests | always |
+
+A backend registers the GATT service, advertises, scans and opens/accepts GATT
+connections; each connection becomes a `BleLink` (a bounded packet pipe and a
+cancellation token). Everything above is shared: the discovery policy
+(rotating keyed tag, duty-cycled scanning with backoff, dial tie-break), one
+link driver task per connection (ARQ stream → framed link-session messages →
+Tacit frames, keepalive, idle timeout, periodic rekey) and a per-peer frame
+queue that survives a link being replaced. The node wants a BLE link to a
+peer only while it has no direct QUIC connection to it; a direct connection
+dropping makes BLE scan at once.
+
+The CoreBluetooth backend keeps every Objective-C object on one serial
+dispatch queue (the only `unsafe impl Send` in the crate, documented there);
+the WinRT and BlueZ backends use the platforms' async APIs directly. Android
+apps drive their own stack through `ForeignBleHost` (reference Kotlin in
+`bindings/android/`).
+
+### SMS
+
+`SmsTransport` is the last resort for devices that are apart for a long time
+without internet. The host sends and receives the SMS (`SmsHost`; FFI
+`ForeignSmsHost` + `ffi_sms_received`; reference Kotlin with `SmsManager` and a
+`BroadcastReceiver` in `bindings/android/`); Tacit does the rest: a link
+session per device with a timestamped handshake, segmenting into data SMS or a
+base64 text fallback, ACK/NACK retransmission, bounded reassembly, duplicate
+suppression, in-order delivery, and hourly/daily cost caps. Received SMS are
+read only from numbers mapped to a trusted device. The node starts SMS for a
+device only after it has had no other path for `offline_after` and a local
+change was made meanwhile; low-priority and oversized frames never go over
+SMS. Numbers come from the host (`SmsNodeConfig::peer_numbers`,
+`set_peer_phone`); they are not stored by Tacit.
 
 ## Sync protocol
 
-Frames (`tacit-core::frame`, `PROTOCOL_VERSION = 2`):
+Frames (`tacit-core::frame`, `PROTOCOL_VERSION = 1`):
 
-- **Discovery**: `magic(2) | version(1) | group_id(4) | device_id(8) | capability_bits(2) | crc16(2)`
 - **Control**: `magic(2) | version(1) | ctrl_type(1) | session_id(8) | payload_len(2) | payload`
 - **Data**: `magic(2) | version(1) | flags(1) | doc_id_len(1) | doc_id | actor_id_len(1) | actor_id | seq(4) | kind(1) | payload_len(4) | payload | ref(8) | sig_len(2) | sig`
 
@@ -246,9 +312,26 @@ removing the old one evicts every connection admitted with it.
   re-pairing),
   `tacit-transport-quic/tests/auth_transport.rs`,
   `tacit-transport-relay/tests/relay_e2e.rs`, stress tests for the relay.
+- BLE end to end over the simulated medium (MTU, loss, jitter, disconnects):
+  `tacit-transport-ble/tests/loopback.rs` (transport) and
+  `tacit-tests/tests/ble_sync.rs` (`TacitEngine`s whose only path is BLE:
+  sync both ways, direct → BLE failover, lossy medium, revocation, unpaired
+  devices).
+- SMS end to end over a simulated carrier (loss, duplication, reordering):
+  `tacit-transport-sms/tests/loopback.rs` (handshake, text fallback, exactly
+  once in order, cost caps, garbage and replays, untrusted senders, presence,
+  restart) and `tacit-tests/tests/sms_sync.rs` (last-resort escalation and
+  sync through `TacitEngine`, SMS unused while a direct path is up).
 - cargo-fuzz targets in `fuzz/`: frame decoding, pairing payloads, relay
-  protocol, relay E2E input, a full relay E2E session, and the hybrid Noise
-  handshake. Each runs 60 s on every push and longer in the nightly workflow.
+  protocol, relay E2E input, a full relay E2E session, the hybrid Noise
+  handshake, the ARQ stream, message framing, the link secure session, and the
+  SMS codec / reassembly / ordering. Each runs 60 s on every push and longer
+  in the nightly workflow.
+- CI builds and lints the CoreBluetooth backend for macOS, iOS and the iOS
+  simulator, the WinRT backend on Windows, `tacit-ffi` with SMS for Android,
+  and compiles the Kotlin reference hosts against the generated bindings and
+  `android.jar`. No CI runner has a Bluetooth radio or a SIM: the platform
+  backends are built, not exercised.
 - Android emulator (x86_64) and iOS simulator CI jobs run the test binaries of
   the crypto, store (with SQLCipher), QUIC, relay and FFI crates on the
   device.

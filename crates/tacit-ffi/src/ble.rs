@@ -1,229 +1,281 @@
-//! BLE 平台注入：UniFFI 回调接口。
+//! Bluetooth LE for the host app: settings, the host-driven backend
+//! (Android), and the native backends compiled in by cargo features.
 //!
-//! 平台层（Android/iOS/macOS）实现 [`ForeignPresenceBackend`] trait，
-//! 通过 [`ffi_set_ble_backend`] 注入原生 BLE 广播/扫描能力。
+//! Two ways to give the node a BLE stack:
 //!
-//! 设计模式与 [`ForeignEventListener`](crate::listener::ForeignEventListener) 一致：
-//! - Rust 核心定义 `PresenceBackend` trait（同步接口）。
-//! - UniFFI 导出 `ForeignPresenceBackend` 回调 trait，平台层实现。
-//! - `ForeignBleAdapter` 将 `ForeignPresenceBackend` 适配为 `PresenceBackend`。
-//! - 平台层在 App 启动时调用 `ffi_set_ble_backend` 注入实现。
+//! - **Native** (`FfiBleConfig::native = true`): the backend built into this
+//!   library by a cargo feature — `ble-bluez` (Linux), `ble-corebluetooth`
+//!   (macOS / iOS), `ble-winrt` (Windows). Nothing to implement in the host.
+//! - **Host-driven** (Android, or any platform whose BLE stack is only
+//!   reachable from the host language): the host implements [`ForeignBleHost`],
+//!   wraps it in a [`BleHostBridge`] and registers it with
+//!   `TacitEngine::ffi_set_ble_host` before starting the network. Its BLE
+//!   callbacks go to the bridge's `on_*` methods. A reference Kotlin
+//!   implementation is in `bindings/android/`.
 //!
-//! 类型转换：
-//! - `PresenceHint` / `AnchorCapabilities` / `Endpoint` 包含 newtype，
-//!   无法直接作为 UniFFI Record 导出，因此定义 FFI 友好的简化类型。
-//! - `DiscoveryEvent` 中的 `peer_id` 为 `PeerId`（newtype），转为 `String`。
+//! Everything above the radio (discovery policy, encryption, authentication,
+//! reliability) runs in Rust either way.
 
 use std::sync::Arc;
 
-use tacit_core::{AnchorCapabilities, Endpoint, PeerId, PresenceHint};
-use tacit_transport_ble::{DiscoveryEvent, PresenceBackend};
+use tacit_core::{CoreError, CoreResult};
+use tacit_transport_ble::{BleBackend, BleConfig, BleHost, HostBleBackend, RadioMode};
 
-// ── FFI 友好类型 ──────────────────────────────────────────────
-
-/// FFI 端点描述。
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct FfiEndpoint {
-    /// 主机（IP 或主机名）。
-    pub host: String,
-    /// 端口。
-    pub port: u16,
+/// Advertising / scanning duty cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiRadioMode {
+    /// Lowest power (advertising ≈ 1 s, scan window ≈ 10 %).
+    LowPower,
+    /// Medium (≈ 250 ms, ≈ 25 %).
+    Balanced,
+    /// Fastest discovery (≈ 100 ms, continuous scan). Use briefly.
+    LowLatency,
 }
 
-/// FFI Anchor 能力位。
-#[derive(Debug, Clone, Copy, uniffi::Record)]
-pub struct FfiAnchorCapabilities {
-    /// 是否可作为 Anchor。
-    pub can_anchor: bool,
-    /// 是否可作为 relay。
-    pub can_relay: bool,
-    /// 是否常驻（桌面设备）。
-    pub persistent: bool,
-}
-
-/// FFI Presence 提示。
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct FfiPresenceHint {
-    /// group_id。
-    pub group_id: String,
-    /// 广播设备标识。
-    pub device_id: String,
-    /// 设备能力位。
-    pub capabilities: FfiAnchorCapabilities,
-    /// 可达端点（可选）。
-    pub endpoint: Option<FfiEndpoint>,
-}
-
-/// FFI 发现事件：扫描到附近 peer。
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct FfiDiscoveryEvent {
-    /// 发现的 peer id。
-    pub peer_id: String,
-    /// peer 携带的 presence hint。
-    pub hint: FfiPresenceHint,
-    /// 信号强度（RSSI，dBm）。
-    pub rssi: i16,
-}
-
-// ── 类型转换 ──────────────────────────────────────────────────
-
-impl From<&PresenceHint> for FfiPresenceHint {
-    fn from(h: &PresenceHint) -> Self {
-        Self {
-            group_id: h.group_id.clone(),
-            device_id: h.device_id.clone(),
-            capabilities: FfiAnchorCapabilities {
-                can_anchor: h.capabilities.can_anchor,
-                can_relay: h.capabilities.can_relay,
-                persistent: h.capabilities.persistent,
-            },
-            endpoint: h.endpoint.as_ref().map(|e| FfiEndpoint {
-                host: e.host.clone(),
-                port: e.port,
-            }),
+impl From<FfiRadioMode> for RadioMode {
+    fn from(m: FfiRadioMode) -> Self {
+        match m {
+            FfiRadioMode::LowPower => Self::LowPower,
+            FfiRadioMode::Balanced => Self::Balanced,
+            FfiRadioMode::LowLatency => Self::LowLatency,
         }
     }
 }
 
-impl From<&DiscoveryEvent> for FfiDiscoveryEvent {
-    fn from(e: &DiscoveryEvent) -> Self {
-        Self {
-            peer_id: e.peer_id.as_str().to_string(),
-            hint: FfiPresenceHint::from(&e.hint),
-            rssi: e.rssi,
+/// BLE path settings (FFI).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiBleConfig {
+    /// Use the native backend compiled into the library instead of a
+    /// registered [`BleHostBridge`].
+    pub native: bool,
+    /// Advertising duty cycle.
+    pub advertise_mode: FfiRadioMode,
+    /// Scanning duty cycle while a scan window is open.
+    pub scan_mode: FfiRadioMode,
+    /// Simultaneous BLE links at most (0 = default).
+    pub max_links: u32,
+}
+
+impl FfiBleConfig {
+    pub(crate) fn to_config(&self) -> BleConfig {
+        let mut c = BleConfig {
+            advertise_mode: self.advertise_mode.into(),
+            scan_mode: self.scan_mode.into(),
+            ..BleConfig::default()
+        };
+        if self.max_links > 0 {
+            c.max_links = self.max_links as usize;
         }
+        c
     }
 }
 
-// ── UniFFI 回调 trait ─────────────────────────────────────────
+/// An advertisement the host should broadcast.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiBleAdvertisement {
+    /// The Tacit service UUID (canonical string form).
+    pub service_uuid: String,
+    /// The rotating tag, advertised as a second 128-bit service UUID.
+    pub tag_uuid: String,
+    /// Duty cycle.
+    pub mode: FfiRadioMode,
+}
 
-/// UniFFI 回调接口：平台层实现此接口提供原生 BLE 能力。
+/// A scan the host should run.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiBleScan {
+    /// Report only advertisements carrying this service UUID.
+    pub service_uuid: String,
+    /// Duty cycle.
+    pub mode: FfiRadioMode,
+}
+
+fn mode_from_code(c: u8) -> FfiRadioMode {
+    match c {
+        2 => FfiRadioMode::LowLatency,
+        1 => FfiRadioMode::Balanced,
+        _ => FfiRadioMode::LowPower,
+    }
+}
+
+/// What Rust asks of the host's BLE stack. Every method must return quickly
+/// (they are called on Tacit's network threads); results of asynchronous
+/// operations go to the [`BleHostBridge`] callbacks. String results: empty =
+/// success, otherwise a short error.
 ///
-/// Kotlin/Swift 实现此 trait 后，通过 [`ffi_set_ble_backend`] 注入到 Rust 核心。
-/// 所有方法同步调用，发现事件通过 [`ForeignPresenceBackend::drain_discoveries`] 拉取。
+/// Contract (the same as `tacit_transport_ble::host`):
+///
+/// - `start_gatt_server`: add the Tacit service (RX characteristic: write and
+///   write-without-response; TX characteristic: notify, with CCCD). When a
+///   central subscribes to TX, call `on_central_subscribed` with the negotiated
+///   ATT MTU − 3 and use the returned link id for that central. RX writes go to
+///   `on_packet`; a disconnect to `on_link_closed`.
+/// - `set_advertising` / `set_scanning`: start, change or (with `None`) stop.
+///   Scan results go to `on_discovered`.
+/// - `connect(device, link_id)`: connect as central, request MTU 517, discover
+///   the service, enable TX notifications, then `on_link_opened` (or
+///   `on_connect_failed`). TX notifications go to `on_packet`.
+/// - `send_packet`: write RX (central) or notify TX (peripheral); return
+///   `false` while the stack is busy and call `on_ready` when it can take the
+///   next packet.
+/// - `close_link`: disconnect (do not call `on_link_closed` for it).
 #[uniffi::export(with_foreign)]
-pub trait ForeignPresenceBackend: Send + Sync {
-    /// 开始广播 presence payload。
-    ///
-    /// `payload`：已编码的 BLE 广播 payload（≤31 字节）。
-    /// 返回错误字符串，成功返回空字符串。
-    fn start_broadcast(&self, payload: Vec<u8>) -> String;
-
-    /// 停止广播。
-    fn stop_broadcast(&self);
-
-    /// 开始扫描。
-    ///
-    /// 返回错误字符串，成功返回空字符串。
-    fn start_scan(&self) -> String;
-
-    /// 停止扫描。
-    fn stop_scan(&self);
-
-    /// 拉取自上次调用以来发现的事件。
-    ///
-    /// 返回 FFI 友好的发现事件列表。
-    fn drain_discoveries(&self) -> Vec<FfiDiscoveryEvent>;
+pub trait ForeignBleHost: Send + Sync {
+    /// Register the Tacit GATT service.
+    fn start_gatt_server(&self) -> String;
+    /// Start, change or stop (`None`) advertising.
+    fn set_advertising(&self, adv: Option<FfiBleAdvertisement>) -> String;
+    /// Start, change or stop (`None`) scanning.
+    fn set_scanning(&self, scan: Option<FfiBleScan>) -> String;
+    /// Connect to `device` as central; complete with `on_link_opened` /
+    /// `on_connect_failed` for `link_id`.
+    fn connect(&self, device: String, link_id: u64) -> String;
+    /// Send one packet on a link; `false` = busy, retry after `on_ready`.
+    fn send_packet(&self, link_id: u64, packet: Vec<u8>) -> bool;
+    /// Disconnect one link.
+    fn close_link(&self, link_id: u64);
+    /// Stop advertising, scanning and the GATT server; disconnect everything.
+    fn stop(&self);
 }
 
-// ── 适配器 ────────────────────────────────────────────────────
-
-/// 将 `ForeignPresenceBackend` 适配为 `PresenceBackend`。
-///
-/// 平台层注入的 `ForeignPresenceBackend` 通过此适配器融入 Rust 核心的
-/// `PresenceBackend` 体系，使 `BlePresence` / `BleTransport` 透明使用原生 BLE。
-struct ForeignBleAdapter {
-    inner: Arc<dyn ForeignPresenceBackend>,
-}
-
-impl ForeignBleAdapter {
-    fn new(inner: Arc<dyn ForeignPresenceBackend>) -> Arc<Self> {
-        Arc::new(Self { inner })
+fn result(s: String) -> Result<(), String> {
+    if s.is_empty() {
+        Ok(())
+    } else {
+        Err(s)
     }
 }
 
-impl PresenceBackend for ForeignBleAdapter {
-    fn start_broadcast(&self, payload: Vec<u8>) -> tacit_core::CoreResult<()> {
-        let err = self.inner.start_broadcast(payload);
-        if err.is_empty() {
-            Ok(())
-        } else {
-            Err(tacit_core::CoreError::Transport(format!(
-                "平台 BLE 广播失败: {err}"
-            )))
-        }
-    }
+struct ForeignBleAdapter(Arc<dyn ForeignBleHost>);
 
-    fn stop_broadcast(&self) {
-        self.inner.stop_broadcast();
+impl BleHost for ForeignBleAdapter {
+    fn start_gatt_server(&self) -> Result<(), String> {
+        result(self.0.start_gatt_server())
     }
-
-    fn start_scan(&self) -> tacit_core::CoreResult<()> {
-        let err = self.inner.start_scan();
-        if err.is_empty() {
-            Ok(())
-        } else {
-            Err(tacit_core::CoreError::Transport(format!(
-                "平台 BLE 扫描失败: {err}"
-            )))
-        }
+    fn set_advertising(&self, adv: Option<(String, String, u8)>) -> Result<(), String> {
+        result(
+            self.0
+                .set_advertising(adv.map(|(service_uuid, tag_uuid, m)| FfiBleAdvertisement {
+                    service_uuid,
+                    tag_uuid,
+                    mode: mode_from_code(m),
+                })),
+        )
     }
-
-    fn stop_scan(&self) {
-        self.inner.stop_scan();
+    fn set_scanning(&self, scan: Option<(String, u8)>) -> Result<(), String> {
+        result(
+            self.0
+                .set_scanning(scan.map(|(service_uuid, m)| FfiBleScan {
+                    service_uuid,
+                    mode: mode_from_code(m),
+                })),
+        )
     }
-
-    fn drain_discoveries(&self) -> Vec<DiscoveryEvent> {
-        self.inner
-            .drain_discoveries()
-            .into_iter()
-            .map(|e| DiscoveryEvent {
-                peer_id: PeerId::new(&e.peer_id),
-                hint: PresenceHint {
-                    group_id: e.hint.group_id,
-                    device_id: e.hint.device_id,
-                    capabilities: AnchorCapabilities {
-                        can_anchor: e.hint.capabilities.can_anchor,
-                        can_relay: e.hint.capabilities.can_relay,
-                        persistent: e.hint.capabilities.persistent,
-                    },
-                    endpoint: e.hint.endpoint.map(|ep| Endpoint::new(ep.host, ep.port)),
-                },
-                rssi: e.rssi,
-            })
-            .collect()
+    fn connect(&self, device: String, link_id: u64) -> Result<(), String> {
+        result(self.0.connect(device, link_id))
+    }
+    fn send_packet(&self, link_id: u64, packet: Vec<u8>) -> bool {
+        self.0.send_packet(link_id, packet)
+    }
+    fn close_link(&self, link_id: u64) {
+        self.0.close_link(link_id);
+    }
+    fn stop(&self) {
+        self.0.stop();
     }
 }
 
-// ── UniFFI 导出函数 ───────────────────────────────────────────
+/// The host's BLE stack as seen by Tacit, plus the callbacks the host calls.
+/// All `on_*` methods are non-blocking and may be called from any thread.
+#[derive(uniffi::Object)]
+pub struct BleHostBridge {
+    backend: HostBleBackend,
+}
 
-/// 注入平台 BLE 后端。
-///
-/// 由宿主 App（Android Activity / iOS AppDelegate）在启动时调用。
-/// 注入后，`BlePresence` 和 `BleTransport` 会自动使用此后端进行广播与扫描。
-///
-/// # 参数
-/// - `backend`: 实现 [`ForeignPresenceBackend`] trait 的平台原生对象
-///
-/// # 返回
-/// 成功返回空字符串，失败返回错误信息。
 #[uniffi::export]
-pub fn ffi_set_ble_backend(backend: Arc<dyn ForeignPresenceBackend>) -> String {
-    let adapter = ForeignBleAdapter::new(backend);
-    tacit_transport_ble::set_platform_backend(adapter);
-    String::new()
+impl BleHostBridge {
+    /// Wrap the host's implementation.
+    #[uniffi::constructor]
+    pub fn new(host: Arc<dyn ForeignBleHost>) -> Arc<Self> {
+        Arc::new(Self {
+            backend: HostBleBackend::new(Arc::new(ForeignBleAdapter(host))),
+        })
+    }
+
+    /// An advertisement was seen: every advertised 128-bit service UUID (as
+    /// strings) and the service data of the Tacit service UUID, if any.
+    pub fn on_discovered(
+        &self,
+        device: String,
+        service_uuids: Vec<String>,
+        service_data: Option<Vec<u8>>,
+        rssi: Option<i16>,
+    ) {
+        self.backend
+            .on_discovered(device, service_uuids, service_data, rssi);
+    }
+
+    /// A central subscribed to TX on our GATT server; returns its link id.
+    pub fn on_central_subscribed(&self, device: String, mtu: u32) -> u64 {
+        self.backend.on_central_subscribed(device, mtu)
+    }
+
+    /// A `connect` completed; `mtu` is the negotiated ATT MTU − 3.
+    pub fn on_link_opened(&self, link_id: u64, mtu: u32) {
+        self.backend.on_link_opened(link_id, mtu);
+    }
+
+    /// A `connect` failed.
+    pub fn on_connect_failed(&self, link_id: u64, reason: String) {
+        self.backend.on_connect_failed(link_id, reason);
+    }
+
+    /// A packet arrived on a link (RX write or TX notification).
+    pub fn on_packet(&self, link_id: u64, packet: Vec<u8>) {
+        self.backend.on_packet(link_id, packet);
+    }
+
+    /// The stack can take the next packet on this link.
+    pub fn on_ready(&self, link_id: u64) {
+        self.backend.on_ready(link_id);
+    }
+
+    /// A link disconnected.
+    pub fn on_link_closed(&self, link_id: u64) {
+        self.backend.on_link_closed(link_id);
+    }
+
+    /// The adapter was switched on/off, or Bluetooth permission changed.
+    pub fn on_adapter_changed(&self, powered: bool) {
+        self.backend.on_adapter_changed(powered);
+    }
 }
 
-/// 检查平台 BLE 后端是否已注册。
-#[uniffi::export]
-pub fn ffi_has_ble_backend() -> bool {
-    tacit_transport_ble::has_platform_backend()
+impl BleHostBridge {
+    pub(crate) fn backend(&self) -> Arc<dyn BleBackend> {
+        Arc::new(self.backend.clone())
+    }
 }
 
-/// 清除已注册的平台 BLE 后端（用于测试清理）。
-#[uniffi::export]
-pub fn ffi_clear_ble_backend() {
-    tacit_transport_ble::clear_platform_backend();
+/// The native backend compiled into this library, if any.
+pub(crate) fn native_backend() -> CoreResult<Arc<dyn BleBackend>> {
+    #[cfg(all(feature = "ble-bluez", target_os = "linux"))]
+    {
+        return Ok(Arc::new(tacit_transport_ble::BluezBackend::new()));
+    }
+    #[cfg(all(feature = "ble-corebluetooth", target_vendor = "apple"))]
+    {
+        return Ok(Arc::new(tacit_transport_ble::CoreBluetoothBackend::new()));
+    }
+    #[cfg(all(feature = "ble-winrt", target_os = "windows"))]
+    {
+        return Ok(Arc::new(tacit_transport_ble::WinRtBackend::new()));
+    }
+    #[allow(unreachable_code)]
+    Err(CoreError::Config(
+        "no native BLE backend in this build (features ble-bluez / ble-corebluetooth / ble-winrt)"
+            .into(),
+    ))
 }
 
 #[cfg(test)]
@@ -231,212 +283,85 @@ mod tests {
     use super::*;
     use parking_lot::Mutex;
 
-    /// 测试用 ForeignPresenceBackend 实现。
-    struct MockForeignBle {
-        broadcasting: Mutex<bool>,
-        scanning: Mutex<bool>,
-        payload: Mutex<Option<Vec<u8>>>,
-        discoveries: Mutex<Vec<FfiDiscoveryEvent>>,
+    #[derive(Default)]
+    struct Recorder {
+        calls: Mutex<Vec<String>>,
     }
 
-    impl MockForeignBle {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                broadcasting: Mutex::new(false),
-                scanning: Mutex::new(false),
-                payload: Mutex::new(None),
-                discoveries: Mutex::new(Vec::new()),
-            })
-        }
-    }
-
-    impl ForeignPresenceBackend for MockForeignBle {
-        fn start_broadcast(&self, payload: Vec<u8>) -> String {
-            *self.broadcasting.lock() = true;
-            *self.payload.lock() = Some(payload);
+    impl ForeignBleHost for Recorder {
+        fn start_gatt_server(&self) -> String {
+            self.calls.lock().push("gatt".into());
             String::new()
         }
-
-        fn stop_broadcast(&self) {
-            *self.broadcasting.lock() = false;
-            self.payload.lock().take();
-        }
-
-        fn start_scan(&self) -> String {
-            *self.scanning.lock() = true;
+        fn set_advertising(&self, adv: Option<FfiBleAdvertisement>) -> String {
+            self.calls
+                .lock()
+                .push(format!("adv {:?}", adv.map(|a| a.mode)));
             String::new()
         }
-
-        fn stop_scan(&self) {
-            *self.scanning.lock() = false;
+        fn set_scanning(&self, scan: Option<FfiBleScan>) -> String {
+            self.calls.lock().push(format!("scan {}", scan.is_some()));
+            "denied".into()
         }
-
-        fn drain_discoveries(&self) -> Vec<FfiDiscoveryEvent> {
-            self.discoveries.lock().drain(..).collect()
+        fn connect(&self, device: String, link_id: u64) -> String {
+            self.calls
+                .lock()
+                .push(format!("connect {device} {link_id}"));
+            String::new()
+        }
+        fn send_packet(&self, _link_id: u64, _packet: Vec<u8>) -> bool {
+            true
+        }
+        fn close_link(&self, link_id: u64) {
+            self.calls.lock().push(format!("close {link_id}"));
+        }
+        fn stop(&self) {
+            self.calls.lock().push("stop".into());
         }
     }
 
     #[test]
-    fn foreign_backend_adapts_to_presence_backend() {
-        let foreign = MockForeignBle::new();
-        let adapter = ForeignBleAdapter::new(foreign.clone());
-
-        // 测试广播
-        adapter.start_broadcast(vec![1, 2, 3]).unwrap();
-        assert!(*foreign.broadcasting.lock());
-        assert_eq!(foreign.payload.lock().clone(), Some(vec![1, 2, 3]));
-
-        // 测试停止广播
-        adapter.stop_broadcast();
-        assert!(!*foreign.broadcasting.lock());
-
-        // 测试扫描
-        adapter.start_scan().unwrap();
-        assert!(*foreign.scanning.lock());
-        adapter.stop_scan();
-        assert!(!*foreign.scanning.lock());
-    }
-
-    #[test]
-    fn foreign_backend_drain_discoveries_converts_types() {
-        let foreign = MockForeignBle::new();
-        let adapter = ForeignBleAdapter::new(foreign.clone());
-
-        // 注入一个 FFI 发现事件
-        foreign.discoveries.lock().push(FfiDiscoveryEvent {
-            peer_id: "peer-001".into(),
-            hint: FfiPresenceHint {
-                group_id: "group-1".into(),
-                device_id: "device-1".into(),
-                capabilities: FfiAnchorCapabilities {
-                    can_anchor: true,
-                    can_relay: false,
-                    persistent: false,
-                },
-                endpoint: Some(FfiEndpoint {
-                    host: "192.168.1.1".into(),
-                    port: 8080,
-                }),
-            },
-            rssi: -55,
-        });
-
-        let events = adapter.drain_discoveries();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].peer_id, PeerId::new("peer-001"));
-        assert_eq!(events[0].hint.group_id, "group-1");
-        assert_eq!(events[0].hint.device_id, "device-1");
-        assert!(events[0].hint.capabilities.can_anchor);
-        assert_eq!(events[0].rssi, -55);
+    fn adapter_maps_modes_and_errors() {
+        let rec = Arc::new(Recorder::default());
+        let a = ForeignBleAdapter(rec.clone());
+        assert!(a.start_gatt_server().is_ok());
+        assert!(a.set_advertising(Some(("s".into(), "t".into(), 2))).is_ok());
+        assert_eq!(a.set_scanning(Some(("s".into(), 0))), Err("denied".into()));
+        a.close_link(4);
+        let calls = rec.calls.lock().clone();
         assert_eq!(
-            events[0].hint.endpoint,
-            Some(Endpoint::new("192.168.1.1", 8080))
+            calls,
+            vec![
+                "gatt".to_string(),
+                "adv Some(LowLatency)".into(),
+                "scan true".into(),
+                "close 4".into()
+            ]
         );
-
-        // 再次拉取应为空
-        assert!(adapter.drain_discoveries().is_empty());
     }
 
     #[test]
-    fn ffi_set_and_clear_ble_backend() {
-        ffi_clear_ble_backend();
-        assert!(!ffi_has_ble_backend());
-
-        let foreign = MockForeignBle::new();
-        let err = ffi_set_ble_backend(foreign);
-        assert!(err.is_empty());
-        assert!(ffi_has_ble_backend());
-
-        ffi_clear_ble_backend();
-        assert!(!ffi_has_ble_backend());
-    }
-
-    #[test]
-    fn ffi_presence_hint_conversion_roundtrip() {
-        let original = PresenceHint {
-            group_id: "g1".into(),
-            device_id: "dev1".into(),
-            capabilities: AnchorCapabilities {
-                can_anchor: true,
-                can_relay: true,
-                persistent: false,
-            },
-            endpoint: Some(Endpoint::new("10.0.0.1", 9999)),
-        };
-
-        let ffi_hint = FfiPresenceHint::from(&original);
-        assert_eq!(ffi_hint.group_id, "g1");
-        assert_eq!(ffi_hint.device_id, "dev1");
-        assert!(ffi_hint.capabilities.can_anchor);
-        assert!(ffi_hint.capabilities.can_relay);
-        assert!(!ffi_hint.capabilities.persistent);
-        assert_eq!(ffi_hint.endpoint.as_ref().unwrap().host, "10.0.0.1");
-        assert_eq!(ffi_hint.endpoint.as_ref().unwrap().port, 9999);
-    }
-
-    #[test]
-    fn error_propagation_from_foreign_backend() {
-        struct ErrorBackend;
-        impl ForeignPresenceBackend for ErrorBackend {
-            fn start_broadcast(&self, _payload: Vec<u8>) -> String {
-                "BLE not available".into()
-            }
-            fn stop_broadcast(&self) {}
-            fn start_scan(&self) -> String {
-                "Scan permission denied".into()
-            }
-            fn stop_scan(&self) {}
-            fn drain_discoveries(&self) -> Vec<FfiDiscoveryEvent> {
-                Vec::new()
-            }
+    fn config_conversion() {
+        let c = FfiBleConfig {
+            native: false,
+            advertise_mode: FfiRadioMode::Balanced,
+            scan_mode: FfiRadioMode::LowLatency,
+            max_links: 3,
         }
-
-        let adapter = ForeignBleAdapter::new(Arc::new(ErrorBackend));
-        let result = adapter.start_broadcast(vec![]);
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("BLE not available"));
-
-        let result = adapter.start_scan();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Scan permission denied"));
+        .to_config();
+        assert_eq!(c.advertise_mode, RadioMode::Balanced);
+        assert_eq!(c.scan_mode, RadioMode::LowLatency);
+        assert_eq!(c.max_links, 3);
     }
 
-    /// 验证 ForeignBleAdapter 与 MockPresenceBackend 的行为一致性。
     #[test]
-    fn foreign_adapter_compatible_with_ble_presence() {
-        use tacit_transport_ble::BlePresence;
-
-        let foreign = MockForeignBle::new();
-        let adapter = ForeignBleAdapter::new(foreign.clone());
-        let presence = BlePresence::new(adapter);
-
-        let hint = PresenceHint {
-            group_id: "g1".into(),
-            device_id: "dev1".into(),
-            capabilities: AnchorCapabilities {
-                can_anchor: true,
-                can_relay: false,
-                persistent: false,
-            },
-            endpoint: None,
-        };
-
-        presence.broadcast(&hint).unwrap();
-        assert!(*foreign.broadcasting.lock());
-
-        presence.start_scan().unwrap();
-        assert!(*foreign.scanning.lock());
-
-        presence.stop_broadcast();
-        assert!(!*foreign.broadcasting.lock());
-
-        presence.stop_scan();
-        assert!(!*foreign.scanning.lock());
+    fn bridge_wraps_the_host() {
+        let bridge = BleHostBridge::new(Arc::new(Recorder::default()));
+        assert_eq!(bridge.backend().name(), "host");
+        // Callbacks before the network starts are ignored without panicking.
+        bridge.on_packet(1, vec![1, 2, 3]);
+        bridge.on_ready(1);
+        bridge.on_link_closed(1);
+        bridge.on_adapter_changed(true);
     }
 }
