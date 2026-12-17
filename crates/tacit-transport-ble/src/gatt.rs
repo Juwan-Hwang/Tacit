@@ -46,6 +46,9 @@ pub const TX_CHAR_UUID: [u8; 16] = uuid_bytes(0x736feb3d_45e1_42d2_beaa_07ba55e7
 /// Client Characteristic Configuration descriptor (Bluetooth SIG, 0x2902).
 pub const CCCD_UUID: [u8; 16] = uuid_bytes(0x00002902_0000_1000_8000_00805f9b34fb);
 
+/// Shortest tag prefix a scanner accepts.
+pub const MIN_TAG_PREFIX: usize = 8;
+
 /// Default rotation period of the advertised tag.
 pub const DEFAULT_TAG_EPOCH: Duration = Duration::from_secs(600);
 
@@ -131,15 +134,16 @@ impl<T: Clone> TagMatcher<T> {
         self.epoch
     }
 
-    /// Which trusted device advertised one of `candidates`, if any
-    /// (constant-time comparison per entry).
-    pub fn find(&self, candidates: &[[u8; 16]]) -> Option<T> {
+    /// Which trusted device advertised one of `candidates`, if any. A candidate
+    /// matches when it equals the first 8–16 bytes of a tag (advertisements that
+    /// cannot carry a full 128-bit value carry a prefix). Constant-time per entry.
+    pub fn find(&self, candidates: &[Vec<u8>]) -> Option<T> {
         for c in candidates {
-            if *c == SERVICE_UUID {
+            if c.len() < MIN_TAG_PREFIX || c.len() > 16 || c[..] == SERVICE_UUID[..] {
                 continue;
             }
             for (t, id) in &self.entries {
-                if bool::from(t.ct_eq(c)) {
+                if bool::from(t[..c.len()].ct_eq(c)) {
                     return Some(id.clone());
                 }
             }
@@ -175,13 +179,17 @@ mod tests {
         assert_ne!(tag(&k1, 5), tag(&k1, 6));
         assert_ne!(tag(&k1, 5), tag(&k2, 5));
         let m = TagMatcher::new(&[("a", k1)], 100);
-        assert_eq!(m.find(&[tag(&k1, 100)]), Some("a"));
-        assert_eq!(m.find(&[tag(&k1, 99)]), Some("a"), "previous epoch");
-        assert_eq!(m.find(&[tag(&k1, 101)]), Some("a"), "skewed clock");
-        assert_eq!(m.find(&[tag(&k1, 102)]), None);
-        assert_eq!(m.find(&[tag(&k2, 100)]), None);
-        assert_eq!(m.find(&[SERVICE_UUID]), None);
-        assert_eq!(m.find(&[SERVICE_UUID, tag(&k1, 100)]), Some("a"));
+        let v = |t: [u8; 16]| t.to_vec();
+        assert_eq!(m.find(&[v(tag(&k1, 100))]), Some("a"));
+        assert_eq!(m.find(&[v(tag(&k1, 99))]), Some("a"), "previous epoch");
+        assert_eq!(m.find(&[v(tag(&k1, 101))]), Some("a"), "skewed clock");
+        assert_eq!(m.find(&[v(tag(&k1, 102))]), None);
+        assert_eq!(m.find(&[v(tag(&k2, 100))]), None);
+        assert_eq!(m.find(&[v(SERVICE_UUID)]), None);
+        assert_eq!(m.find(&[v(SERVICE_UUID), v(tag(&k1, 100))]), Some("a"));
+        assert_eq!(m.find(&[tag(&k1, 100)[..10].to_vec()]), Some("a"), "prefix");
+        assert_eq!(m.find(&[tag(&k1, 100)[..7].to_vec()]), None, "too short");
+        assert_eq!(m.find(&[vec![0u8; 17]]), None);
     }
 
     #[test]

@@ -34,8 +34,7 @@ pub mod transport;
 pub mod bluez;
 
 pub use backend::{
-    Advertisement, BackendEvent, BleBackend, BleLink, DeviceHandle, LinkRole, RadioMode,
-    ScanParams,
+    Advertisement, BackendEvent, BleBackend, BleLink, DeviceHandle, LinkRole, RadioMode, ScanParams,
 };
 pub use host::{BleHost, HostBleBackend};
 pub use link::MAX_ATT_PAYLOAD;

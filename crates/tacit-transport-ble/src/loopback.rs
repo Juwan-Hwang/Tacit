@@ -20,8 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::backend::{
-    link_pair, Advertisement, BackendEvent, BleBackend, BleLink, DeviceHandle, LinkRole,
-    ScanParams,
+    link_pair, Advertisement, BackendEvent, BleBackend, BleLink, DeviceHandle, LinkRole, ScanParams,
 };
 
 /// Impairments of the simulated medium.
@@ -93,7 +92,11 @@ impl LoopbackMedium {
 
     /// A backend for the device called `name` (its [`DeviceHandle`] on the air).
     pub fn backend(&self, name: &str) -> LoopbackBackend {
-        self.state.lock().devices.entry(name.to_string()).or_default();
+        self.state
+            .lock()
+            .devices
+            .entry(name.to_string())
+            .or_default();
         LoopbackBackend {
             medium: self.clone(),
             name: name.to_string(),
@@ -218,7 +221,9 @@ async fn advert_ticker(medium: LoopbackMedium, name: String) {
         }
         let deliveries: Vec<(mpsc::Sender<BackendEvent>, BackendEvent)> = {
             let st = medium.state.lock();
-            let Some(me) = st.devices.get(&name) else { break };
+            let Some(me) = st.devices.get(&name) else {
+                break;
+            };
             let (Some(scan), Some(events), true) = (&me.scanning, &me.events, me.powered) else {
                 continue;
             };
@@ -234,7 +239,7 @@ async fn advert_ticker(medium: LoopbackMedium, name: String) {
                             events.clone(),
                             BackendEvent::Discovered {
                                 device: DeviceHandle(other.clone()),
-                                candidates: vec![adv.service, adv.tag],
+                                candidates: vec![adv.service.to_vec(), adv.tag.to_vec()],
                                 rssi: Some(-60),
                             },
                         )
@@ -270,7 +275,11 @@ async fn pump(
             break;
         }
         if pkt.len() > c.mtu {
-            debug!(len = pkt.len(), mtu = c.mtu, "loopback: oversized packet dropped");
+            debug!(
+                len = pkt.len(),
+                mtu = c.mtu,
+                "loopback: oversized packet dropped"
+            );
             continue;
         }
         let (lost, delay) = {
@@ -350,7 +359,9 @@ impl BleBackend for LoopbackBackend {
             && rand::thread_rng().gen_bool(cond.connect_failure.min(1.0));
         if failed {
             tokio::time::sleep(cond.latency * 4).await;
-            return Err(CoreError::Transport(format!("connection to {device} failed")));
+            return Err(CoreError::Transport(format!(
+                "connection to {device} failed"
+            )));
         }
         let Some(peer_events) = peer_events else {
             return Err(CoreError::Transport(format!("{device} is not running")));
@@ -389,9 +400,18 @@ impl BleBackend for LoopbackBackend {
             close.clone(),
             counter.clone(),
         ));
-        tokio::spawn(pump(self.medium.clone(), p_out, c_in, close.clone(), counter));
+        tokio::spawn(pump(
+            self.medium.clone(),
+            p_out,
+            c_in,
+            close.clone(),
+            counter,
+        ));
         tokio::time::sleep(cond.latency).await;
-        if peer_events.try_send(BackendEvent::Accepted(periph)).is_err() {
+        if peer_events
+            .try_send(BackendEvent::Accepted(periph))
+            .is_err()
+        {
             close.cancel();
             return Err(CoreError::Transport(format!("{device} is busy")));
         }
@@ -420,8 +440,8 @@ impl BleBackend for LoopbackBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gatt::SERVICE_UUID;
     use crate::backend::RadioMode;
+    use crate::gatt::SERVICE_UUID;
 
     #[tokio::test]
     async fn discovery_connect_and_packets() {
@@ -449,11 +469,14 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let BackendEvent::Discovered { device, candidates, .. } = ev else {
+        let BackendEvent::Discovered {
+            device, candidates, ..
+        } = ev
+        else {
             panic!("expected discovery")
         };
         assert_eq!(device, b.handle());
-        assert!(candidates.contains(&[9; 16]));
+        assert!(candidates.contains(&vec![9; 16]));
         let mut link = a.connect(&device, Duration::from_secs(1)).await.unwrap();
         let BackendEvent::Accepted(mut pl) = rb.recv().await.unwrap() else {
             panic!("expected accept")
@@ -489,9 +512,15 @@ mod tests {
         .await
         .unwrap();
         m.set_blocked("a", "b", true);
-        assert!(a.connect(&b.handle(), Duration::from_millis(10)).await.is_err());
+        assert!(a
+            .connect(&b.handle(), Duration::from_millis(10))
+            .await
+            .is_err());
         m.set_blocked("a", "b", false);
-        assert!(a.connect(&b.handle(), Duration::from_millis(10)).await.is_ok());
+        assert!(a
+            .connect(&b.handle(), Duration::from_millis(10))
+            .await
+            .is_ok());
         m.shutdown();
     }
 }

@@ -51,8 +51,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::backend::{
-    Advertisement, BackendEvent, BleBackend, BleLink, DeviceHandle, LinkRole, RadioMode,
-    ScanParams,
+    Advertisement, BackendEvent, BleBackend, BleLink, DeviceHandle, LinkRole, RadioMode, ScanParams,
 };
 use crate::gatt::{epoch_at, tag, TagMatcher, DEFAULT_TAG_EPOCH, SERVICE_UUID};
 use crate::link::{run_link, LinkCtl, LinkHandle, LinkParams, PeerQueue, CHUNK, PAD_BUCKETS};
@@ -284,7 +283,11 @@ impl Shared {
     /// An authenticated link wants to become the link to `peer`. Returns the
     /// peer's outbound queue, or `None` if an existing link is preferred (the
     /// new one is then closed by its driver).
-    pub(crate) async fn register(&self, peer: &PeerId, handle: LinkHandle) -> Option<Arc<PeerQueue>> {
+    pub(crate) async fn register(
+        &self,
+        peer: &PeerId,
+        handle: LinkHandle,
+    ) -> Option<Arc<PeerQueue>> {
         self.unauthenticated_done(handle.role);
         if !self.authorizer.is_trusted_peer(peer) {
             return None;
@@ -423,7 +426,12 @@ impl Shared {
         )
     }
 
-    fn spawn_link(self: &Arc<Self>, link: BleLink, expected: Option<PeerId>, guard: Option<DialGuard>) {
+    fn spawn_link(
+        self: &Arc<Self>,
+        link: BleLink,
+        expected: Option<PeerId>,
+        guard: Option<DialGuard>,
+    ) {
         let session = match self.session(link.role, expected) {
             Ok(s) => s,
             Err(e) => {
@@ -628,8 +636,7 @@ impl SyncTransport for BleTransport {
         _priority: Priority,
         _path: PathPreference,
     ) -> CoreResult<()> {
-        let bytes =
-            encode_data_frame(&frame).map_err(|e| CoreError::Transport(e.to_string()))?;
+        let bytes = encode_data_frame(&frame).map_err(|e| CoreError::Transport(e.to_string()))?;
         self.send_frame(peer_id, bytes).await
     }
 
@@ -786,7 +793,7 @@ impl Control {
         }
     }
 
-    fn on_discovered(&mut self, device: DeviceHandle, candidates: &[[u8; 16]], now: Instant) {
+    fn on_discovered(&mut self, device: DeviceHandle, candidates: &[Vec<u8>], now: Instant) {
         let Some(peer) = self.matcher.find(candidates) else {
             self.shared.stats.ignored_adverts.inc();
             return;

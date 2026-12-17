@@ -40,8 +40,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::backend::{
-    link_pair, Advertisement, BackendEvent, BleBackend, BleLink, DeviceHandle, LinkRole,
-    RadioMode, ScanParams,
+    link_pair, Advertisement, BackendEvent, BleBackend, BleLink, DeviceHandle, LinkRole, RadioMode,
+    ScanParams,
 };
 use crate::gatt::{parse_uuid, uuid_string, SERVICE_UUID};
 
@@ -122,17 +122,17 @@ impl HostBleBackend {
         service_data: Option<Vec<u8>>,
         rssi: Option<i16>,
     ) {
-        let mut candidates: Vec<[u8; 16]> = service_uuids
-            .iter()
-            .filter_map(|s| parse_uuid(s))
-            .collect();
-        if !candidates.contains(&SERVICE_UUID) {
+        let uuids: Vec<[u8; 16]> = service_uuids.iter().filter_map(|s| parse_uuid(s)).collect();
+        if !uuids.contains(&SERVICE_UUID) && service_data.is_none() {
             return;
         }
+        let mut candidates: Vec<Vec<u8>> = uuids
+            .into_iter()
+            .filter(|u| *u != SERVICE_UUID)
+            .map(|u| u.to_vec())
+            .collect();
         if let Some(d) = service_data {
-            if let Some(t) = d.get(..16).and_then(|b| <[u8; 16]>::try_from(b).ok()) {
-                candidates.push(t);
-            }
+            candidates.push(d.into_iter().take(16).collect());
         }
         candidates.truncate(8);
         self.emit(BackendEvent::Discovered {
@@ -216,7 +216,12 @@ impl HostBleBackend {
 
     /// A packet arrived on a link (RX write or TX notification).
     pub fn on_packet(&self, link_id: u64, packet: Vec<u8>) {
-        let tx = self.state.lock().links.get(&link_id).map(|l| l.inbound.clone());
+        let tx = self
+            .state
+            .lock()
+            .links
+            .get(&link_id)
+            .map(|l| l.inbound.clone());
         if let Some(tx) = tx {
             // A full channel drops the packet; the link protocol retransmits.
             let _ = tx.try_send(packet);
@@ -259,7 +264,13 @@ impl BleBackend for HostBleBackend {
     }
 
     async fn set_advertising(&self, adv: Option<Advertisement>) -> CoreResult<()> {
-        let arg = adv.map(|a| (uuid_string(&a.service), uuid_string(&a.tag), mode_code(a.mode)));
+        let arg = adv.map(|a| {
+            (
+                uuid_string(&a.service),
+                uuid_string(&a.tag),
+                mode_code(a.mode),
+            )
+        });
         self.host
             .set_advertising(arg)
             .map_err(|e| CoreError::Transport(format!("host advertising: {e}")))
@@ -283,12 +294,16 @@ impl BleBackend for HostBleBackend {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(mtu))) => Ok(self.open_link(id, LinkRole::Central, device.clone(), mtu)),
             Ok(Ok(Err(e))) => Err(CoreError::Transport(format!("connect to {device}: {e}"))),
-            Ok(Err(_)) => Err(CoreError::Transport("host dropped the connect request".into())),
+            Ok(Err(_)) => Err(CoreError::Transport(
+                "host dropped the connect request".into(),
+            )),
             Err(_) => {
                 self.state.lock().pending.remove(&id);
                 self.host.close_link(id);
                 warn!(%device, "BLE connect timed out");
-                Err(CoreError::Transport(format!("connect to {device} timed out")))
+                Err(CoreError::Transport(format!(
+                    "connect to {device} timed out"
+                )))
             }
         }
     }

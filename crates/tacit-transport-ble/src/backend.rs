@@ -80,9 +80,10 @@ pub enum BackendEvent {
     Discovered {
         /// Handle to pass to [`BleBackend::connect`].
         device: DeviceHandle,
-        /// 16-byte values that may be the tag: every advertised 128-bit service
-        /// UUID and the service data of the Tacit service, in RFC 4122 order.
-        candidates: Vec<[u8; 16]>,
+        /// Values that may carry the tag: every advertised 128-bit service UUID
+        /// (RFC 4122 byte order) and the service data of the Tacit service. A
+        /// candidate matches a tag when it is a prefix of it of ≥ 8 bytes.
+        candidates: Vec<Vec<u8>>,
         /// Received signal strength, if known.
         rssi: Option<i16>,
     },

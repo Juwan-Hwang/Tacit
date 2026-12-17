@@ -16,9 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tacit_core::PeerId;
-use tacit_link::{
-    encode_frame, ArqConfig, Deframer, MessageKind, ReliableStream, SecureSession,
-};
+use tacit_link::{encode_frame, ArqConfig, Deframer, MessageKind, ReliableStream, SecureSession};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -204,7 +202,9 @@ pub(crate) async fn run_link(
                     None => break,
                 }
             }
-            let Some((frame, off)) = current.as_mut() else { break };
+            let Some((frame, off)) = current.as_mut() else {
+                break;
+            };
             let end = (*off + CHUNK).min(frame.len());
             let more = end < frame.len();
             let mut body = Vec::with_capacity(1 + end - *off);
@@ -261,8 +261,11 @@ pub(crate) async fn run_link(
             deadline = deadline.min(started + params.auth_timeout);
         }
         let deadline = deadline.max(now);
-        let can_pull = current.is_none() && stash.is_empty() && closing.is_none()
-            && session.is_established() && arq.backlog() < LOW_WATER;
+        let can_pull = current.is_none()
+            && stash.is_empty()
+            && closing.is_none()
+            && session.is_established()
+            && arq.backlog() < LOW_WATER;
 
         tokio::select! {
             biased;
@@ -442,7 +445,10 @@ pub(crate) async fn run_link(
     };
 
     // Best effort: push out whatever the ARQ still has (CLOSE packet included).
-    while let Some(p) = pending_pkt.take().or_else(|| arq.poll_transmit(Instant::now())) {
+    while let Some(p) = pending_pkt
+        .take()
+        .or_else(|| arq.poll_transmit(Instant::now()))
+    {
         if tx.try_send(p).is_err() {
             break;
         }
@@ -450,13 +456,18 @@ pub(crate) async fn run_link(
     close.cancel();
     let stats = arq.stats();
     shared.stats.retransmits.add(stats.retransmitted);
-    shared.stats.packets_out.add(stats.data_sent + stats.acks_sent);
+    shared
+        .stats
+        .packets_out
+        .add(stats.data_sent + stats.acks_sent);
     shared.stats.packets_in.add(stats.received);
     match &end {
         End::Closed | End::PeerClosed | End::Replaced => {
             debug!(link = link_id, peer = ?registered, reason = %end, "BLE link closed")
         }
-        _ => info!(link = link_id, peer = ?registered, reason = %end, srtt = ?arq.srtt(), "BLE link ended"),
+        _ => {
+            info!(link = link_id, peer = ?registered, reason = %end, srtt = ?arq.srtt(), "BLE link ended")
+        }
     }
     if matches!(end, End::Unauthorized | End::AuthTimeout) {
         shared.stats.auth_failures.inc();
