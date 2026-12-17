@@ -76,7 +76,7 @@ class TacitBleHost(private val context: Context) : ForeignBleHost {
 
     /** One GATT connection in either role. */
     private class Link(
-        val id: Long,
+        val id: ULong,
         val device: BluetoothDevice,
         val gatt: BluetoothGatt?, // null: we are the peripheral
     ) {
@@ -85,8 +85,8 @@ class TacitBleHost(private val context: Context) : ForeignBleHost {
         val busy = AtomicBoolean(false)
     }
 
-    private val links = ConcurrentHashMap<Long, Link>()
-    private val peripheralLinks = ConcurrentHashMap<String, Long>() // device address -> link id
+    private val links = ConcurrentHashMap<ULong, Link>()
+    private val peripheralLinks = ConcurrentHashMap<String, ULong>() // device address -> link id
     private val serverMtu = ConcurrentHashMap<String, Int>()
 
     fun attach(bridge: BleHostBridge) {
@@ -176,7 +176,7 @@ class TacitBleHost(private val context: Context) : ForeignBleHost {
             val b = bridge ?: return
             if (enable && !peripheralLinks.containsKey(device.address)) {
                 val mtu = serverMtu[device.address] ?: 23
-                val id = b.onCentralSubscribed(device.address, mtu - ATT_OVERHEAD)
+                val id = b.onCentralSubscribed(device.address, (mtu - ATT_OVERHEAD).toUInt())
                 val link = Link(id, device, null).also { it.mtu = mtu }
                 links[id] = link
                 peripheralLinks[device.address] = id
@@ -279,7 +279,7 @@ class TacitBleHost(private val context: Context) : ForeignBleHost {
         }
     }
 
-    override fun connect(device: String, linkId: Long): String = guarded("connect") {
+    override fun connect(device: String, linkId: ULong): String = guarded("connect") {
         val a = adapter ?: error("no Bluetooth")
         val remote = a.getRemoteDevice(device)
         val gatt = remote.connectGatt(context, false, CentralCallback(linkId), BluetoothDevice.TRANSPORT_LE)
@@ -287,7 +287,7 @@ class TacitBleHost(private val context: Context) : ForeignBleHost {
         links[linkId] = Link(linkId, remote, gatt)
     }
 
-    private inner class CentralCallback(private val id: Long) : BluetoothGattCallback() {
+    private inner class CentralCallback(private val id: ULong) : BluetoothGattCallback() {
         private fun fail(gatt: BluetoothGatt, why: String) {
             links.remove(id)
             runCatching { gatt.close() }
@@ -333,7 +333,7 @@ class TacitBleHost(private val context: Context) : ForeignBleHost {
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) return fail(gatt, "subscribe failed: $status")
             val mtu = links[id]?.mtu ?: 23
-            bridge?.onLinkOpened(id, mtu - ATT_OVERHEAD)
+            bridge?.onLinkOpened(id, (mtu - ATT_OVERHEAD).toUInt())
         }
 
         @Deprecated("Android < 13 callback")
@@ -357,7 +357,7 @@ class TacitBleHost(private val context: Context) : ForeignBleHost {
 
     // ── Both roles ──────────────────────────────────────────────────────
 
-    override fun sendPacket(linkId: Long, packet: ByteArray): Boolean {
+    override fun sendPacket(linkId: ULong, packet: ByteArray): Boolean {
         val link = links[linkId] ?: return false
         if (!link.busy.compareAndSet(false, true)) return false
         val sent = try {
@@ -394,7 +394,7 @@ class TacitBleHost(private val context: Context) : ForeignBleHost {
         return sent
     }
 
-    override fun closeLink(linkId: Long) {
+    override fun closeLink(linkId: ULong) {
         val link = links.remove(linkId) ?: return
         try {
             val gatt = link.gatt

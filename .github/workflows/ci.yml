@@ -275,7 +275,7 @@ jobs:
       - name: Generate the Kotlin bindings
         run: |
           cargo build -p tacit-ffi --features sms --locked
-          cargo run -p tacit-bindgen --locked -- generate --library target/debug/libtacit_ffi.so --language kotlin --out-dir build/kotlin
+          cargo run -p tacit-bindgen --locked -- generate --library target/debug/libtacit_ffi.so --language kotlin --config crates/tacit-ffi/uniffi.toml --out-dir build/kotlin
       - name: Compile the reference hosts against android.jar
         run: |
           set -euo pipefail

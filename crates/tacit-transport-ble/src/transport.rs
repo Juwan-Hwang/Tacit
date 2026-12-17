@@ -324,7 +324,7 @@ impl Shared {
         };
         if let Some(old) = replaced {
             debug!(peer = %peer, old_link = old.link_id, "replacing duplicate BLE link");
-            let _ = old.ctl.try_send(LinkCtl::Close);
+            let _ = old.ctl.try_send(LinkCtl::Handover);
         }
         if !accept {
             return Registration::Duplicate;

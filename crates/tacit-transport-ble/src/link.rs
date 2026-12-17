@@ -59,6 +59,44 @@ pub(crate) enum LinkCtl {
     Rekey,
     /// Close gracefully.
     Close,
+    /// Another link to the same peer replaces this one: deliver what is in
+    /// flight, then close.
+    Handover,
+}
+
+/// Longest a link being replaced keeps flushing while the peer still answers.
+const MAX_HANDOVER: Duration = Duration::from_secs(60);
+
+/// A link that is closing.
+#[derive(Debug, Clone, Copy)]
+struct Closing {
+    started: Instant,
+    grace: Duration,
+    /// Replaced by another link: keep going while the peer makes progress.
+    handover: bool,
+}
+
+impl Closing {
+    fn new(grace: Duration, handover: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            grace,
+            handover,
+        }
+    }
+
+    /// When the link gives up on a graceful close. A hand-over lasts while the
+    /// peer keeps answering (a large frame on a small MTU takes a while), up to
+    /// [`MAX_HANDOVER`]; any other close lasts `grace`.
+    fn deadline(&self, last_rx: Instant) -> Instant {
+        let base = self.started + self.grace;
+        if self.handover {
+            base.max(last_rx + self.grace)
+                .min(self.started + MAX_HANDOVER)
+        } else {
+            base
+        }
+    }
 }
 
 /// What the transport keeps about an authenticated link.
@@ -190,7 +228,7 @@ pub(crate) async fn run_link(
     let mut last_rx = started;
     let mut last_ping: Option<Instant> = None;
     let mut registered: Option<PeerId> = None;
-    let mut closing: Option<Instant> = None;
+    let mut closing: Option<Closing> = None;
     // Our Close message is sealed (after the frame in progress) / the peer's arrived.
     let mut close_sealed = false;
     let mut peer_closed = false;
@@ -252,7 +290,8 @@ pub(crate) async fn run_link(
             let n = arq.write(stash.make_contiguous());
             stash.drain(..n);
         }
-        if let Some(deadline) = closing {
+        if let Some(c) = closing {
+            let deadline = c.deadline(last_rx);
             let established = session.is_established();
             if established && current.is_none() && !close_sealed {
                 if let Ok(m) = session.seal_kind(MessageKind::Close, &[]) {
@@ -286,9 +325,13 @@ pub(crate) async fn run_link(
 
         // Timers.
         let mut deadline = now + Duration::from_secs(3600);
-        for d in [arq.poll_timeout(), session.next_deadline(), closing]
-            .into_iter()
-            .flatten()
+        for d in [
+            arq.poll_timeout(),
+            session.next_deadline(),
+            closing.map(|c| c.deadline(last_rx)),
+        ]
+        .into_iter()
+        .flatten()
         {
             deadline = deadline.min(d);
         }
@@ -308,8 +351,9 @@ pub(crate) async fn run_link(
         tokio::select! {
             biased;
             _ = close.cancelled() => break End::BackendGone,
-            _ = shared.cancel.cancelled(), if closing.is_none() => {
-                begin_close(&mut closing, &params);
+            _ = shared.cancel.cancelled(), if closing.is_none_or(|c| c.handover) => {
+                // Shutting down: no hand-over, just the close grace.
+                begin_close(&mut closing, &params, false);
                 continue;
             }
             permit = tx.reserve(), if pending_pkt.is_some() => {
@@ -385,7 +429,7 @@ pub(crate) async fn run_link(
                                     replaced = true;
                                     registered = Some(peer);
                                     if closing.is_none() {
-                                        begin_close(&mut closing, &params);
+                                        begin_close(&mut closing, &params, true);
                                     }
                                 }
                                 Registration::Untrusted => {
@@ -410,7 +454,7 @@ pub(crate) async fn run_link(
                         // Answer with our own Close after what we still send.
                         peer_closed = true;
                         if closing.is_none() {
-                            begin_close(&mut closing, &params);
+                            begin_close(&mut closing, &params, true);
                         }
                     }
                     for body in out.delivered {
@@ -454,9 +498,14 @@ pub(crate) async fn run_link(
                             }
                         }
                     }
-                    Some(LinkCtl::Close) | None => {
+                    Some(LinkCtl::Handover) => {
                         if closing.is_none() {
-                            begin_close(&mut closing, &params);
+                            begin_close(&mut closing, &params, true);
+                        }
+                    }
+                    Some(LinkCtl::Close) | None => {
+                        if closing.is_none_or(|c| c.handover) {
+                            begin_close(&mut closing, &params, false);
                         }
                     }
                 }
@@ -539,9 +588,9 @@ pub(crate) async fn run_link(
 }
 
 /// Start closing: the Close message follows the frame in progress, and the link
-/// gives up after `close_grace`.
-fn begin_close(closing: &mut Option<Instant>, params: &LinkParams) {
-    *closing = Some(Instant::now() + params.close_grace);
+/// gives up after `close_grace` (see [`Closing::deadline`] for a hand-over).
+fn begin_close(closing: &mut Option<Closing>, params: &LinkParams, handover: bool) {
+    *closing = Some(Closing::new(params.close_grace, handover));
 }
 
 fn push_messages(stash: &mut VecDeque<u8>, msgs: Vec<Vec<u8>>) {

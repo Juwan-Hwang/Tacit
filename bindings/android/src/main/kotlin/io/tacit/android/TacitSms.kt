@@ -71,7 +71,7 @@ class TacitSmsHost(private val context: Context) : ForeignSmsHost {
         return try {
             when (payload) {
                 is FfiSmsPayload.Data ->
-                    sms.sendDataMessage(to, null, payload.port, payload.bytes, sent, null)
+                    sms.sendDataMessage(to, null, payload.port.toShort(), payload.bytes, sent, null)
                 is FfiSmsPayload.Text -> {
                     // Tacit never produces more than one GSM-7 SMS worth of text.
                     sms.sendTextMessage(to, null, payload.text, sent, null)
@@ -105,7 +105,7 @@ class TacitSmsReceiver : BroadcastReceiver() {
             val from = m.originatingAddress ?: continue
             val payload = if (isData) {
                 val port = intent.data?.port ?: TacitSms.DATA_PORT
-                FfiSmsPayload.Data(port.toShort(), m.userData ?: continue)
+                FfiSmsPayload.Data(port.toUShort(), m.userData ?: continue)
             } else {
                 val body = m.messageBody ?: continue
                 if (!body.trimStart().startsWith(TacitSms.TEXT_PREFIX)) continue
