@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::backend::{BleLink, LinkRole};
-use crate::transport::{DialGuard, Shared};
+use crate::transport::{DialGuard, Registration, Shared};
 
 /// Largest ATT payload a link may use (ATT MTU 517 − 3).
 pub const MAX_ATT_PAYLOAD: usize = 514;
@@ -71,27 +71,50 @@ pub(crate) struct LinkHandle {
 
 /// Outbound frames of one peer. Owned by the transport, so frames queued while
 /// a duplicate link is replaced are sent on the surviving link.
+///
+/// A link that pulls from the queue keeps the receiver locked until it exits.
+/// A link being replaced therefore finishes the frame it is sending, flushes it
+/// and completes the close handshake before the surviving link sends anything:
+/// no frame is cut off by the hand-over and frames arrive in queue order.
 #[derive(Debug)]
 pub(crate) struct PeerQueue {
     pub tx: mpsc::Sender<Vec<u8>>,
-    pub rx: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+    pub rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>>,
 }
+
+/// A link's exclusive hold on its peer's outbound queue.
+type Sender = tokio::sync::OwnedMutexGuard<mpsc::Receiver<Vec<u8>>>;
 
 impl PeerQueue {
     pub(crate) fn new(cap: usize) -> Self {
         let (tx, rx) = mpsc::channel(cap.max(1));
         Self {
             tx,
-            rx: tokio::sync::Mutex::new(rx),
+            rx: Arc::new(tokio::sync::Mutex::new(rx)),
         }
     }
 }
 
-async fn pull(q: Option<&Arc<PeerQueue>>) -> Option<Vec<u8>> {
-    match q {
-        Some(q) => q.rx.lock().await.recv().await,
-        None => std::future::pending().await,
+/// Wait for the next outbound frame, taking the queue first if needed.
+async fn pull(q: Option<&Arc<PeerQueue>>, sender: &mut Option<Sender>) -> Option<Vec<u8>> {
+    let Some(q) = q else {
+        return std::future::pending().await;
+    };
+    if sender.is_none() {
+        *sender = Some(q.rx.clone().lock_owned().await);
     }
+    match sender.as_mut() {
+        Some(r) => r.recv().await,
+        None => None,
+    }
+}
+
+/// The next outbound frame if one is ready and the queue is free.
+fn try_pull(q: Option<&Arc<PeerQueue>>, sender: &mut Option<Sender>) -> Option<Vec<u8>> {
+    if sender.is_none() {
+        *sender = q.and_then(|q| q.rx.clone().try_lock_owned().ok());
+    }
+    sender.as_mut().and_then(|r| r.try_recv().ok())
 }
 
 /// Why a link ended (for logs and stats).
@@ -168,6 +191,11 @@ pub(crate) async fn run_link(
     let mut last_ping: Option<Instant> = None;
     let mut registered: Option<PeerId> = None;
     let mut closing: Option<Instant> = None;
+    // Our Close message is sealed (after the frame in progress) / the peer's arrived.
+    let mut close_sealed = false;
+    let mut peer_closed = false;
+    let mut sender: Option<Sender> = None;
+    let mut replaced = false;
     let mut ever_authenticated = false;
 
     if role == LinkRole::Central {
@@ -189,15 +217,13 @@ pub(crate) async fn run_link(
             let n = arq.write(stash.make_contiguous());
             stash.drain(..n);
         }
-        while stash.is_empty() && closing.is_none() && session.is_established() {
-            if current.is_none() && arq.backlog() >= LOW_WATER {
+        // A closing link finishes the frame in progress but takes no new one.
+        while stash.is_empty() && session.is_established() {
+            if current.is_none() && (closing.is_some() || arq.backlog() >= LOW_WATER) {
                 break;
             }
             if current.is_none() {
-                let next = queue
-                    .as_ref()
-                    .and_then(|q| q.rx.try_lock().ok().and_then(|mut r| r.try_recv().ok()));
-                match next {
+                match try_pull(queue.as_ref(), &mut sender) {
                     Some(f) => current = Some((f, 0)),
                     None => break,
                 }
@@ -227,7 +253,19 @@ pub(crate) async fn run_link(
             stash.drain(..n);
         }
         if let Some(deadline) = closing {
-            if stash.is_empty() && arq.is_flushed() {
+            let established = session.is_established();
+            if established && current.is_none() && !close_sealed {
+                if let Ok(m) = session.seal_kind(MessageKind::Close, &[]) {
+                    push_messages(&mut stash, vec![m]);
+                    let n = arq.write(stash.make_contiguous());
+                    stash.drain(..n);
+                }
+                close_sealed = true;
+            }
+            // Close the stream once both sides said Close and ours is
+            // acknowledged: everything either side sent before has arrived.
+            let done = !established || (close_sealed && peer_closed);
+            if done && stash.is_empty() && arq.is_flushed() {
                 arq.close();
             } else if now >= deadline {
                 break End::Closed;
@@ -271,7 +309,7 @@ pub(crate) async fn run_link(
             biased;
             _ = close.cancelled() => break End::BackendGone,
             _ = shared.cancel.cancelled(), if closing.is_none() => {
-                begin_close(&mut session, &mut stash, &mut closing, &params);
+                begin_close(&mut closing, &params);
                 continue;
             }
             permit = tx.reserve(), if pending_pkt.is_some() => {
@@ -333,15 +371,27 @@ pub(crate) async fn run_link(
                                 role,
                                 ctl: ctl_tx.clone(),
                             };
-                            let registered_q = shared.register(&peer, handle).await;
+                            let registration = shared.register(&peer, handle).await;
                             dial_guard.take();
-                            if let Some(q) = registered_q {
-                                queue = Some(q);
-                                info!(link = link_id, peer = %peer, ?role, mtu, "BLE link authenticated");
-                                registered = Some(peer);
-                            } else {
-                                stop = Some(End::Replaced);
-                                break;
+                            match registration {
+                                Registration::Active(q) => {
+                                    queue = Some(q);
+                                    info!(link = link_id, peer = %peer, ?role, mtu, "BLE link authenticated");
+                                    registered = Some(peer);
+                                }
+                                Registration::Duplicate => {
+                                    // The peer may already send on this link;
+                                    // take that, then close it gracefully.
+                                    replaced = true;
+                                    registered = Some(peer);
+                                    if closing.is_none() {
+                                        begin_close(&mut closing, &params);
+                                    }
+                                }
+                                Registration::Untrusted => {
+                                    stop = Some(End::Unauthorized);
+                                    break;
+                                }
                             }
                         } else {
                             debug!(link = link_id, "BLE link rekeyed");
@@ -352,9 +402,16 @@ pub(crate) async fn run_link(
                             push_messages(&mut stash, m);
                         }
                     }
-                    if out.lost || out.closed {
+                    if out.lost {
                         stop = Some(End::PeerClosed);
                         break;
+                    }
+                    if out.closed {
+                        // Answer with our own Close after what we still send.
+                        peer_closed = true;
+                        if closing.is_none() {
+                            begin_close(&mut closing, &params);
+                        }
                     }
                     for body in out.delivered {
                         let Some((&more, chunk)) = body.split_first() else {
@@ -399,12 +456,12 @@ pub(crate) async fn run_link(
                     }
                     Some(LinkCtl::Close) | None => {
                         if closing.is_none() {
-                            begin_close(&mut session, &mut stash, &mut closing, &params);
+                            begin_close(&mut closing, &params);
                         }
                     }
                 }
             }
-            frame = pull(queue.as_ref()), if can_pull && queue.is_some() => {
+            frame = pull(queue.as_ref(), &mut sender), if can_pull && queue.is_some() => {
                 if let Some(f) = frame {
                     current = Some((f, 0));
                 }
@@ -444,6 +501,10 @@ pub(crate) async fn run_link(
         }
     };
 
+    let end = match end {
+        End::Closed | End::PeerClosed if replaced => End::Replaced,
+        other => other,
+    };
     // Best effort: push out whatever the ARQ still has (CLOSE packet included).
     while let Some(p) = pending_pkt
         .take()
@@ -477,17 +538,9 @@ pub(crate) async fn run_link(
         .await;
 }
 
-fn begin_close(
-    session: &mut SecureSession,
-    stash: &mut VecDeque<u8>,
-    closing: &mut Option<Instant>,
-    params: &LinkParams,
-) {
-    if session.is_established() {
-        if let Ok(m) = session.seal_kind(MessageKind::Close, &[]) {
-            push_messages(stash, vec![m]);
-        }
-    }
+/// Start closing: the Close message follows the frame in progress, and the link
+/// gives up after `close_grace`.
+fn begin_close(closing: &mut Option<Instant>, params: &LinkParams) {
     *closing = Some(Instant::now() + params.close_grace);
 }
 

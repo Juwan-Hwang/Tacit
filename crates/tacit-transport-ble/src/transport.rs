@@ -248,6 +248,17 @@ fn saturating_dec(a: &AtomicUsize) {
     }
 }
 
+/// Outcome of [`Shared::register`].
+pub(crate) enum Registration {
+    /// The link is the peer's link and sends the peer's queued frames.
+    Active(Arc<PeerQueue>),
+    /// Another link to the same peer is preferred: this one delivers what the
+    /// peer already sent on it, then closes gracefully.
+    Duplicate,
+    /// The peer is no longer trusted.
+    Untrusted,
+}
+
 /// State shared by the transport handle, the discovery loop and link drivers.
 pub(crate) struct Shared {
     pub cfg: BleConfig,
@@ -281,16 +292,11 @@ pub(crate) struct RadioState {
 
 impl Shared {
     /// An authenticated link wants to become the link to `peer`. Returns the
-    /// peer's outbound queue, or `None` if an existing link is preferred (the
-    /// new one is then closed by its driver).
-    pub(crate) async fn register(
-        &self,
-        peer: &PeerId,
-        handle: LinkHandle,
-    ) -> Option<Arc<PeerQueue>> {
+    /// peer's outbound queue, or why the link must not carry outbound frames.
+    pub(crate) async fn register(&self, peer: &PeerId, handle: LinkHandle) -> Registration {
         self.unauthenticated_done(handle.role);
         if !self.authorizer.is_trusted_peer(peer) {
-            return None;
+            return Registration::Untrusted;
         }
         let preferred_central = std::cmp::min(&self.local, peer).clone();
         let central_of = |role: LinkRole| match role {
@@ -321,7 +327,7 @@ impl Shared {
             let _ = old.ctl.try_send(LinkCtl::Close);
         }
         if !accept {
-            return None;
+            return Registration::Duplicate;
         }
         let queue = self
             .queues
@@ -341,7 +347,7 @@ impl Shared {
                     .await;
             }
         }
-        Some(queue)
+        Registration::Active(queue)
     }
 
     fn unauthenticated_done(&self, role: LinkRole) {

@@ -399,7 +399,11 @@ DATA body   = more(u8: 0 last, 1 more) ‖ chunk of an encoded Tacit frame (≤ 
   unauthenticated and 6 total links exist at a time.
 - When both devices connect to each other, the device with the smaller
   `PeerId` dials first; if two links come up, the one whose central has the
-  smaller `PeerId` is kept.
+  smaller `PeerId` is kept. The other link is closed gracefully: it still
+  delivers what arrives on it, finishes the frame it is sending, sends CLOSE
+  and waits (≤ 2 s) for the peer's CLOSE before the ARQ stream ends; only then
+  does the kept link start sending the peer's queued frames, so the hand-over
+  neither cuts a frame nor reorders frames.
 - Keepalive: an encrypted ping after 10 s of silence; the link is dropped after
   35 s without authenticated traffic. The central rekeys every hour and on
   every revocation.
