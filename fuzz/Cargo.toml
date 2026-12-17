@@ -15,6 +15,8 @@ tacit-crypto = { path = "../crates/tacit-crypto", default-features = false }
 tacit-transport = { path = "../crates/tacit-transport" }
 tacit-transport-quic = { path = "../crates/tacit-transport-quic" }
 tacit-transport-relay = { path = "../crates/tacit-transport-relay" }
+tacit-link = { path = "../crates/tacit-link" }
+tacit-transport-sms = { path = "../crates/tacit-transport-sms" }
 
 # Keep the fuzz crate out of the main workspace.
 [workspace]
@@ -61,6 +63,34 @@ bench = false
 [[bin]]
 name = "relay_e2e_session"
 path = "fuzz_targets/relay_e2e_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arq_packet"
+path = "fuzz_targets/arq_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame_reassembly"
+path = "fuzz_targets/frame_reassembly.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secure_session"
+path = "fuzz_targets/secure_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sms_codec"
+path = "fuzz_targets/sms_codec.rs"
 test = false
 doc = false
 bench = false

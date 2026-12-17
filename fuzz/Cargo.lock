@@ -1536,9 +1536,22 @@ dependencies = [
  "libfuzzer-sys",
  "tacit-core",
  "tacit-crypto",
+ "tacit-link",
  "tacit-transport",
  "tacit-transport-quic",
  "tacit-transport-relay",
+ "tacit-transport-sms",
+]
+
+[[package]]
+name = "tacit-link"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "rand 0.8.8",
+ "tacit-core",
+ "tacit-crypto",
+ "tracing",
 ]
 
 [[package]]
@@ -1617,6 +1630,23 @@ dependencies = [
  "tacit-transport",
  "tacit-transport-quic",
  "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "tacit-transport-sms"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "parking_lot",
+ "rand 0.8.8",
+ "tacit-core",
+ "tacit-crypto",
+ "tacit-link",
+ "tacit-transport",
  "tokio",
  "tokio-util",
  "tracing",
