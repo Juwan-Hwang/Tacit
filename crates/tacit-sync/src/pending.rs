@@ -66,8 +66,8 @@ struct PendingKey {
 /// 依赖等待队列。
 ///
 /// 使用双索引结构实现 O(log n) 的 drain_ready：
-/// - `entries`: HashMap<PendingKey, PendingBlockFetch> 存储完整条目
-/// - `time_index`: BTreeMap<Instant, Vec<PendingKey>> 按到期时间索引
+/// - `entries`: `HashMap<PendingKey, PendingBlockFetch>` 存储完整条目
+/// - `time_index`: `BTreeMap<Instant, Vec<PendingKey>>` 按到期时间索引
 ///
 /// drain_ready 时只需 BTreeMap::split_off 即可取出所有到期条目，无需遍历全部。
 pub struct PendingFetchQueue {

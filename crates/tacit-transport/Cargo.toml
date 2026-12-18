@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Transport trait、通道抽象、事件定义、preferred_path hint"
+description = "Transport abstraction for Tacit: SyncTransport trait, control messages, frame codec, transport events and path hints"
+readme = "README.md"
+keywords = ["sync", "transport", "local-first", "protocol"]
+categories = ["network-programming", "asynchronous"]
 
 [dependencies]
 tacit-core.workspace = true

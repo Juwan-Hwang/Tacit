@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "调度器、push/pull、依赖等待、GC、stale 追赶"
+description = "Sync scheduler for Tacit: push/pull, dependency waits, delta sync, anti-entropy, GC and stale-peer catch-up"
+readme = "README.md"
+keywords = ["sync", "crdt", "local-first", "replication"]
+categories = ["data-structures", "asynchronous"]
 
 [dependencies]
 tacit-core.workspace = true

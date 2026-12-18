@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Mutually authenticated LAN/WAN QUIC transport for Tacit"
+description = "Mutually authenticated LAN/WAN QUIC transport for Tacit (TLS 1.3 with X25519MLKEM768, channel-bound Noise device auth)"
+readme = "README.md"
+keywords = ["quic", "quinn", "post-quantum", "e2ee", "sync"]
+categories = ["network-programming", "cryptography", "asynchronous"]
 
 [dependencies]
 tacit-core.workspace = true

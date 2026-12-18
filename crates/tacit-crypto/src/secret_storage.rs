@@ -7,7 +7,7 @@
 //! | 实现 | 平台 | 后端 |
 //! |------|------|------|
 //! | [`InMemoryStorage`] | 全平台（测试用） | 进程内存，随进程退出消失 |
-//! | [`KeyringStorage`]  | 桌面（Win/Mac/Linux） | 原生钥匙串（`keyring` crate） |
+//! | `KeyringStorage`   | 桌面（Win/Mac/Linux） | 原生钥匙串（`keyring` crate） |
 //! | 宿主注入 | iOS/Android | Keychain / Keystore（宿主 App 实现） |
 //!
 //! ## 为什么 Rust 做 trait + 桌面默认

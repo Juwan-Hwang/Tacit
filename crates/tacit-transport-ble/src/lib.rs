@@ -20,6 +20,9 @@
 //! - `corebluetooth` feature, macOS/iOS: `CBCentralManager` + `CBPeripheralManager`;
 //! - `winrt` feature, Windows: `GattServiceProvider`, `BluetoothLEAdvertisementWatcher`,
 //!   `GattSession`.
+//!
+//! **Status: experimental.** Tested end to end over a simulated radio medium and
+//! built for every native backend in CI, but not yet verified on real radios.
 
 #![deny(missing_docs)]
 

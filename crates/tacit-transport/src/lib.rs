@@ -9,7 +9,7 @@
 //! - preferred_path 仅作提示，传输层可自行决策。
 //! - 协议帧编解码使用 [`frame_codec`] 模块（v1.0 规范第 13 节二进制帧格式）。
 //! - 批次签名使用 [`batch`] 模块（v1.0 规范第 13.4 节）。
-//! - 能力协商使用 [`negotiation`] 模块（v1.0 规范第 14 节）。
+//! - 能力协商使用 `negotiation` 模块（v1.0 规范第 14 节）。
 //! - mDNS 发现使用 [`mdns`] 模块（v1.0 规范第 12 节）。
 //! - Store-and-forward 使用 [`store_forward`] 模块（v1.0 规范第 15 节）。
 //! - Snapshot 分片重组使用 [`snapshot_reassembly`] 模块（v1.0 规范第 8 节）。

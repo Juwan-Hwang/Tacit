@@ -16,6 +16,9 @@
 //! | the host app's SMS stack | [`host`] |
 //!
 //! [`loopback`] simulates a carrier (loss, duplication, reordering) for tests.
+//!
+//! **Status: experimental.** Tested end to end over a simulated carrier, but not
+//! yet verified on real SIMs or carrier networks.
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]

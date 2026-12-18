@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "SMS last-resort sync transport for Tacit (segmented data/text SMS, encrypted sessions, cost caps)"
+description = "EXPERIMENTAL: SMS last-resort sync transport for Tacit (segmented data/text SMS, encrypted sessions, cost caps); not yet verified on real SIMs"
+readme = "README.md"
+keywords = ["sms", "sync", "e2ee", "transport"]
+categories = ["network-programming"]
 
 [dependencies]
 tacit-core.workspace = true

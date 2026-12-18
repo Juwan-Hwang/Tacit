@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Standalone Tacit relay server (forwards end-to-end encrypted frames between a user's devices)"
+description = "Standalone Tacit relay server: forwards end-to-end encrypted frames between a user's devices"
+readme = "README.md"
+keywords = ["relay", "quic", "e2ee", "sync", "server"]
+categories = ["network-programming", "command-line-utilities"]
 
 [[bin]]
 name = "tacit-relay"

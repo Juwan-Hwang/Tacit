@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Bluetooth Low Energy sync transport for Tacit (GATT, both roles, authenticated and encrypted)"
+description = "EXPERIMENTAL: Bluetooth Low Energy sync transport for Tacit (GATT, both roles, authenticated and encrypted); not yet verified on real radios"
+readme = "README.md"
+keywords = ["ble", "bluetooth", "gatt", "sync", "e2ee"]
+categories = ["network-programming", "hardware-support"]
 
 [features]
 default = []
@@ -55,3 +58,9 @@ dispatch2 = { version = "0.3", optional = true, default-features = false, featur
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
+
+[package.metadata.docs.rs]
+# Native backends need libdbus (BlueZ) or the Apple/Windows SDKs; docs.rs
+# documents the platform-neutral transport and the host-driven backend.
+features = []
+targets = ["x86_64-unknown-linux-gnu"]

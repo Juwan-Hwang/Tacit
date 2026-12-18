@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Tacit 领域模型、错误、配置与共享类型"
+description = "Core domain model, identifiers, frontiers, events, configuration and error types shared by the Tacit sync engine"
+readme = "README.md"
+keywords = ["sync", "local-first", "crdt", "e2ee"]
+categories = ["data-structures"]
 
 [dependencies]
 thiserror.workspace = true

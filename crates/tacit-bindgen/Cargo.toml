@@ -6,7 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "UniFFI 绑定代码生成器（Kotlin/Swift）"
+description = "UniFFI binding generator (Kotlin/Swift) for tacit-ffi; internal build tool"
+# Internal tool: run from this repository (`cargo run -p tacit-bindgen`), not published.
+publish = false
 
 [[bin]]
 name = "tacit-bindgen"

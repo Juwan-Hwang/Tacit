@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "SQLite 持久化、各 DAO、WAL/双缓冲快照"
+description = "SQLite persistence for the Tacit sync engine: DAOs, WAL, atomic snapshot install, optional SQLCipher at-rest encryption"
+readme = "README.md"
+keywords = ["sqlite", "sqlcipher", "local-first", "sync"]
+categories = ["database"]
 
 [features]
 # At-rest encryption with SQLCipher (bundled). Needs OpenSSL's libcrypto on
@@ -31,3 +34,8 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+
+[package.metadata.docs.rs]
+# SQLCipher features need OpenSSL; document the default (bundled SQLite) build.
+features = []
+targets = ["x86_64-unknown-linux-gnu"]

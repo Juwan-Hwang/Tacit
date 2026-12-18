@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "设备身份、签名、Noise 握手、session key 管理"
+description = "Device identity, Ed25519 signatures, hybrid post-quantum Noise handshakes (ML-KEM-768) and session keys for Tacit"
+readme = "README.md"
+keywords = ["noise", "ml-kem", "ed25519", "post-quantum", "e2ee"]
+categories = ["cryptography"]
 
 [features]
 default = []
@@ -45,3 +48,8 @@ aws-lc-rs.workspace = true
 [dev-dependencies]
 rand = { workspace = true, features = ["std_rng"] }
 tracing.workspace = true
+
+[package.metadata.docs.rs]
+# `keyring` needs platform secret stores (libdbus on Linux); leave it off.
+features = []
+targets = ["x86_64-unknown-linux-gnu"]

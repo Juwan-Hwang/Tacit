@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Relay 协议客户端/服务端、admission gate"
+description = "Relay protocol client and server for Tacit: admission gate, routing and end-to-end encrypted device-to-device frames through an untrusted relay"
+readme = "README.md"
+keywords = ["relay", "quic", "e2ee", "sync", "noise"]
+categories = ["network-programming", "cryptography"]
 
 [dependencies]
 tacit-core.workspace = true

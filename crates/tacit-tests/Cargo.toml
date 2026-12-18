@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "混沌与跨平台集成测试、属性测试"
+description = "Chaos, cross-platform integration and property tests for Tacit (internal)"
 publish = false
 
 [dependencies]

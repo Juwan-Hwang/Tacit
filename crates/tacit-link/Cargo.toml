@@ -7,6 +7,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Authenticated, encrypted link layer (hybrid Noise sessions, ARQ byte stream) for Tacit's packet transports (BLE, SMS)"
+readme = "README.md"
+keywords = ["noise", "arq", "e2ee", "sans-io", "post-quantum"]
+categories = ["cryptography", "network-programming"]
 
 [dependencies]
 tacit-core.workspace = true
