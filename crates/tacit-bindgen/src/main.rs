@@ -15,6 +15,9 @@
 //! cargo run -p tacit-bindgen -- generate --library target/debug/tacit_ffi.dll --language swift --out-dir bindings/swift
 //! ```
 //!
+//! iOS: `bindings/ios/scripts/generate-bindings.sh` regenerates the committed
+//! Swift bindings (see `bindings/ios/README.md`).
+//!
 //! # 构建流程
 //!
 //! 1. `cargo build -p tacit-ffi` 生成动态库（`.dylib` / `.so` / `.dll`）。
@@ -62,6 +65,11 @@ enum Commands {
         /// 是否格式化生成的代码（默认 true）。
         #[arg(long, default_value_t = true)]
         format: bool,
+
+        /// Skip running the language formatter (swiftformat / ktlint) on the
+        /// output, so the result does not depend on which tools are installed.
+        #[arg(long)]
+        no_format: bool,
     },
     /// 从 UDL 源文件生成绑定代码（传统模式，需要 .udl 文件）。
     GenerateFromUdl {
@@ -150,7 +158,9 @@ fn main() -> anyhow::Result<()> {
             out_dir,
             config,
             format,
+            no_format,
         } => {
+            let format = format && !no_format;
             let lang: TargetLanguage = language.parse()?;
             let library_path = Utf8PathBuf::from(library);
             let out_dir = Utf8PathBuf::from(out_dir);

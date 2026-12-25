@@ -363,6 +363,41 @@ jobs:
       - name: Run tests in the simulator
         run: ci/ios-sim-run-tests.sh tests.txt
 
+  ios-swift:
+    name: iOS Swift package (XCFramework, swift test, simulator)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-swift
+      - name: Tool versions
+        run: |
+          xcodebuild -version
+          swift --version
+      - name: Build TacitFFI.xcframework
+        run: bindings/ios/scripts/build-xcframework.sh
+      - name: Committed Swift bindings match freshly generated ones
+        run: bindings/ios/scripts/generate-bindings.sh --check --library target/aarch64-apple-darwin/release/libtacit_ffi.dylib
+      - name: swift test (macOS host)
+        working-directory: bindings/ios
+        run: swift test
+      - name: Build and test for the iOS Simulator (xcodebuild)
+        working-directory: bindings/ios
+        run: |
+          set -euo pipefail
+          xcodebuild -list
+          udid=$(xcrun simctl list devices available -j \
+            | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
+          test -n "$udid" && test "$udid" != null
+          echo "Simulator: $udid"
+          xcodebuild build-for-testing -scheme Tacit -destination "id=$udid" -derivedDataPath build/dd
+          xcodebuild test-without-building -scheme Tacit -destination "id=$udid" -derivedDataPath build/dd
+
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest
