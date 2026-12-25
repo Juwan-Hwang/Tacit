@@ -7,7 +7,8 @@ import Tacit
 
 /// Host secret storage kept in memory, standing in for the Keychain.
 /// It can be shared between engine instances to simulate an app restart.
-final class MemorySecretStorage: ForeignSecretStorage {
+/// Its state is guarded by `lock`, hence `@unchecked Sendable`.
+final class MemorySecretStorage: ForeignSecretStorage, @unchecked Sendable {
     private let lock = NSLock()
     private var items: [String: Data] = [:]
 
@@ -52,7 +53,8 @@ final class FailingSecretStorage: ForeignSecretStorage {
 }
 
 /// Collects the JSON events Tacit delivers through `ForeignEventListener`.
-final class RecordingListener: ForeignEventListener {
+/// Its state is guarded by `lock`, hence `@unchecked Sendable`.
+final class RecordingListener: ForeignEventListener, @unchecked Sendable {
     private let lock = NSLock()
     private var received: [String] = []
 

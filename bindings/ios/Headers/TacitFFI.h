@@ -50,9 +50,9 @@ typedef void (*UniffiRustFutureContinuationCallback)(uint64_t, int8_t
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_FREE
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_FREE
-typedef void (*UniffiForeignFutureFree)(uint64_t
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_DROPPED_CALLBACK
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_DROPPED_CALLBACK
+typedef void (*UniffiForeignFutureDroppedCallback)(uint64_t
     );
 
 #endif
@@ -62,192 +62,184 @@ typedef void (*UniffiCallbackInterfaceFree)(uint64_t
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE
-typedef struct UniffiForeignFuture {
-    uint64_t handle;
-    UniffiForeignFutureFree _Nonnull free;
-} UniffiForeignFuture;
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_CLONE
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_CLONE
+typedef uint64_t (*UniffiCallbackInterfaceClone)(uint64_t
+    );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U8
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U8
-typedef struct UniffiForeignFutureStructU8 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_DROPPED_CALLBACK_STRUCT
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_DROPPED_CALLBACK_STRUCT
+typedef struct UniffiForeignFutureDroppedCallbackStruct {
+    uint64_t handle;
+    UniffiForeignFutureDroppedCallback _Nonnull free;
+} UniffiForeignFutureDroppedCallbackStruct;
+
+#endif
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U8
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U8
+typedef struct UniffiForeignFutureResultU8 {
     uint8_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructU8;
+} UniffiForeignFutureResultU8;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U8
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U8
-typedef void (*UniffiForeignFutureCompleteU8)(uint64_t, UniffiForeignFutureStructU8
+typedef void (*UniffiForeignFutureCompleteU8)(uint64_t, UniffiForeignFutureResultU8
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I8
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I8
-typedef struct UniffiForeignFutureStructI8 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I8
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I8
+typedef struct UniffiForeignFutureResultI8 {
     int8_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructI8;
+} UniffiForeignFutureResultI8;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I8
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I8
-typedef void (*UniffiForeignFutureCompleteI8)(uint64_t, UniffiForeignFutureStructI8
+typedef void (*UniffiForeignFutureCompleteI8)(uint64_t, UniffiForeignFutureResultI8
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U16
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U16
-typedef struct UniffiForeignFutureStructU16 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U16
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U16
+typedef struct UniffiForeignFutureResultU16 {
     uint16_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructU16;
+} UniffiForeignFutureResultU16;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U16
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U16
-typedef void (*UniffiForeignFutureCompleteU16)(uint64_t, UniffiForeignFutureStructU16
+typedef void (*UniffiForeignFutureCompleteU16)(uint64_t, UniffiForeignFutureResultU16
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I16
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I16
-typedef struct UniffiForeignFutureStructI16 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I16
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I16
+typedef struct UniffiForeignFutureResultI16 {
     int16_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructI16;
+} UniffiForeignFutureResultI16;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I16
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I16
-typedef void (*UniffiForeignFutureCompleteI16)(uint64_t, UniffiForeignFutureStructI16
+typedef void (*UniffiForeignFutureCompleteI16)(uint64_t, UniffiForeignFutureResultI16
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U32
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U32
-typedef struct UniffiForeignFutureStructU32 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U32
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U32
+typedef struct UniffiForeignFutureResultU32 {
     uint32_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructU32;
+} UniffiForeignFutureResultU32;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U32
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U32
-typedef void (*UniffiForeignFutureCompleteU32)(uint64_t, UniffiForeignFutureStructU32
+typedef void (*UniffiForeignFutureCompleteU32)(uint64_t, UniffiForeignFutureResultU32
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I32
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I32
-typedef struct UniffiForeignFutureStructI32 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I32
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I32
+typedef struct UniffiForeignFutureResultI32 {
     int32_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructI32;
+} UniffiForeignFutureResultI32;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I32
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I32
-typedef void (*UniffiForeignFutureCompleteI32)(uint64_t, UniffiForeignFutureStructI32
+typedef void (*UniffiForeignFutureCompleteI32)(uint64_t, UniffiForeignFutureResultI32
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U64
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U64
-typedef struct UniffiForeignFutureStructU64 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U64
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U64
+typedef struct UniffiForeignFutureResultU64 {
     uint64_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructU64;
+} UniffiForeignFutureResultU64;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U64
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U64
-typedef void (*UniffiForeignFutureCompleteU64)(uint64_t, UniffiForeignFutureStructU64
+typedef void (*UniffiForeignFutureCompleteU64)(uint64_t, UniffiForeignFutureResultU64
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I64
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I64
-typedef struct UniffiForeignFutureStructI64 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I64
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I64
+typedef struct UniffiForeignFutureResultI64 {
     int64_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructI64;
+} UniffiForeignFutureResultI64;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I64
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I64
-typedef void (*UniffiForeignFutureCompleteI64)(uint64_t, UniffiForeignFutureStructI64
+typedef void (*UniffiForeignFutureCompleteI64)(uint64_t, UniffiForeignFutureResultI64
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_F32
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_F32
-typedef struct UniffiForeignFutureStructF32 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_F32
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_F32
+typedef struct UniffiForeignFutureResultF32 {
     float returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructF32;
+} UniffiForeignFutureResultF32;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_F32
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_F32
-typedef void (*UniffiForeignFutureCompleteF32)(uint64_t, UniffiForeignFutureStructF32
+typedef void (*UniffiForeignFutureCompleteF32)(uint64_t, UniffiForeignFutureResultF32
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_F64
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_F64
-typedef struct UniffiForeignFutureStructF64 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_F64
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_F64
+typedef struct UniffiForeignFutureResultF64 {
     double returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructF64;
+} UniffiForeignFutureResultF64;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_F64
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_F64
-typedef void (*UniffiForeignFutureCompleteF64)(uint64_t, UniffiForeignFutureStructF64
+typedef void (*UniffiForeignFutureCompleteF64)(uint64_t, UniffiForeignFutureResultF64
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_POINTER
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_POINTER
-typedef struct UniffiForeignFutureStructPointer {
-    void*_Nonnull returnValue;
-    RustCallStatus callStatus;
-} UniffiForeignFutureStructPointer;
-
-#endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_POINTER
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_POINTER
-typedef void (*UniffiForeignFutureCompletePointer)(uint64_t, UniffiForeignFutureStructPointer
-    );
-
-#endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_RUST_BUFFER
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_RUST_BUFFER
-typedef struct UniffiForeignFutureStructRustBuffer {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_RUST_BUFFER
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_RUST_BUFFER
+typedef struct UniffiForeignFutureResultRustBuffer {
     RustBuffer returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructRustBuffer;
+} UniffiForeignFutureResultRustBuffer;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_RUST_BUFFER
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_RUST_BUFFER
-typedef void (*UniffiForeignFutureCompleteRustBuffer)(uint64_t, UniffiForeignFutureStructRustBuffer
+typedef void (*UniffiForeignFutureCompleteRustBuffer)(uint64_t, UniffiForeignFutureResultRustBuffer
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_VOID
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_VOID
-typedef struct UniffiForeignFutureStructVoid {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_VOID
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_VOID
+typedef struct UniffiForeignFutureResultVoid {
     RustCallStatus callStatus;
-} UniffiForeignFutureStructVoid;
+} UniffiForeignFutureResultVoid;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_VOID
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_VOID
-typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureStructVoid
+typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureResultVoid
     );
 
 #endif
@@ -352,6 +344,8 @@ typedef void (*UniffiCallbackInterfaceForeignSmsHostMethod2)(uint64_t, RustBuffe
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FOREIGN_BLE_HOST
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FOREIGN_BLE_HOST
 typedef struct UniffiVTableCallbackInterfaceForeignBleHost {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
     UniffiCallbackInterfaceForeignBleHostMethod0 _Nonnull startGattServer;
     UniffiCallbackInterfaceForeignBleHostMethod1 _Nonnull setAdvertising;
     UniffiCallbackInterfaceForeignBleHostMethod2 _Nonnull setScanning;
@@ -359,456 +353,458 @@ typedef struct UniffiVTableCallbackInterfaceForeignBleHost {
     UniffiCallbackInterfaceForeignBleHostMethod4 _Nonnull sendPacket;
     UniffiCallbackInterfaceForeignBleHostMethod5 _Nonnull closeLink;
     UniffiCallbackInterfaceForeignBleHostMethod6 _Nonnull stop;
-    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
 } UniffiVTableCallbackInterfaceForeignBleHost;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FOREIGN_EVENT_LISTENER
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FOREIGN_EVENT_LISTENER
 typedef struct UniffiVTableCallbackInterfaceForeignEventListener {
-    UniffiCallbackInterfaceForeignEventListenerMethod0 _Nonnull onEvent;
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceForeignEventListenerMethod0 _Nonnull onEvent;
 } UniffiVTableCallbackInterfaceForeignEventListener;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FOREIGN_SECRET_STORAGE
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FOREIGN_SECRET_STORAGE
 typedef struct UniffiVTableCallbackInterfaceForeignSecretStorage {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
     UniffiCallbackInterfaceForeignSecretStorageMethod0 _Nonnull storeSecret;
     UniffiCallbackInterfaceForeignSecretStorageMethod1 _Nonnull loadSecret;
     UniffiCallbackInterfaceForeignSecretStorageMethod2 _Nonnull deleteSecret;
-    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
 } UniffiVTableCallbackInterfaceForeignSecretStorage;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FOREIGN_SMS_HOST
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FOREIGN_SMS_HOST
 typedef struct UniffiVTableCallbackInterfaceForeignSmsHost {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
     UniffiCallbackInterfaceForeignSmsHostMethod0 _Nonnull supportsData;
     UniffiCallbackInterfaceForeignSmsHostMethod1 _Nonnull supportsText;
     UniffiCallbackInterfaceForeignSmsHostMethod2 _Nonnull sendSms;
-    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
 } UniffiVTableCallbackInterfaceForeignSmsHost;
 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_BLEHOSTBRIDGE
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_BLEHOSTBRIDGE
-void*_Nonnull uniffi_tacit_ffi_fn_clone_blehostbridge(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_tacit_ffi_fn_clone_blehostbridge(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_BLEHOSTBRIDGE
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_BLEHOSTBRIDGE
-void uniffi_tacit_ffi_fn_free_blehostbridge(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_free_blehostbridge(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CONSTRUCTOR_BLEHOSTBRIDGE_NEW
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CONSTRUCTOR_BLEHOSTBRIDGE_NEW
-void*_Nonnull uniffi_tacit_ffi_fn_constructor_blehostbridge_new(void*_Nonnull host, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_tacit_ffi_fn_constructor_blehostbridge_new(uint64_t host, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_ADAPTER_CHANGED
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_ADAPTER_CHANGED
-void uniffi_tacit_ffi_fn_method_blehostbridge_on_adapter_changed(void*_Nonnull ptr, int8_t powered, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_blehostbridge_on_adapter_changed(uint64_t ptr, int8_t powered, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_CENTRAL_SUBSCRIBED
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_CENTRAL_SUBSCRIBED
-uint64_t uniffi_tacit_ffi_fn_method_blehostbridge_on_central_subscribed(void*_Nonnull ptr, RustBuffer device, uint32_t mtu, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_tacit_ffi_fn_method_blehostbridge_on_central_subscribed(uint64_t ptr, RustBuffer device, uint32_t mtu, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_CONNECT_FAILED
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_CONNECT_FAILED
-void uniffi_tacit_ffi_fn_method_blehostbridge_on_connect_failed(void*_Nonnull ptr, uint64_t link_id, RustBuffer reason, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_blehostbridge_on_connect_failed(uint64_t ptr, uint64_t link_id, RustBuffer reason, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_DISCOVERED
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_DISCOVERED
-void uniffi_tacit_ffi_fn_method_blehostbridge_on_discovered(void*_Nonnull ptr, RustBuffer device, RustBuffer service_uuids, RustBuffer service_data, RustBuffer rssi, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_blehostbridge_on_discovered(uint64_t ptr, RustBuffer device, RustBuffer service_uuids, RustBuffer service_data, RustBuffer rssi, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_LINK_CLOSED
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_LINK_CLOSED
-void uniffi_tacit_ffi_fn_method_blehostbridge_on_link_closed(void*_Nonnull ptr, uint64_t link_id, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_blehostbridge_on_link_closed(uint64_t ptr, uint64_t link_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_LINK_OPENED
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_LINK_OPENED
-void uniffi_tacit_ffi_fn_method_blehostbridge_on_link_opened(void*_Nonnull ptr, uint64_t link_id, uint32_t mtu, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_blehostbridge_on_link_opened(uint64_t ptr, uint64_t link_id, uint32_t mtu, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_PACKET
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_PACKET
-void uniffi_tacit_ffi_fn_method_blehostbridge_on_packet(void*_Nonnull ptr, uint64_t link_id, RustBuffer packet, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_blehostbridge_on_packet(uint64_t ptr, uint64_t link_id, RustBuffer packet, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_READY
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_BLEHOSTBRIDGE_ON_READY
-void uniffi_tacit_ffi_fn_method_blehostbridge_on_ready(void*_Nonnull ptr, uint64_t link_id, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_blehostbridge_on_ready(uint64_t ptr, uint64_t link_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNBLEHOST
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNBLEHOST
-void*_Nonnull uniffi_tacit_ffi_fn_clone_foreignblehost(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_tacit_ffi_fn_clone_foreignblehost(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNBLEHOST
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNBLEHOST
-void uniffi_tacit_ffi_fn_free_foreignblehost(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_free_foreignblehost(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNBLEHOST
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNBLEHOST
-void uniffi_tacit_ffi_fn_init_callback_vtable_foreignblehost(UniffiVTableCallbackInterfaceForeignBleHost* _Nonnull vtable
+void uniffi_tacit_ffi_fn_init_callback_vtable_foreignblehost(const UniffiVTableCallbackInterfaceForeignBleHost* _Nonnull vtable
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_START_GATT_SERVER
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_START_GATT_SERVER
-RustBuffer uniffi_tacit_ffi_fn_method_foreignblehost_start_gatt_server(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_tacit_ffi_fn_method_foreignblehost_start_gatt_server(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_SET_ADVERTISING
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_SET_ADVERTISING
-RustBuffer uniffi_tacit_ffi_fn_method_foreignblehost_set_advertising(void*_Nonnull ptr, RustBuffer adv, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_tacit_ffi_fn_method_foreignblehost_set_advertising(uint64_t ptr, RustBuffer adv, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_SET_SCANNING
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_SET_SCANNING
-RustBuffer uniffi_tacit_ffi_fn_method_foreignblehost_set_scanning(void*_Nonnull ptr, RustBuffer scan, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_tacit_ffi_fn_method_foreignblehost_set_scanning(uint64_t ptr, RustBuffer scan, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_CONNECT
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_CONNECT
-RustBuffer uniffi_tacit_ffi_fn_method_foreignblehost_connect(void*_Nonnull ptr, RustBuffer device, uint64_t link_id, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_tacit_ffi_fn_method_foreignblehost_connect(uint64_t ptr, RustBuffer device, uint64_t link_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_SEND_PACKET
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_SEND_PACKET
-int8_t uniffi_tacit_ffi_fn_method_foreignblehost_send_packet(void*_Nonnull ptr, uint64_t link_id, RustBuffer packet, RustCallStatus *_Nonnull out_status
+int8_t uniffi_tacit_ffi_fn_method_foreignblehost_send_packet(uint64_t ptr, uint64_t link_id, RustBuffer packet, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_CLOSE_LINK
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_CLOSE_LINK
-void uniffi_tacit_ffi_fn_method_foreignblehost_close_link(void*_Nonnull ptr, uint64_t link_id, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_foreignblehost_close_link(uint64_t ptr, uint64_t link_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_STOP
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNBLEHOST_STOP
-void uniffi_tacit_ffi_fn_method_foreignblehost_stop(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNEVENTLISTENER
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNEVENTLISTENER
-void*_Nonnull uniffi_tacit_ffi_fn_clone_foreigneventlistener(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNEVENTLISTENER
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNEVENTLISTENER
-void uniffi_tacit_ffi_fn_free_foreigneventlistener(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNEVENTLISTENER
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNEVENTLISTENER
-void uniffi_tacit_ffi_fn_init_callback_vtable_foreigneventlistener(UniffiVTableCallbackInterfaceForeignEventListener* _Nonnull vtable
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNEVENTLISTENER_ON_EVENT
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNEVENTLISTENER_ON_EVENT
-void uniffi_tacit_ffi_fn_method_foreigneventlistener_on_event(void*_Nonnull ptr, RustBuffer event_json, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNSECRETSTORAGE
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNSECRETSTORAGE
-void*_Nonnull uniffi_tacit_ffi_fn_clone_foreignsecretstorage(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNSECRETSTORAGE
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNSECRETSTORAGE
-void uniffi_tacit_ffi_fn_free_foreignsecretstorage(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNSECRETSTORAGE
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNSECRETSTORAGE
-void uniffi_tacit_ffi_fn_init_callback_vtable_foreignsecretstorage(UniffiVTableCallbackInterfaceForeignSecretStorage* _Nonnull vtable
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSECRETSTORAGE_STORE_SECRET
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSECRETSTORAGE_STORE_SECRET
-void uniffi_tacit_ffi_fn_method_foreignsecretstorage_store_secret(void*_Nonnull ptr, RustBuffer key, RustBuffer value, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSECRETSTORAGE_LOAD_SECRET
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSECRETSTORAGE_LOAD_SECRET
-RustBuffer uniffi_tacit_ffi_fn_method_foreignsecretstorage_load_secret(void*_Nonnull ptr, RustBuffer key, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSECRETSTORAGE_DELETE_SECRET
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSECRETSTORAGE_DELETE_SECRET
-void uniffi_tacit_ffi_fn_method_foreignsecretstorage_delete_secret(void*_Nonnull ptr, RustBuffer key, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNSMSHOST
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNSMSHOST
-void*_Nonnull uniffi_tacit_ffi_fn_clone_foreignsmshost(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNSMSHOST
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNSMSHOST
-void uniffi_tacit_ffi_fn_free_foreignsmshost(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNSMSHOST
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNSMSHOST
-void uniffi_tacit_ffi_fn_init_callback_vtable_foreignsmshost(UniffiVTableCallbackInterfaceForeignSmsHost* _Nonnull vtable
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSMSHOST_SUPPORTS_DATA
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSMSHOST_SUPPORTS_DATA
-int8_t uniffi_tacit_ffi_fn_method_foreignsmshost_supports_data(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSMSHOST_SUPPORTS_TEXT
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSMSHOST_SUPPORTS_TEXT
-int8_t uniffi_tacit_ffi_fn_method_foreignsmshost_supports_text(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSMSHOST_SEND_SMS
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSMSHOST_SEND_SMS
-RustBuffer uniffi_tacit_ffi_fn_method_foreignsmshost_send_sms(void*_Nonnull ptr, RustBuffer to, RustBuffer payload, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_foreignblehost_stop(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_TACITENGINE
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_TACITENGINE
-void*_Nonnull uniffi_tacit_ffi_fn_clone_tacitengine(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_tacit_ffi_fn_clone_tacitengine(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_TACITENGINE
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_TACITENGINE
-void uniffi_tacit_ffi_fn_free_tacitengine(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_free_tacitengine(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CONSTRUCTOR_TACITENGINE_OPEN
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CONSTRUCTOR_TACITENGINE_OPEN
-void*_Nonnull uniffi_tacit_ffi_fn_constructor_tacitengine_open(RustBuffer store_path, RustBuffer peer_id, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_tacit_ffi_fn_constructor_tacitengine_open(RustBuffer store_path, RustBuffer peer_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CONSTRUCTOR_TACITENGINE_OPEN_WITH_KEY_STORAGE
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CONSTRUCTOR_TACITENGINE_OPEN_WITH_KEY_STORAGE
-void*_Nonnull uniffi_tacit_ffi_fn_constructor_tacitengine_open_with_key_storage(RustBuffer store_path, RustBuffer key_storage, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_tacit_ffi_fn_constructor_tacitengine_open_with_key_storage(RustBuffer store_path, RustBuffer key_storage, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CONSTRUCTOR_TACITENGINE_OPEN_WITH_SECRET_STORAGE
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CONSTRUCTOR_TACITENGINE_OPEN_WITH_SECRET_STORAGE
-void*_Nonnull uniffi_tacit_ffi_fn_constructor_tacitengine_open_with_secret_storage(RustBuffer store_path, void*_Nonnull storage, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_ADD_TRUSTED_DEVICE
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_ADD_TRUSTED_DEVICE
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_add_trusted_device(void*_Nonnull ptr, RustBuffer ed25519_pubkey_hex, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_tacit_ffi_fn_constructor_tacitengine_open_with_secret_storage(RustBuffer store_path, uint64_t storage, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_APPLY_USER_EDIT
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_APPLY_USER_EDIT
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_apply_user_edit(void*_Nonnull ptr, RustBuffer doc_id, RustBuffer block_id, RustBuffer edit_bytes, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_BEGIN_PAIRING
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_BEGIN_PAIRING
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_begin_pairing(void*_Nonnull ptr, RustBuffer group_id, RustBuffer listen_addr, RustBuffer advertise_ip, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CANCEL_PAIRING
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CANCEL_PAIRING
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_cancel_pairing(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_apply_user_edit(uint64_t ptr, RustBuffer doc_id, RustBuffer block_id, RustBuffer edit_bytes, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CLEANUP_SYNC_LOG
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CLEANUP_SYNC_LOG
-uint64_t uniffi_tacit_ffi_fn_method_tacitengine_ffi_cleanup_sync_log(void*_Nonnull ptr, uint64_t retention_secs, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CONNECT_PEER
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CONNECT_PEER
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_connect_peer(void*_Nonnull ptr, RustBuffer peer_id, RustBuffer addr, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_tacit_ffi_fn_method_tacitengine_ffi_cleanup_sync_log(uint64_t ptr, uint64_t retention_secs, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CREATE_BLOCK
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CREATE_BLOCK
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_create_block(void*_Nonnull ptr, RustBuffer doc_id, RustBuffer block_id, RustBuffer kind, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_create_block(uint64_t ptr, RustBuffer doc_id, RustBuffer block_id, RustBuffer kind, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CREATE_DOCUMENT
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CREATE_DOCUMENT
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_create_document(void*_Nonnull ptr, RustBuffer doc_id, RustBuffer kind, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_create_document(uint64_t ptr, RustBuffer doc_id, RustBuffer kind, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_DRAIN_ACTIONS
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_DRAIN_ACTIONS
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_drain_actions(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_drain_actions(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_EXIT_HOT_PATH
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_EXIT_HOT_PATH
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_exit_hot_path(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_FINISH_PAIRING
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_FINISH_PAIRING
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_finish_pairing(void*_Nonnull ptr, int8_t accept, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_exit_hot_path(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_FLUSH
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_FLUSH
-uint64_t uniffi_tacit_ffi_fn_method_tacitengine_ffi_flush(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_tacit_ffi_fn_method_tacitengine_ffi_flush(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_GET_BLOCK_CONTENT
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_GET_BLOCK_CONTENT
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_block_content(void*_Nonnull ptr, RustBuffer doc_id, RustBuffer block_id, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_block_content(uint64_t ptr, RustBuffer doc_id, RustBuffer block_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_GET_DEVICE_PUBLIC_INFO
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_GET_DEVICE_PUBLIC_INFO
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_device_public_info(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_device_public_info(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_GET_SYNC_STATUS
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_GET_SYNC_STATUS
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_sync_status(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_sync_status(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_GET_TELEMETRY_SNAPSHOT
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_GET_TELEMETRY_SNAPSHOT
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_telemetry_snapshot(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_GROUP_KEY_EPOCH
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_GROUP_KEY_EPOCH
-uint64_t uniffi_tacit_ffi_fn_method_tacitengine_ffi_group_key_epoch(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_JOIN_PAIRING
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_JOIN_PAIRING
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_join_pairing(void*_Nonnull ptr, RustBuffer qr_json, uint32_t timeout_secs, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_telemetry_snapshot(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_MARK_DELIVERED
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_MARK_DELIVERED
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_mark_delivered(void*_Nonnull ptr, RustBuffer entry_id, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_mark_delivered(uint64_t ptr, RustBuffer entry_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_MARK_PEER_OFFLINE
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_MARK_PEER_OFFLINE
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_mark_peer_offline(void*_Nonnull ptr, RustBuffer peer_id, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_NETWORK_STATUS
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_NETWORK_STATUS
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_network_status(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_mark_peer_offline(uint64_t ptr, RustBuffer peer_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_NOTIFY_NETWORK_CHANGED
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_NOTIFY_NETWORK_CHANGED
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_notify_network_changed(void*_Nonnull ptr, int8_t online, RustBuffer net_type, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_notify_network_changed(uint64_t ptr, int8_t online, RustBuffer net_type, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_ON_PEER_ONLINE
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_ON_PEER_ONLINE
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_on_peer_online(void*_Nonnull ptr, RustBuffer peer_id, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_on_peer_online(uint64_t ptr, RustBuffer peer_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_ON_PEER_SUMMARY
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_ON_PEER_SUMMARY
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_on_peer_summary(void*_Nonnull ptr, RustBuffer peer_id, int8_t online, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_on_peer_summary(uint64_t ptr, RustBuffer peer_id, int8_t online, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_OPEN_DOCUMENT
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_OPEN_DOCUMENT
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_open_document(void*_Nonnull ptr, RustBuffer doc_id, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_open_document(uint64_t ptr, RustBuffer doc_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_OPEN_DOCUMENT_WITH_CONTENT
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_OPEN_DOCUMENT_WITH_CONTENT
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_open_document_with_content(void*_Nonnull ptr, RustBuffer doc_id, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_PEER_ID
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_PEER_ID
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_peer_id(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_open_document_with_content(uint64_t ptr, RustBuffer doc_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_PROCESS_PENDING
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_PROCESS_PENDING
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_process_pending(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_RELAY_ADMISSION_SECRET_HEX
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_RELAY_ADMISSION_SECRET_HEX
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_relay_admission_secret_hex(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_process_pending(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_REQUEST_FAST_RESUME
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_REQUEST_FAST_RESUME
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_request_fast_resume(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_REVOKE_DEVICE
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_REVOKE_DEVICE
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_revoke_device(void*_Nonnull ptr, RustBuffer peer_id, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SET_BLE_HOST
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SET_BLE_HOST
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_set_ble_host(void*_Nonnull ptr, void*_Nonnull bridge, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SET_PEER_PHONE
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SET_PEER_PHONE
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_set_peer_phone(void*_Nonnull ptr, RustBuffer peer_id, RustBuffer number, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SET_SMS_HOST
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SET_SMS_HOST
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_set_sms_host(void*_Nonnull ptr, void*_Nonnull host, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SMS_RECEIVED
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SMS_RECEIVED
-int8_t uniffi_tacit_ffi_fn_method_tacitengine_ffi_sms_received(void*_Nonnull ptr, RustBuffer from, RustBuffer payload, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_START_NETWORK
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_START_NETWORK
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_start_network(void*_Nonnull ptr, RustBuffer config, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_STOP_NETWORK
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_STOP_NETWORK
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_stop_network(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_request_fast_resume(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_TRIGGER_HOT_PATH
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_TRIGGER_HOT_PATH
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_trigger_hot_path(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_TRUSTED_DEVICES
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_TRUSTED_DEVICES
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_trusted_devices(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_trigger_hot_path(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_UPGRADE_PEER_TRUST
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_UPGRADE_PEER_TRUST
-void uniffi_tacit_ffi_fn_method_tacitengine_ffi_upgrade_peer_trust(void*_Nonnull ptr, RustBuffer peer_id, RustBuffer device_pubkey, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_WAIT_PAIRING_PEER
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_WAIT_PAIRING_PEER
-RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_wait_pairing_peer(void*_Nonnull ptr, uint32_t timeout_secs, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_upgrade_peer_trust(uint64_t ptr, RustBuffer peer_id, RustBuffer device_pubkey, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_REGISTER_FOREIGN_LISTENER
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_REGISTER_FOREIGN_LISTENER
-void uniffi_tacit_ffi_fn_method_tacitengine_register_foreign_listener(void*_Nonnull ptr, void*_Nonnull listener, RustCallStatus *_Nonnull out_status
+void uniffi_tacit_ffi_fn_method_tacitengine_register_foreign_listener(uint64_t ptr, uint64_t listener, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_ADD_TRUSTED_DEVICE
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_ADD_TRUSTED_DEVICE
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_add_trusted_device(uint64_t ptr, RustBuffer ed25519_pubkey_hex, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CONNECT_PEER
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CONNECT_PEER
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_connect_peer(uint64_t ptr, RustBuffer peer_id, RustBuffer addr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_GROUP_KEY_EPOCH
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_GROUP_KEY_EPOCH
+uint64_t uniffi_tacit_ffi_fn_method_tacitengine_ffi_group_key_epoch(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_NETWORK_STATUS
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_NETWORK_STATUS
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_network_status(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_PEER_ID
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_PEER_ID
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_peer_id(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_RELAY_ADMISSION_SECRET_HEX
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_RELAY_ADMISSION_SECRET_HEX
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_relay_admission_secret_hex(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_REVOKE_DEVICE
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_REVOKE_DEVICE
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_revoke_device(uint64_t ptr, RustBuffer peer_id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SET_BLE_HOST
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SET_BLE_HOST
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_set_ble_host(uint64_t ptr, uint64_t bridge, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SET_PEER_PHONE
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SET_PEER_PHONE
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_set_peer_phone(uint64_t ptr, RustBuffer peer_id, RustBuffer number, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SET_SMS_HOST
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SET_SMS_HOST
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_set_sms_host(uint64_t ptr, uint64_t host, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SMS_RECEIVED
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_SMS_RECEIVED
+int8_t uniffi_tacit_ffi_fn_method_tacitengine_ffi_sms_received(uint64_t ptr, RustBuffer from, RustBuffer payload, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_START_NETWORK
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_START_NETWORK
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_start_network(uint64_t ptr, RustBuffer config, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_STOP_NETWORK
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_STOP_NETWORK
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_stop_network(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_TRUSTED_DEVICES
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_TRUSTED_DEVICES
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_trusted_devices(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_BEGIN_PAIRING
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_BEGIN_PAIRING
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_begin_pairing(uint64_t ptr, RustBuffer group_id, RustBuffer listen_addr, RustBuffer advertise_ip, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CANCEL_PAIRING
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_CANCEL_PAIRING
+void uniffi_tacit_ffi_fn_method_tacitengine_ffi_cancel_pairing(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_FINISH_PAIRING
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_FINISH_PAIRING
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_finish_pairing(uint64_t ptr, int8_t accept, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_JOIN_PAIRING
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_JOIN_PAIRING
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_join_pairing(uint64_t ptr, RustBuffer qr_json, uint32_t timeout_secs, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_WAIT_PAIRING_PEER
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_TACITENGINE_FFI_WAIT_PAIRING_PEER
+RustBuffer uniffi_tacit_ffi_fn_method_tacitengine_ffi_wait_pairing_peer(uint64_t ptr, uint32_t timeout_secs, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNEVENTLISTENER
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNEVENTLISTENER
+uint64_t uniffi_tacit_ffi_fn_clone_foreigneventlistener(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNEVENTLISTENER
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNEVENTLISTENER
+void uniffi_tacit_ffi_fn_free_foreigneventlistener(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNEVENTLISTENER
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNEVENTLISTENER
+void uniffi_tacit_ffi_fn_init_callback_vtable_foreigneventlistener(const UniffiVTableCallbackInterfaceForeignEventListener* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNEVENTLISTENER_ON_EVENT
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNEVENTLISTENER_ON_EVENT
+void uniffi_tacit_ffi_fn_method_foreigneventlistener_on_event(uint64_t ptr, RustBuffer event_json, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNSECRETSTORAGE
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNSECRETSTORAGE
+uint64_t uniffi_tacit_ffi_fn_clone_foreignsecretstorage(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNSECRETSTORAGE
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNSECRETSTORAGE
+void uniffi_tacit_ffi_fn_free_foreignsecretstorage(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNSECRETSTORAGE
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNSECRETSTORAGE
+void uniffi_tacit_ffi_fn_init_callback_vtable_foreignsecretstorage(const UniffiVTableCallbackInterfaceForeignSecretStorage* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSECRETSTORAGE_STORE_SECRET
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSECRETSTORAGE_STORE_SECRET
+void uniffi_tacit_ffi_fn_method_foreignsecretstorage_store_secret(uint64_t ptr, RustBuffer key, RustBuffer value, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSECRETSTORAGE_LOAD_SECRET
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSECRETSTORAGE_LOAD_SECRET
+RustBuffer uniffi_tacit_ffi_fn_method_foreignsecretstorage_load_secret(uint64_t ptr, RustBuffer key, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSECRETSTORAGE_DELETE_SECRET
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSECRETSTORAGE_DELETE_SECRET
+void uniffi_tacit_ffi_fn_method_foreignsecretstorage_delete_secret(uint64_t ptr, RustBuffer key, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNSMSHOST
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_CLONE_FOREIGNSMSHOST
+uint64_t uniffi_tacit_ffi_fn_clone_foreignsmshost(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNSMSHOST
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_FREE_FOREIGNSMSHOST
+void uniffi_tacit_ffi_fn_free_foreignsmshost(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNSMSHOST
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_INIT_CALLBACK_VTABLE_FOREIGNSMSHOST
+void uniffi_tacit_ffi_fn_init_callback_vtable_foreignsmshost(const UniffiVTableCallbackInterfaceForeignSmsHost* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSMSHOST_SUPPORTS_DATA
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSMSHOST_SUPPORTS_DATA
+int8_t uniffi_tacit_ffi_fn_method_foreignsmshost_supports_data(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSMSHOST_SUPPORTS_TEXT
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSMSHOST_SUPPORTS_TEXT
+int8_t uniffi_tacit_ffi_fn_method_foreignsmshost_supports_text(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSMSHOST_SEND_SMS
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_FN_METHOD_FOREIGNSMSHOST_SEND_SMS
+RustBuffer uniffi_tacit_ffi_fn_method_foreignsmshost_send_sms(uint64_t ptr, RustBuffer to, RustBuffer payload, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_TACIT_FFI_RUSTBUFFER_ALLOC
@@ -1031,26 +1027,6 @@ void ffi_tacit_ffi_rust_future_free_f64(uint64_t handle
 double ffi_tacit_ffi_rust_future_complete_f64(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_FFI_TACIT_FFI_RUST_FUTURE_POLL_POINTER
-#define UNIFFI_FFIDEF_FFI_TACIT_FFI_RUST_FUTURE_POLL_POINTER
-void ffi_tacit_ffi_rust_future_poll_pointer(uint64_t handle, UniffiRustFutureContinuationCallback _Nonnull callback, uint64_t callback_data
-);
-#endif
-#ifndef UNIFFI_FFIDEF_FFI_TACIT_FFI_RUST_FUTURE_CANCEL_POINTER
-#define UNIFFI_FFIDEF_FFI_TACIT_FFI_RUST_FUTURE_CANCEL_POINTER
-void ffi_tacit_ffi_rust_future_cancel_pointer(uint64_t handle
-);
-#endif
-#ifndef UNIFFI_FFIDEF_FFI_TACIT_FFI_RUST_FUTURE_FREE_POINTER
-#define UNIFFI_FFIDEF_FFI_TACIT_FFI_RUST_FUTURE_FREE_POINTER
-void ffi_tacit_ffi_rust_future_free_pointer(uint64_t handle
-);
-#endif
-#ifndef UNIFFI_FFIDEF_FFI_TACIT_FFI_RUST_FUTURE_COMPLETE_POINTER
-#define UNIFFI_FFIDEF_FFI_TACIT_FFI_RUST_FUTURE_COMPLETE_POINTER
-void*_Nonnull ffi_tacit_ffi_rust_future_complete_pointer(uint64_t handle, RustCallStatus *_Nonnull out_status
-);
-#endif
 #ifndef UNIFFI_FFIDEF_FFI_TACIT_FFI_RUST_FUTURE_POLL_RUST_BUFFER
 #define UNIFFI_FFIDEF_FFI_TACIT_FFI_RUST_FUTURE_POLL_RUST_BUFFER
 void ffi_tacit_ffi_rust_future_poll_rust_buffer(uint64_t handle, UniffiRustFutureContinuationCallback _Nonnull callback, uint64_t callback_data
@@ -1181,81 +1157,15 @@ uint16_t uniffi_tacit_ffi_checksum_method_foreignblehost_stop(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNEVENTLISTENER_ON_EVENT
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNEVENTLISTENER_ON_EVENT
-uint16_t uniffi_tacit_ffi_checksum_method_foreigneventlistener_on_event(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSECRETSTORAGE_STORE_SECRET
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSECRETSTORAGE_STORE_SECRET
-uint16_t uniffi_tacit_ffi_checksum_method_foreignsecretstorage_store_secret(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSECRETSTORAGE_LOAD_SECRET
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSECRETSTORAGE_LOAD_SECRET
-uint16_t uniffi_tacit_ffi_checksum_method_foreignsecretstorage_load_secret(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSECRETSTORAGE_DELETE_SECRET
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSECRETSTORAGE_DELETE_SECRET
-uint16_t uniffi_tacit_ffi_checksum_method_foreignsecretstorage_delete_secret(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSMSHOST_SUPPORTS_DATA
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSMSHOST_SUPPORTS_DATA
-uint16_t uniffi_tacit_ffi_checksum_method_foreignsmshost_supports_data(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSMSHOST_SUPPORTS_TEXT
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSMSHOST_SUPPORTS_TEXT
-uint16_t uniffi_tacit_ffi_checksum_method_foreignsmshost_supports_text(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSMSHOST_SEND_SMS
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSMSHOST_SEND_SMS
-uint16_t uniffi_tacit_ffi_checksum_method_foreignsmshost_send_sms(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_ADD_TRUSTED_DEVICE
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_ADD_TRUSTED_DEVICE
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_add_trusted_device(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_APPLY_USER_EDIT
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_APPLY_USER_EDIT
 uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_apply_user_edit(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_BEGIN_PAIRING
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_BEGIN_PAIRING
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_begin_pairing(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_CANCEL_PAIRING
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_CANCEL_PAIRING
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_cancel_pairing(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_CLEANUP_SYNC_LOG
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_CLEANUP_SYNC_LOG
 uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_cleanup_sync_log(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_CONNECT_PEER
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_CONNECT_PEER
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_connect_peer(void
     
 );
 #endif
@@ -1280,12 +1190,6 @@ uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_drain_actions(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_EXIT_HOT_PATH
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_EXIT_HOT_PATH
 uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_exit_hot_path(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_FINISH_PAIRING
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_FINISH_PAIRING
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_finish_pairing(void
     
 );
 #endif
@@ -1319,18 +1223,6 @@ uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_get_telemetry_snapshot
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_GROUP_KEY_EPOCH
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_GROUP_KEY_EPOCH
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_group_key_epoch(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_JOIN_PAIRING
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_JOIN_PAIRING
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_join_pairing(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_MARK_DELIVERED
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_MARK_DELIVERED
 uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_mark_delivered(void
@@ -1340,12 +1232,6 @@ uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_mark_delivered(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_MARK_PEER_OFFLINE
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_MARK_PEER_OFFLINE
 uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_mark_peer_offline(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_NETWORK_STATUS
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_NETWORK_STATUS
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_network_status(void
     
 );
 #endif
@@ -1379,27 +1265,69 @@ uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_open_document_with_con
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_PEER_ID
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_PEER_ID
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_peer_id(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_PROCESS_PENDING
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_PROCESS_PENDING
 uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_process_pending(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_RELAY_ADMISSION_SECRET_HEX
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_RELAY_ADMISSION_SECRET_HEX
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_relay_admission_secret_hex(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_REQUEST_FAST_RESUME
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_REQUEST_FAST_RESUME
 uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_request_fast_resume(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_TRIGGER_HOT_PATH
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_TRIGGER_HOT_PATH
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_trigger_hot_path(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_UPGRADE_PEER_TRUST
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_UPGRADE_PEER_TRUST
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_upgrade_peer_trust(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_REGISTER_FOREIGN_LISTENER
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_REGISTER_FOREIGN_LISTENER
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_register_foreign_listener(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_ADD_TRUSTED_DEVICE
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_ADD_TRUSTED_DEVICE
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_add_trusted_device(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_CONNECT_PEER
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_CONNECT_PEER
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_connect_peer(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_GROUP_KEY_EPOCH
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_GROUP_KEY_EPOCH
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_group_key_epoch(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_NETWORK_STATUS
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_NETWORK_STATUS
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_network_status(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_PEER_ID
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_PEER_ID
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_peer_id(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_RELAY_ADMISSION_SECRET_HEX
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_RELAY_ADMISSION_SECRET_HEX
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_relay_admission_secret_hex(void
     
 );
 #endif
@@ -1445,21 +1373,33 @@ uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_stop_network(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_TRIGGER_HOT_PATH
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_TRIGGER_HOT_PATH
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_trigger_hot_path(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_TRUSTED_DEVICES
 #define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_TRUSTED_DEVICES
 uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_trusted_devices(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_UPGRADE_PEER_TRUST
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_UPGRADE_PEER_TRUST
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_upgrade_peer_trust(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_BEGIN_PAIRING
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_BEGIN_PAIRING
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_begin_pairing(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_CANCEL_PAIRING
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_CANCEL_PAIRING
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_cancel_pairing(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_FINISH_PAIRING
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_FINISH_PAIRING
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_finish_pairing(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_JOIN_PAIRING
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_FFI_JOIN_PAIRING
+uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_join_pairing(void
     
 );
 #endif
@@ -1469,9 +1409,45 @@ uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_ffi_wait_pairing_peer(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_REGISTER_FOREIGN_LISTENER
-#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_TACITENGINE_REGISTER_FOREIGN_LISTENER
-uint16_t uniffi_tacit_ffi_checksum_method_tacitengine_register_foreign_listener(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNEVENTLISTENER_ON_EVENT
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNEVENTLISTENER_ON_EVENT
+uint16_t uniffi_tacit_ffi_checksum_method_foreigneventlistener_on_event(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSECRETSTORAGE_STORE_SECRET
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSECRETSTORAGE_STORE_SECRET
+uint16_t uniffi_tacit_ffi_checksum_method_foreignsecretstorage_store_secret(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSECRETSTORAGE_LOAD_SECRET
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSECRETSTORAGE_LOAD_SECRET
+uint16_t uniffi_tacit_ffi_checksum_method_foreignsecretstorage_load_secret(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSECRETSTORAGE_DELETE_SECRET
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSECRETSTORAGE_DELETE_SECRET
+uint16_t uniffi_tacit_ffi_checksum_method_foreignsecretstorage_delete_secret(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSMSHOST_SUPPORTS_DATA
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSMSHOST_SUPPORTS_DATA
+uint16_t uniffi_tacit_ffi_checksum_method_foreignsmshost_supports_data(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSMSHOST_SUPPORTS_TEXT
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSMSHOST_SUPPORTS_TEXT
+uint16_t uniffi_tacit_ffi_checksum_method_foreignsmshost_supports_text(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSMSHOST_SEND_SMS
+#define UNIFFI_FFIDEF_UNIFFI_TACIT_FFI_CHECKSUM_METHOD_FOREIGNSMSHOST_SEND_SMS
+uint16_t uniffi_tacit_ffi_checksum_method_foreignsmshost_send_sms(void
     
 );
 #endif
