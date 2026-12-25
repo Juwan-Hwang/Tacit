@@ -21,7 +21,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.101"
 license = "MIT"
@@ -30,19 +30,19 @@ repository = "https://github.com/Juwan-Hwang/Tacit"
 
 [workspace.dependencies]
 # Internal crates (path + version so cargo-deny / publishing accept them)
-tacit-core = { path = "crates/tacit-core", version = "0.1.0" }
-tacit-crdt = { path = "crates/tacit-crdt", version = "0.1.0" }
-tacit-store = { path = "crates/tacit-store", version = "0.1.0" }
-tacit-crypto = { path = "crates/tacit-crypto", version = "0.1.0" }
-tacit-transport = { path = "crates/tacit-transport", version = "0.1.0" }
-tacit-link = { path = "crates/tacit-link", version = "0.1.0" }
-tacit-transport-ble = { path = "crates/tacit-transport-ble", version = "0.1.0" }
-tacit-transport-quic = { path = "crates/tacit-transport-quic", version = "0.1.0" }
-tacit-transport-relay = { path = "crates/tacit-transport-relay", version = "0.1.0" }
-tacit-transport-sms = { path = "crates/tacit-transport-sms", version = "0.1.0" }
-tacit-sync = { path = "crates/tacit-sync", version = "0.1.0" }
-tacit-session = { path = "crates/tacit-session", version = "0.1.0" }
-tacit-ffi = { path = "crates/tacit-ffi", version = "0.1.0" }
+tacit-core = { path = "crates/tacit-core", version = "0.1.1" }
+tacit-crdt = { path = "crates/tacit-crdt", version = "0.1.1" }
+tacit-store = { path = "crates/tacit-store", version = "0.1.1" }
+tacit-crypto = { path = "crates/tacit-crypto", version = "0.1.1" }
+tacit-transport = { path = "crates/tacit-transport", version = "0.1.1" }
+tacit-link = { path = "crates/tacit-link", version = "0.1.1" }
+tacit-transport-ble = { path = "crates/tacit-transport-ble", version = "0.1.1" }
+tacit-transport-quic = { path = "crates/tacit-transport-quic", version = "0.1.1" }
+tacit-transport-relay = { path = "crates/tacit-transport-relay", version = "0.1.1" }
+tacit-transport-sms = { path = "crates/tacit-transport-sms", version = "0.1.1" }
+tacit-sync = { path = "crates/tacit-sync", version = "0.1.1" }
+tacit-session = { path = "crates/tacit-session", version = "0.1.1" }
+tacit-ffi = { path = "crates/tacit-ffi", version = "0.1.1" }
 
 # 错误处理与日志（全 workspace 统一）
 thiserror = "2"

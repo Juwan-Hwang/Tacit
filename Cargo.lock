@@ -3650,7 +3650,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-bindgen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "camino",
@@ -3660,7 +3660,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "hex",
@@ -3673,7 +3673,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-crdt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "loro",
@@ -3689,7 +3689,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "curve25519-dalek",
@@ -3712,7 +3712,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "crossbeam-channel",
@@ -3743,7 +3743,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-link"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "proptest",
@@ -3755,7 +3755,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-relay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "rustls",
@@ -3773,7 +3773,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-session"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3804,7 +3804,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "hex",
@@ -3823,7 +3823,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-sync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "criterion",
@@ -3846,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-tests"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3873,7 +3873,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3890,7 +3890,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-transport-ble"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bluer",
@@ -3919,7 +3919,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-transport-quic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3942,7 +3942,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-transport-relay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "tacit-transport-sms"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64",

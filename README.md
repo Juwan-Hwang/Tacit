@@ -13,7 +13,8 @@ Conflicts are resolved by CRDTs ([Loro](https://github.com/loro-dev/loro)).
 
 ## Status
 
-Tacit has no releases and no version history; `main` is the code. Devices
+Tacit is published on [crates.io](https://crates.io/crates/tacit-core)
+(current release 0.1.1); `main` may be ahead of the latest release. Devices
 sync over a real network, with end-to-end tests over real sockets on Linux,
 macOS and Windows, and the core crates' tests also run on an Android emulator
 and an iOS simulator in CI (including SQLCipher). Wire formats and the
