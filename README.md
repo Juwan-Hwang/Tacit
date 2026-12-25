@@ -158,6 +158,18 @@ Android), and open the engine with `KeyStorage::Secure`.
 Bindings for Kotlin, Swift and Python are generated with UniFFI:
 `cargo run -p tacit-bindgen -- --help`.
 
+- **iOS / macOS (Swift)**: `bindings/ios/` is a Swift Package with the
+  generated Swift bindings (committed), a script that builds `tacit-ffi` for
+  iOS, the iOS Simulator and macOS into `TacitFFI.xcframework`, and XCTest
+  tests run in CI on macOS and an iOS Simulator. See
+  [bindings/ios/README.md](bindings/ios/README.md).
+- **Android (Kotlin)**: `bindings/android/` holds the Kotlin reference hosts
+  for BLE and SMS; the Kotlin bindings are generated at build time. See
+  [bindings/android/README.md](bindings/android/README.md).
+
+BLE and SMS are experimental in every binding. BLE on iOS has not been
+verified on real hardware, and iOS has no SMS API.
+
 ### Mobile builds
 
 ```bash
@@ -168,6 +180,8 @@ ANDROID_NDK_ROOT=$ANDROID_NDK_HOME cargo ndk -t arm64-v8a --platform 24 build -p
 # iOS (on macOS)
 rustup target add aarch64-apple-ios
 IPHONEOS_DEPLOYMENT_TARGET=13.0 cargo build -p tacit-ffi --target aarch64-apple-ios --release
+# iOS + iOS Simulator + macOS XCFramework for the Swift Package (on macOS)
+bindings/ios/scripts/build-xcframework.sh
 ```
 
 ### Relay server
@@ -256,7 +270,9 @@ CI runs fmt, clippy (default and all features), tests on Linux, Windows and
 macOS, SQLCipher tests, an MSRV check, Android/iOS builds of `tacit-ffi`
 (with and without SQLCipher), builds of the BLE backends for macOS, iOS,
 Windows and Android (with SMS), a Kotlin compile of the Android reference
-hosts, test binaries on an Android emulator and an iOS simulator, `cargo
+hosts, the Swift Package (XCFramework build, a check that the committed Swift
+bindings are current, `swift test` on macOS and the XCTest suite on an iOS
+simulator), test binaries on an Android emulator and an iOS simulator, `cargo
 deny`, a relay Docker image smoke test and a 60 s fuzz smoke run per target; a
 nightly workflow fuzzes longer.
 

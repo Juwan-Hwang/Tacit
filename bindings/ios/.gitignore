@@ -1,0 +1,5 @@
+/TacitFFI.xcframework/
+/build/
+/.build/
+/.swiftpm/
+/Package.resolved
