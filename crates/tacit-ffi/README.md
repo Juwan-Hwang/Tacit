@@ -4,7 +4,7 @@ The Tacit engine API, exposed to Kotlin and Swift through [UniFFI](https://githu
 
 ## Features
 
-- `keyring` (default): keep device keys in the desktop platform keychain (Linux needs `libdbus-1-dev` and `pkg-config`).
+- `keyring` (default): keep device keys in the desktop platform keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service).
 - `sqlcipher`, `sqlcipher-vendored-openssl`: encrypt the database at rest.
 - `ble-bluez`, `ble-corebluetooth`, `ble-winrt`: native BLE backends (experimental).
 - `sms`: SMS as a last-resort path (experimental, off by default).

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use rand::Rng;
+use rand::RngExt;
 use tacit_core::{CoreError, CoreResult};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -283,12 +283,12 @@ async fn pump(
             continue;
         }
         let (lost, delay) = {
-            let mut rng = rand::thread_rng();
-            let lost = c.loss > 0.0 && rng.gen_bool(c.loss.min(1.0));
+            let mut rng = rand::rng();
+            let lost = c.loss > 0.0 && rng.random_bool(c.loss.min(1.0));
             let extra = if c.jitter.is_zero() {
                 Duration::ZERO
             } else {
-                c.jitter.mul_f64(rng.gen::<f64>())
+                c.jitter.mul_f64(rng.random::<f64>())
             };
             (lost, c.latency + extra)
         };
@@ -355,8 +355,8 @@ impl BleBackend for LoopbackBackend {
             tokio::time::sleep(timeout.min(Duration::from_millis(50))).await;
             return Err(CoreError::Transport(format!("{device} not reachable")));
         }
-        let failed = cond.connect_failure > 0.0
-            && rand::thread_rng().gen_bool(cond.connect_failure.min(1.0));
+        let failed =
+            cond.connect_failure > 0.0 && rand::rng().random_bool(cond.connect_failure.min(1.0));
         if failed {
             tokio::time::sleep(cond.latency * 4).await;
             return Err(CoreError::Transport(format!(

@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
-use rand::RngCore;
+use rand::Rng;
 use snow::HandshakeState;
 use tacit_core::{CoreError, CoreResult};
 
@@ -274,7 +274,7 @@ fn generate_replay_payload() -> Vec<u8> {
         .unwrap_or(0);
     let mut payload = vec![0u8; REPLAY_PAYLOAD_LEN];
     payload[..8].copy_from_slice(&now.to_be_bytes());
-    rand::thread_rng().fill_bytes(&mut payload[8..]);
+    rand::rng().fill_bytes(&mut payload[8..]);
     payload
 }
 
@@ -1012,7 +1012,7 @@ mod tests {
             .unwrap_or(0)
             - 120;
         expired[..8].copy_from_slice(&(old_ts).to_be_bytes());
-        rand::thread_rng().fill_bytes(&mut expired[8..]);
+        rand::rng().fill_bytes(&mut expired[8..]);
 
         let result = cache.verify_replay(&expired);
         assert!(result.is_err(), "过期握手应被拒绝");
@@ -1029,7 +1029,7 @@ mod tests {
             .unwrap_or(0)
             + 120;
         future[..8].copy_from_slice(&(future_ts).to_be_bytes());
-        rand::thread_rng().fill_bytes(&mut future[8..]);
+        rand::rng().fill_bytes(&mut future[8..]);
 
         let result = cache.verify_replay(&future);
         assert!(result.is_err(), "超前握手应被拒绝");
@@ -1045,7 +1045,7 @@ mod tests {
             .unwrap_or(0);
         let mut payload = vec![0u8; REPLAY_PAYLOAD_LEN];
         payload[..8].copy_from_slice(&now.to_be_bytes());
-        rand::thread_rng().fill_bytes(&mut payload[8..]);
+        rand::rng().fill_bytes(&mut payload[8..]);
 
         // 第一次验证应通过
         let result1 = cache.verify_replay(&payload);
@@ -1065,7 +1065,7 @@ mod tests {
             .unwrap_or(0);
         let mut payload = vec![0u8; REPLAY_PAYLOAD_LEN];
         payload[..8].copy_from_slice(&now.to_be_bytes());
-        rand::thread_rng().fill_bytes(&mut payload[8..]);
+        rand::rng().fill_bytes(&mut payload[8..]);
 
         let result = cache.verify_replay(&payload);
         assert!(result.is_ok(), "新鲜 payload 应通过验证");
@@ -1199,7 +1199,7 @@ mod tests {
             .unwrap_or(0);
         let mut payload = vec![0u8; REPLAY_PAYLOAD_LEN];
         payload[..8].copy_from_slice(&now.to_be_bytes());
-        rand::thread_rng().fill_bytes(&mut payload[8..]);
+        rand::rng().fill_bytes(&mut payload[8..]);
 
         // cache1 接受
         assert!(cache1.verify_replay(&payload).is_ok());

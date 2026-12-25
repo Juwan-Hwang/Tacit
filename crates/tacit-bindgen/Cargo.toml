@@ -15,7 +15,7 @@ name = "tacit-bindgen"
 path = "src/main.rs"
 
 [dependencies]
-uniffi_bindgen = "0.28"
+uniffi_bindgen = "0.33"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 camino = "1"

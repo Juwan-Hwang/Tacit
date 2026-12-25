@@ -47,9 +47,11 @@ pub fn build_transport_config(
 /// 返回 (cert_der, key_der)。
 pub fn generate_self_signed_cert() -> CoreResult<(CertificateDer<'static>, PrivateKeyDer<'static>)>
 {
-    let rcgen::CertifiedKey { cert, key_pair } =
-        rcgen::generate_simple_self_signed(vec!["tacit".into()])
-            .map_err(|e| CoreError::Crypto(format!("生成证书失败: {e}")))?;
+    let rcgen::CertifiedKey {
+        cert,
+        signing_key: key_pair,
+    } = rcgen::generate_simple_self_signed(vec!["tacit".into()])
+        .map_err(|e| CoreError::Crypto(format!("生成证书失败: {e}")))?;
     let cert_der = cert.der().clone();
     let key_der = PrivateKeyDer::try_from(key_pair.serialize_der())
         .map_err(|e| CoreError::Crypto(format!("私钥转换失败: {e}")))?;

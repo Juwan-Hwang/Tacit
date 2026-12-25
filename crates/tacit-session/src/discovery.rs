@@ -15,7 +15,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 /// DNS-SD service type.
@@ -54,7 +54,7 @@ pub fn epoch_at(now: SystemTime, epoch: Duration) -> u64 {
 /// Advertised tag of the device with `pubkey` in `epoch` (32 hex characters).
 pub fn tag(pubkey: &[u8; 32], epoch: u64) -> String {
     let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(pubkey).expect("HMAC accepts any key length");
+        <Hmac<Sha256> as KeyInit>::new_from_slice(pubkey).expect("HMAC accepts any key length");
     mac.update(b"tacit-lan-v1\0");
     mac.update(&epoch.to_be_bytes());
     hex::encode(&mac.finalize().into_bytes()[..16])

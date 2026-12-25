@@ -17,13 +17,13 @@ default = []
 keyring = ["dep:keyring"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", optional = true, default-features = false, features = ["apple-native"] }
+keyring = { version = "4", optional = true, default-features = false, features = ["v1"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-keyring = { version = "3", optional = true, default-features = false, features = ["windows-native"] }
+keyring = { version = "4", optional = true, default-features = false, features = ["v1"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", optional = true, default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+keyring = { version = "4", optional = true, default-features = false, features = ["v1"] }
 
 [dependencies]
 tacit-core.workspace = true
@@ -34,7 +34,7 @@ hmac.workspace = true
 rand.workspace = true
 hex.workspace = true
 ed25519-dalek.workspace = true
-curve25519-dalek = "4"
+curve25519-dalek = "5"
 zeroize.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -42,7 +42,7 @@ tracing.workspace = true
 parking_lot.workspace = true
 subtle.workspace = true
 aws-lc-rs.workspace = true
-# keyring 仅在 target-specific 节中声明（apple-native / windows-native / sync-secret-service），
+# keyring 仅在 target-specific 节中声明（`v1` 按平台选 Keychain / Credential Manager / Secret Service），
 # 不在此处重复声明以避免无 backend 的 fallback 解析。
 
 [dev-dependencies]
@@ -50,6 +50,6 @@ rand = { workspace = true, features = ["std_rng"] }
 tracing.workspace = true
 
 [package.metadata.docs.rs]
-# `keyring` needs platform secret stores (libdbus on Linux); leave it off.
+# `keyring` needs a platform secret store at run time; leave it off.
 features = []
 targets = ["x86_64-unknown-linux-gnu"]

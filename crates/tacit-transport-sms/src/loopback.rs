@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use rand::Rng;
+use rand::RngExt;
 
 use crate::host::{normalize_number, SmsCapabilities, SmsHost, SmsPayload};
 use crate::transport::SmsTransport;
@@ -161,11 +161,11 @@ impl SmsNetwork {
         let Some(target) = target else {
             return Ok(()); // unknown subscriber: silently lost, like a real network
         };
-        let mut rng = rand::thread_rng();
-        if rng.gen_bool(c.loss.clamp(0.0, 1.0)) {
+        let mut rng = rand::rng();
+        if rng.random_bool(c.loss.clamp(0.0, 1.0)) {
             return Ok(());
         }
-        let copies = if rng.gen_bool(c.duplicate.clamp(0.0, 1.0)) {
+        let copies = if rng.random_bool(c.duplicate.clamp(0.0, 1.0)) {
             2
         } else {
             1
@@ -174,7 +174,7 @@ impl SmsNetwork {
             let jitter = if c.jitter.is_zero() {
                 Duration::ZERO
             } else {
-                c.jitter.mul_f64(rng.gen::<f64>())
+                c.jitter.mul_f64(rng.random::<f64>())
             };
             let delay = c.latency + jitter;
             let (t, from, p) = (target.clone(), from.to_string(), payload.clone());

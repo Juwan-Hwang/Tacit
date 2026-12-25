@@ -15,7 +15,8 @@ Generate the bindings with:
 
 ```sh
 cargo build -p tacit-ffi --features sms
-cargo run -p tacit-bindgen -- generate --library target/debug/libtacit_ffi.so --language kotlin --out-dir bindings/kotlin
+cargo run -p tacit-bindgen -- generate --library target/debug/libtacit_ffi.so --language kotlin \
+  --config crates/tacit-ffi/uniffi.toml --out-dir bindings/kotlin
 ```
 
 ## Bluetooth LE

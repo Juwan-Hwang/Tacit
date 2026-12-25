@@ -22,3 +22,6 @@ parking_lot.workspace = true
 loro.workspace = true
 
 [dev-dependencies]
+# Craft hostile Loro snapshots and updates for the import hardening tests.
+loro-kv-store = "1.21"
+xxhash-rust = { version = "0.8", features = ["xxh32"] }
