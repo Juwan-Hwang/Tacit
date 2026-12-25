@@ -193,7 +193,7 @@ impl WinRtBackend {
             let Some(args) = args.as_ref() else {
                 return Ok(());
             };
-            let session_id = args.Session()?.DeviceId()?.Id()?.to_string();
+            let session_id = args.Session()?.DeviceId()?.Id()?.to_string_lossy();
             let deferral = args.GetDeferral()?;
             let op = args.GetRequestAsync()?;
             let me2 = me.clone();
@@ -244,7 +244,7 @@ impl WinRtBackend {
     fn sync_subscribers(&self, ch: &GattLocalCharacteristic) -> windows::core::Result<()> {
         let mut current: HashMap<String, GattSubscribedClient> = HashMap::new();
         for c in ch.SubscribedClients()? {
-            let id = c.Session()?.DeviceId()?.Id()?.to_string();
+            let id = c.Session()?.DeviceId()?.Id()?.to_string_lossy();
             current.insert(id, c);
         }
         let mut gone = Vec::new();
