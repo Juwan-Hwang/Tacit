@@ -33,7 +33,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
@@ -97,7 +97,7 @@ pub fn epoch_at(now: SystemTime, epoch: Duration) -> u64 {
 /// The advertised tag of the device with Ed25519 key `pubkey` in `epoch`.
 pub fn tag(pubkey: &[u8; 32], epoch: u64) -> [u8; 16] {
     // HMAC accepts keys of any length; `new_from_slice` cannot fail here.
-    let mut mac = match <Hmac<Sha256> as Mac>::new_from_slice(pubkey) {
+    let mut mac = match <Hmac<Sha256> as KeyInit>::new_from_slice(pubkey) {
         Ok(m) => m,
         Err(_) => return [0u8; 16],
     };

@@ -45,14 +45,14 @@ tacit-session = { path = "crates/tacit-session", version = "0.1.0" }
 tacit-ffi = { path = "crates/tacit-ffi", version = "0.1.0" }
 
 # 错误处理与日志（全 workspace 统一）
-thiserror = "1.0"
+thiserror = "2"
 tracing = "0.1"
 
 # 异步运行时
 tokio = { version = "1", features = ["full"] }
 
 # CRDT 内核
-loro = "=1.13.6"
+loro = "1.21.3"
 
 # 持久化
 rusqlite = { version = "0.44", features = ["bundled"] }
@@ -61,16 +61,16 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log", "bloom"] }
 
 # Post-quantum KEM (ML-KEM-768) and the rustls/quinn crypto provider
-aws-lc-rs = { version = "1.16", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 
 # Noise 协议
 snow = { version = "0.10", features = ["default-resolver"] }
 
 # 签名
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 
 # FFI
-uniffi = "0.28"
+uniffi = "0.33"
 
 # 序列化
 serde = { version = "1", features = ["derive"] }
@@ -83,12 +83,12 @@ bytes = { version = "1", features = ["serde"] }
 parking_lot = "0.12"
 crossbeam-channel = "0.5"
 hex = "0.4"
-sha2 = "0.10"
+sha2 = "0.11"
 subtle = "2"
 zeroize = { version = "1", features = ["derive"] }
-hmac = "0.12"
-rand = "0.8"
-zstd = "0.13"
+hmac = "0.13"
+rand = "0.10"
+zstd = "0.14"
 
 # 测试
 proptest = "1"

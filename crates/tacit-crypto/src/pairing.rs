@@ -20,9 +20,9 @@
 //!
 //! 所有比较均为常量时间。
 
-use hmac::{Hmac, Mac};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use hmac::{Hmac, KeyInit, Mac};
+use rand::rngs::SysRng;
+use rand::{rand_core::UnwrapErr, Rng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -195,11 +195,11 @@ pub fn compute_pairing_transcript(
 
 fn new_hmac(key: &[u8]) -> HmacSha256 {
     // HMAC 对任意长度的密钥都有定义（长密钥会被哈希、短密钥会被填充），
-    // `new_from_slice` 对 HMAC 永不失败；这里通过 `<Mac>::new` 的 KeyInit 路径构造，
+    // `new_from_slice` 对 HMAC 永不失败；这里通过 `KeyInit::new` 构造，
     // 避免在库代码里出现 expect。
-    match <HmacSha256 as Mac>::new_from_slice(key) {
+    match <HmacSha256 as KeyInit>::new_from_slice(key) {
         Ok(m) => m,
-        Err(_) => <HmacSha256 as Mac>::new(&Default::default()),
+        Err(_) => <HmacSha256 as KeyInit>::new(&Default::default()),
     }
 }
 
@@ -497,10 +497,10 @@ pub fn validate_payload_structure(payload: &PairingPayload) -> bool {
     age_secs <= MAX_PAIRING_AGE_SECS
 }
 
-/// 用 `OsRng` 生成 16 字节绑定盐。
+/// 用操作系统随机源（`SysRng`）生成 16 字节绑定盐。
 pub fn generate_binding_salt() -> [u8; BINDING_SALT_LEN] {
     let mut salt = [0u8; BINDING_SALT_LEN];
-    OsRng.fill_bytes(&mut salt);
+    UnwrapErr(SysRng).fill_bytes(&mut salt);
     salt
 }
 

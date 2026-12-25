@@ -24,7 +24,7 @@ tokio.workspace = true
 quinn.workspace = true
 async-trait = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

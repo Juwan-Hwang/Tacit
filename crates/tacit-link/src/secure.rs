@@ -41,7 +41,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rand::RngCore;
+use rand::Rng;
 use tacit_core::{CoreError, CoreResult, PeerId};
 use tacit_crypto::{
     DeviceIdentity, NoiseHandshake, NonceCache, PeerAuthorizer, StatelessTransport,
@@ -407,7 +407,7 @@ impl SecureSession {
         match &self.cfg.binding {
             Binding::Interactive => {
                 let mut local = [0u8; HELLO_NONCE];
-                rand::thread_rng().fill_bytes(&mut local);
+                rand::rng().fill_bytes(&mut local);
                 self.hs = Hs::AwaitHello {
                     local,
                     started: now,
@@ -546,7 +546,7 @@ impl SecureSession {
             return Err(CoreError::Transport("unexpected HELLO".into()));
         }
         let mut local = [0u8; HELLO_NONCE];
-        rand::thread_rng().fill_bytes(&mut local);
+        rand::rng().fill_bytes(&mut local);
         self.hs = Hs::AwaitHs1 {
             initiator: remote,
             responder: local,

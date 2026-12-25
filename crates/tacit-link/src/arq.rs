@@ -665,7 +665,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
 
     struct Net {
         rng: StdRng,
@@ -690,15 +690,15 @@ mod tests {
             written += a.write(&data[written..]);
             for (s, to_b) in [(&mut a, true), (&mut b, false)] {
                 while let Some(p) = s.poll_transmit(now) {
-                    if net.rng.gen_bool(net.loss) {
+                    if net.rng.random_bool(net.loss) {
                         continue;
                     }
-                    let delay = if net.rng.gen_bool(net.reorder) {
-                        Duration::from_millis(net.rng.gen_range(5..80))
+                    let delay = if net.rng.random_bool(net.reorder) {
+                        Duration::from_millis(net.rng.random_range(5..80))
                     } else {
                         Duration::from_millis(5)
                     };
-                    if net.rng.gen_bool(net.dup) {
+                    if net.rng.random_bool(net.dup) {
                         wire.push((now + delay * 2, to_b, p.clone()));
                     }
                     wire.push((now + delay, to_b, p));

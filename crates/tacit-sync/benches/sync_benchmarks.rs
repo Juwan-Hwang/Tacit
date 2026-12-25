@@ -8,7 +8,8 @@
 
 use std::time::{Duration, Instant};
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use std::hint::black_box;
 use tacit_core::{AckSummary, BlockId, BlockKind, DocId, Frontier, PeerId, Priority};
 use tacit_store::Store;
 use tacit_sync::{

@@ -9,10 +9,12 @@
 //! cargo build -p tacit-ffi
 //!
 //! # 生成 Kotlin 绑定
-//! cargo run -p tacit-bindgen -- generate --library target/debug/tacit_ffi.dll --language kotlin --out-dir bindings/kotlin
+//! cargo run -p tacit-bindgen -- generate --library target/debug/tacit_ffi.dll --language kotlin \
+//!     --config crates/tacit-ffi/uniffi.toml --out-dir bindings/kotlin
 //!
 //! # 生成 Swift 绑定
-//! cargo run -p tacit-bindgen -- generate --library target/debug/tacit_ffi.dll --language swift --out-dir bindings/swift
+//! cargo run -p tacit-bindgen -- generate --library target/debug/tacit_ffi.dll --language swift \
+//!     --config crates/tacit-ffi/uniffi.toml --out-dir bindings/swift
 //! ```
 //!
 //! iOS: `bindings/ios/scripts/generate-bindings.sh` regenerates the committed
@@ -24,14 +26,9 @@
 //! 2. `cargo run -p tacit-bindgen -- generate ...` 从动态库提取 metadata 生成绑定。
 //! 3. 将生成的 `.kt` / `.swift` 文件复制到 Android / iOS 项目中。
 
-use std::path::PathBuf;
-
 use camino::Utf8PathBuf;
 use clap::{Parser, Subcommand};
-use uniffi_bindgen::{
-    bindings::{KotlinBindingGenerator, PythonBindingGenerator, SwiftBindingGenerator},
-    library_mode, BindgenCrateConfigSupplier, BindingGenerator, EmptyCrateConfigSupplier,
-};
+use uniffi_bindgen::bindings::{self, GenerateOptions};
 
 #[derive(Parser)]
 #[command(name = "tacit-bindgen")]
@@ -85,15 +82,11 @@ enum Commands {
         #[arg(long)]
         out_dir: String,
 
-        /// 可选：编译后的 cdylib 库文件路径（用于补充 metadata）。
-        #[arg(long)]
-        library: Option<String>,
-
         /// 可选：uniffi.toml 配置文件路径。
         #[arg(long)]
         config: Option<String>,
 
-        /// 可选：crate 名称覆盖。
+        /// 可选：只为该 crate 生成绑定。
         #[arg(long)]
         crate_name: Option<String>,
 
@@ -126,32 +119,22 @@ impl std::str::FromStr for TargetLanguage {
     }
 }
 
-/// 根据 target language 创建对应的 BindingGenerator 并生成绑定。
-fn generate_with_generator<G: BindingGenerator>(
-    library_path: &camino::Utf8Path,
-    crate_name: Option<String>,
-    generator: &G,
-    config_supplier: &dyn BindgenCrateConfigSupplier,
-    config_file: Option<&camino::Utf8Path>,
-    out_dir: &camino::Utf8Path,
-    try_format: bool,
-) -> anyhow::Result<()> {
-    library_mode::generate_bindings(
-        library_path,
-        crate_name,
-        generator,
-        config_supplier,
-        config_file,
-        out_dir,
-        try_format,
-    )?;
-    Ok(())
+impl From<TargetLanguage> for bindings::TargetLanguage {
+    fn from(lang: TargetLanguage) -> Self {
+        match lang {
+            TargetLanguage::Kotlin => Self::Kotlin,
+            TargetLanguage::Swift => Self::Swift,
+            TargetLanguage::Python => Self::Python,
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    match cli.command {
+    // library mode 与 UDL 模式都由 `GenerateOptions::source` 区分：
+    // 源路径是 cdylib 时读取其中的 metadata，是 `.udl` 时解析 UDL。
+    let (lang, options) = match cli.command {
         Commands::Generate {
             library,
             language,
@@ -162,116 +145,41 @@ fn main() -> anyhow::Result<()> {
         } => {
             let format = format && !no_format;
             let lang: TargetLanguage = language.parse()?;
-            let library_path = Utf8PathBuf::from(library);
-            let out_dir = Utf8PathBuf::from(out_dir);
-            let config_path = config.map(Utf8PathBuf::from);
-            let config_supplier = EmptyCrateConfigSupplier;
-
-            match lang {
-                TargetLanguage::Kotlin => {
-                    let generator = KotlinBindingGenerator;
-                    generate_with_generator(
-                        &library_path,
-                        None,
-                        &generator,
-                        &config_supplier,
-                        config_path.as_deref(),
-                        &out_dir,
-                        format,
-                    )?;
-                }
-                TargetLanguage::Swift => {
-                    let generator = SwiftBindingGenerator;
-                    generate_with_generator(
-                        &library_path,
-                        None,
-                        &generator,
-                        &config_supplier,
-                        config_path.as_deref(),
-                        &out_dir,
-                        format,
-                    )?;
-                }
-                TargetLanguage::Python => {
-                    let generator = PythonBindingGenerator;
-                    generate_with_generator(
-                        &library_path,
-                        None,
-                        &generator,
-                        &config_supplier,
-                        config_path.as_deref(),
-                        &out_dir,
-                        format,
-                    )?;
-                }
-            }
-
-            println!("✓ {lang} 绑定代码已生成到 {out_dir}");
+            let options = GenerateOptions {
+                languages: vec![lang.into()],
+                source: Utf8PathBuf::from(library),
+                out_dir: Utf8PathBuf::from(out_dir),
+                config_override: config.map(Utf8PathBuf::from),
+                format,
+                ..GenerateOptions::default()
+            };
+            (lang, options)
         }
         Commands::GenerateFromUdl {
             udl,
             language,
             out_dir,
-            library,
             config,
             crate_name,
             format,
         } => {
             let lang: TargetLanguage = language.parse()?;
-            let udl_path = Utf8PathBuf::from(udl);
-            let out_dir_override = Some(Utf8PathBuf::from(out_dir));
-            let library_file = library.map(Utf8PathBuf::from);
-            let config_file = config.map(Utf8PathBuf::from);
-
-            match lang {
-                TargetLanguage::Kotlin => {
-                    let generator = KotlinBindingGenerator;
-                    uniffi_bindgen::generate_bindings(
-                        &udl_path,
-                        config_file.as_deref(),
-                        generator,
-                        out_dir_override.as_deref(),
-                        library_file.as_deref(),
-                        crate_name.as_deref(),
-                        format,
-                    )?;
-                }
-                TargetLanguage::Swift => {
-                    let generator = SwiftBindingGenerator;
-                    uniffi_bindgen::generate_bindings(
-                        &udl_path,
-                        config_file.as_deref(),
-                        generator,
-                        out_dir_override.as_deref(),
-                        library_file.as_deref(),
-                        crate_name.as_deref(),
-                        format,
-                    )?;
-                }
-                TargetLanguage::Python => {
-                    let generator = PythonBindingGenerator;
-                    uniffi_bindgen::generate_bindings(
-                        &udl_path,
-                        config_file.as_deref(),
-                        generator,
-                        out_dir_override.as_deref(),
-                        library_file.as_deref(),
-                        crate_name.as_deref(),
-                        format,
-                    )?;
-                }
-            }
-
-            let out = out_dir_override
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| "当前目录".into());
-            println!("✓ {lang} 绑定代码已生成到 {out}");
+            let options = GenerateOptions {
+                languages: vec![lang.into()],
+                source: Utf8PathBuf::from(udl),
+                out_dir: Utf8PathBuf::from(out_dir),
+                config_override: config.map(Utf8PathBuf::from),
+                format,
+                crate_filter: crate_name,
+                ..GenerateOptions::default()
+            };
+            (lang, options)
         }
-    }
+    };
 
-    // 避免未使用警告（PathBuf 在未来扩展中使用）
-    let _ = PathBuf::new();
-
+    let out_dir = options.out_dir.clone();
+    bindings::generate(options)?;
+    println!("✓ {lang} 绑定代码已生成到 {out_dir}");
     Ok(())
 }
 

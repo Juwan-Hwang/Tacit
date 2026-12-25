@@ -25,7 +25,7 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use rand::RngCore;
+use rand::{rand_core::UnwrapErr, Rng};
 use tacit_core::{CoreError, CoreResult};
 use tacit_crypto::{
     deserialize_identity, serialize_identity, DeviceIdentity, SecretStorage, StaticKeypair,
@@ -82,7 +82,7 @@ pub fn platform_secret_storage(service: &str) -> CoreResult<Arc<dyn SecretStorag
 
 fn new_secret_ref() -> String {
     let mut r = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut r);
+    UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut r);
     format!("tacit/device-identity/{}", hex::encode(r))
 }
 

@@ -17,7 +17,7 @@
 //! 绑定消息格式：`b"tacit-static-binding-v1" || x25519_pubkey`
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::rngs::OsRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use tacit_core::{CoreError, CoreResult, PeerId};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -137,7 +137,7 @@ impl DeviceIdentity {
     ///
     /// 返回 Result 而非 panic，以便调用方在极端情况（如系统熵源不可用）下优雅降级。
     pub fn generate() -> CoreResult<Self> {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let signing_key = SigningKey::generate(&mut rng);
         // 用 snow 生成 X25519 密钥对
         let params = "Noise_XX_25519_ChaChaPoly_BLAKE2s"

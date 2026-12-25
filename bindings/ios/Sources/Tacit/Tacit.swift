@@ -39,6 +39,74 @@ fileprivate extension ForeignBytes {
     init(bufferPointer: UnsafeBufferPointer<UInt8>) {
         self.init(len: Int32(bufferPointer.count), data: bufferPointer.baseAddress)
     }
+
+    init(rawBufferPointer: UnsafeRawBufferPointer) {
+        self.init(
+            len: Int32(rawBufferPointer.count),
+            data: rawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+
+    init(mutableRawBufferPointer: UnsafeMutableRawBufferPointer) {
+        self.init(
+            len: Int32(mutableRawBufferPointer.count),
+            data: mutableRawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+//
+// Conforms to `FfiConverter` so the compiler enforces the full converter
+// method set. Only the scope-bound `lower(_:_body:)` overload is sound —
+// zero-copy byte buffers only flow foreign -> Rust, and only in argument
+// position. The four protocol-witness methods (`lift`, `lower`, `read`,
+// `write`) `fatalError` at runtime if anyone reaches them.
+//
+// The scope-bound `lower` takes a closure because the `ForeignBytes`
+// pointer is only guaranteed valid for the duration of
+// `Data.withUnsafeBytes`. Callers must run the full FFI call inside
+// the closure body.
+fileprivate enum FfiConverterByRefBytes: FfiConverter {
+    typealias SwiftType = Data
+    typealias FfiType = ForeignBytes
+
+    static func lower<R>(_ value: Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeBytes { rawBuf in
+            try body(ForeignBytes(rawBufferPointer: rawBuf))
+        }
+    }
+
+    static func lower(_ value: Data) -> ForeignBytes {
+        fatalError("ByRef bytes cannot use the plain lower: returning ForeignBytes escapes the Data.withUnsafeBytes scope. Use the scope-bound lower(_:_body:) overload instead.")
+    }
+
+    static func lift(_ value: ForeignBytes) throws -> Data {
+        fatalError("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        fatalError("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+
+    static func write(_ value: Data, into buf: inout [UInt8]) {
+        fatalError("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+}
+
+// Converter for `&mut [u8]` / `[ByMutRef] bytes` arguments.
+//
+// Zero-copy and foreign -> Rust only, like `FfiConverterByRefBytes`, but the
+// buffer is writable: Rust's writes through the pointer land directly in the
+// caller's `Data`. The scope-bound `lower(_:_body:)` takes the `Data` `inout`
+// and runs the full FFI call inside `withUnsafeMutableBytes`, whose pointer is
+// only valid for the closure's duration.
+fileprivate enum FfiConverterByMutRefBytes {
+    static func lower<R>(_ value: inout Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeMutableBytes { rawBuf in
+            try body(ForeignBytes(mutableRawBufferPointer: rawBuf))
+        }
+    }
 }
 
 // For every type used in the interface, we provide helper methods for conveniently
@@ -281,7 +349,7 @@ private func makeRustCall<T, E: Swift.Error>(
     _ callback: (UnsafeMutablePointer<RustCallStatus>) -> T,
     errorHandler: ((RustBuffer) throws -> E)?
 ) throws -> T {
-    uniffiEnsureInitialized()
+    uniffiEnsureTacitFfiInitialized()
     var callStatus = RustCallStatus.init()
     let returnedVal = callback(&callStatus)
     try uniffiCheckCallStatus(callStatus: callStatus, errorHandler: errorHandler)
@@ -352,18 +420,29 @@ private func uniffiTraitInterfaceCallWithError<T, E>(
         callStatus.pointee.errorBuf = FfiConverterString.lower(String(describing: error))
     }
 }
-fileprivate class UniffiHandleMap<T> {
-    private var map: [UInt64: T] = [:]
+// Initial value and increment amount for handles. 
+// These ensure that SWIFT handles always have the lowest bit set
+fileprivate let UNIFFI_HANDLEMAP_INITIAL: UInt64 = 1
+fileprivate let UNIFFI_HANDLEMAP_DELTA: UInt64 = 2
+
+fileprivate final class UniffiHandleMap<T>: @unchecked Sendable {
+    // All mutation happens with this lock held, which is why we implement @unchecked Sendable.
     private let lock = NSLock()
-    private var currentHandle: UInt64 = 1
+    private var map: [UInt64: T] = [:]
+    private var currentHandle: UInt64 = UNIFFI_HANDLEMAP_INITIAL
 
     func insert(obj: T) -> UInt64 {
         lock.withLock {
-            let handle = currentHandle
-            currentHandle += 1
-            map[handle] = obj
-            return handle
+            return doInsert(obj)
         }
+    }
+
+    // Low-level insert function, this assumes `lock` is held.
+    private func doInsert(_ obj: T) -> UInt64 {
+        let handle = currentHandle
+        currentHandle += UNIFFI_HANDLEMAP_DELTA
+        map[handle] = obj
+        return handle
     }
 
      func get(handle: UInt64) throws -> T {
@@ -372,6 +451,15 @@ fileprivate class UniffiHandleMap<T> {
                 throw UniffiInternalError.unexpectedStaleHandle
             }
             return obj
+        }
+    }
+
+     func clone(handle: UInt64) throws -> UInt64 {
+        try lock.withLock {
+            guard let obj = map[handle] else {
+                throw UniffiInternalError.unexpectedStaleHandle
+            }
+            return doInsert(obj)
         }
     }
 
@@ -394,7 +482,13 @@ fileprivate class UniffiHandleMap<T> {
 
 
 // Public interface members begin here.
-
+// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+private let IDX_CALLBACK_FREE: Int32 = 0
+// Callback return codes
+private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
+private let UNIFFI_CALLBACK_ERROR: Int32 = 1
+private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -515,7 +609,11 @@ fileprivate struct FfiConverterString: FfiConverter {
             return String()
         }
         let bytes = UnsafeBufferPointer<UInt8>(start: value.data!, count: Int(value.len))
-        return String(bytes: bytes, encoding: String.Encoding.utf8)!
+        // Use Swift's native UTF-8 decoder; `String(bytes:encoding:.utf8)` goes
+        // through Foundation's NSString and silently strips a leading U+FEFF BOM.
+        // Invalid UTF-8 substitutes U+FFFD instead of trapping (unreachable
+        // given Rust's `String` invariant).
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func lower(_ value: String) -> RustBuffer {
@@ -531,7 +629,8 @@ fileprivate struct FfiConverterString: FfiConverter {
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> String {
         let len: Int32 = try readInt(&buf)
-        return String(bytes: try readBytes(&buf, count: Int(len)), encoding: String.Encoding.utf8)!
+        // See `lift` above for why we avoid Foundation's NSString-backed decoder here.
+        return String(decoding: try readBytes(&buf, count: Int(len)), as: UTF8.self)
     }
 
     public static func write(_ value: String, into buf: inout [UInt8]) {
@@ -566,7 +665,7 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
  * The host's BLE stack as seen by Tacit, plus the callbacks the host calls.
  * All `on_*` methods are non-blocking and may be called from any thread.
  */
-public protocol BleHostBridgeProtocol : AnyObject {
+public protocol BleHostBridgeProtocol: AnyObject, Sendable {
     
     /**
      * The adapter was switched on/off, or Bluetooth permission changed.
@@ -610,67 +709,70 @@ public protocol BleHostBridgeProtocol : AnyObject {
     func onReady(linkId: UInt64) 
     
 }
-
 /**
  * The host's BLE stack as seen by Tacit, plus the callbacks the host calls.
  * All `on_*` methods are non-blocking and may be called from any thread.
  */
-open class BleHostBridge:
-    BleHostBridgeProtocol {
-    fileprivate let pointer: UnsafeMutableRawPointer!
+open class BleHostBridge: BleHostBridgeProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_tacit_ffi_fn_clone_blehostbridge(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_tacit_ffi_fn_clone_blehostbridge(self.handle, $0) }
     }
     /**
      * Wrap the host's implementation.
      */
 public convenience init(host: ForeignBleHost) {
-    let pointer =
+    let handle =
         try! rustCall() {
+        uniffiCallStatus in
     uniffi_tacit_ffi_fn_constructor_blehostbridge_new(
-        FfiConverterTypeForeignBleHost.lower(host),$0
+        FfiConverterTypeForeignBleHost_lower(host),uniffiCallStatus
     )
 }
-    self.init(unsafeFromRawPointer: pointer)
+    self.init(unsafeFromHandle: handle)
 }
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_tacit_ffi_fn_free_blehostbridge(pointer, $0) }
+        try! rustCall { uniffi_tacit_ffi_fn_free_blehostbridge(handle, $0) }
     }
 
     
@@ -679,9 +781,11 @@ public convenience init(host: ForeignBleHost) {
     /**
      * The adapter was switched on/off, or Bluetooth permission changed.
      */
-open func onAdapterChanged(powered: Bool) {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_blehostbridge_on_adapter_changed(self.uniffiClonePointer(),
-        FfiConverterBool.lower(powered),$0
+open func onAdapterChanged(powered: Bool)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_blehostbridge_on_adapter_changed(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(powered),uniffiCallStatus
     )
 }
 }
@@ -689,11 +793,13 @@ open func onAdapterChanged(powered: Bool) {try! rustCall() {
     /**
      * A central subscribed to TX on our GATT server; returns its link id.
      */
-open func onCentralSubscribed(device: String, mtu: UInt32) -> UInt64 {
+open func onCentralSubscribed(device: String, mtu: UInt32) -> UInt64  {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
-    uniffi_tacit_ffi_fn_method_blehostbridge_on_central_subscribed(self.uniffiClonePointer(),
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_blehostbridge_on_central_subscribed(
+            self.uniffiCloneHandle(),
         FfiConverterString.lower(device),
-        FfiConverterUInt32.lower(mtu),$0
+        FfiConverterUInt32.lower(mtu),uniffiCallStatus
     )
 })
 }
@@ -701,10 +807,12 @@ open func onCentralSubscribed(device: String, mtu: UInt32) -> UInt64 {
     /**
      * A `connect` failed.
      */
-open func onConnectFailed(linkId: UInt64, reason: String) {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_blehostbridge_on_connect_failed(self.uniffiClonePointer(),
+open func onConnectFailed(linkId: UInt64, reason: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_blehostbridge_on_connect_failed(
+            self.uniffiCloneHandle(),
         FfiConverterUInt64.lower(linkId),
-        FfiConverterString.lower(reason),$0
+        FfiConverterString.lower(reason),uniffiCallStatus
     )
 }
 }
@@ -713,12 +821,14 @@ open func onConnectFailed(linkId: UInt64, reason: String) {try! rustCall() {
      * An advertisement was seen: every advertised 128-bit service UUID (as
      * strings) and the service data of the Tacit service UUID, if any.
      */
-open func onDiscovered(device: String, serviceUuids: [String], serviceData: Data?, rssi: Int16?) {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_blehostbridge_on_discovered(self.uniffiClonePointer(),
+open func onDiscovered(device: String, serviceUuids: [String], serviceData: Data?, rssi: Int16?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_blehostbridge_on_discovered(
+            self.uniffiCloneHandle(),
         FfiConverterString.lower(device),
         FfiConverterSequenceString.lower(serviceUuids),
         FfiConverterOptionData.lower(serviceData),
-        FfiConverterOptionInt16.lower(rssi),$0
+        FfiConverterOptionInt16.lower(rssi),uniffiCallStatus
     )
 }
 }
@@ -726,9 +836,11 @@ open func onDiscovered(device: String, serviceUuids: [String], serviceData: Data
     /**
      * A link disconnected.
      */
-open func onLinkClosed(linkId: UInt64) {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_blehostbridge_on_link_closed(self.uniffiClonePointer(),
-        FfiConverterUInt64.lower(linkId),$0
+open func onLinkClosed(linkId: UInt64)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_blehostbridge_on_link_closed(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(linkId),uniffiCallStatus
     )
 }
 }
@@ -736,10 +848,12 @@ open func onLinkClosed(linkId: UInt64) {try! rustCall() {
     /**
      * A `connect` completed; `mtu` is the negotiated ATT MTU − 3.
      */
-open func onLinkOpened(linkId: UInt64, mtu: UInt32) {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_blehostbridge_on_link_opened(self.uniffiClonePointer(),
+open func onLinkOpened(linkId: UInt64, mtu: UInt32)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_blehostbridge_on_link_opened(
+            self.uniffiCloneHandle(),
         FfiConverterUInt64.lower(linkId),
-        FfiConverterUInt32.lower(mtu),$0
+        FfiConverterUInt32.lower(mtu),uniffiCallStatus
     )
 }
 }
@@ -747,10 +861,12 @@ open func onLinkOpened(linkId: UInt64, mtu: UInt32) {try! rustCall() {
     /**
      * A packet arrived on a link (RX write or TX notification).
      */
-open func onPacket(linkId: UInt64, packet: Data) {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_blehostbridge_on_packet(self.uniffiClonePointer(),
+open func onPacket(linkId: UInt64, packet: Data)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_blehostbridge_on_packet(
+            self.uniffiCloneHandle(),
         FfiConverterUInt64.lower(linkId),
-        FfiConverterData.lower(packet),$0
+        FfiConverterData.lower(packet),uniffiCallStatus
     )
 }
 }
@@ -758,66 +874,61 @@ open func onPacket(linkId: UInt64, packet: Data) {try! rustCall() {
     /**
      * The stack can take the next packet on this link.
      */
-open func onReady(linkId: UInt64) {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_blehostbridge_on_ready(self.uniffiClonePointer(),
-        FfiConverterUInt64.lower(linkId),$0
+open func onReady(linkId: UInt64)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_blehostbridge_on_ready(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(linkId),uniffiCallStatus
     )
 }
 }
     
 
+    
 }
+
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeBleHostBridge: FfiConverter {
-
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = BleHostBridge
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> BleHostBridge {
-        return BleHostBridge(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> BleHostBridge {
+        return BleHostBridge(unsafeFromHandle: handle)
     }
 
-    public static func lower(_ value: BleHostBridge) -> UnsafeMutableRawPointer {
-        return value.uniffiClonePointer()
+    public static func lower(_ value: BleHostBridge) -> UInt64 {
+        return value.uniffiCloneHandle()
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> BleHostBridge {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: BleHostBridge, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeBleHostBridge_lift(_ pointer: UnsafeMutableRawPointer) throws -> BleHostBridge {
-    return try FfiConverterTypeBleHostBridge.lift(pointer)
+public func FfiConverterTypeBleHostBridge_lift(_ handle: UInt64) throws -> BleHostBridge {
+    return try FfiConverterTypeBleHostBridge.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeBleHostBridge_lower(_ value: BleHostBridge) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeBleHostBridge_lower(_ value: BleHostBridge) -> UInt64 {
     return FfiConverterTypeBleHostBridge.lower(value)
 }
+
+
 
 
 
@@ -845,7 +956,7 @@ public func FfiConverterTypeBleHostBridge_lower(_ value: BleHostBridge) -> Unsaf
  * next packet.
  * - `close_link`: disconnect (do not call `on_link_closed` for it).
  */
-public protocol ForeignBleHost : AnyObject {
+public protocol ForeignBleHost: AnyObject, Sendable {
     
     /**
      * Register the Tacit GATT service.
@@ -884,7 +995,6 @@ public protocol ForeignBleHost : AnyObject {
     func stop() 
     
 }
-
 /**
  * What Rust asks of the host's BLE stack. Every method must return quickly
  * (they are called on Tacit's network threads); results of asynchronous
@@ -908,51 +1018,54 @@ public protocol ForeignBleHost : AnyObject {
  * next packet.
  * - `close_link`: disconnect (do not call `on_link_closed` for it).
  */
-open class ForeignBleHostImpl:
-    ForeignBleHost {
-    fileprivate let pointer: UnsafeMutableRawPointer!
+open class ForeignBleHostImpl: ForeignBleHost, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_tacit_ffi_fn_clone_foreignblehost(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_tacit_ffi_fn_clone_foreignblehost(self.handle, $0) }
     }
     // No primary constructor declared for this class.
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_tacit_ffi_fn_free_foreignblehost(pointer, $0) }
+        try! rustCall { uniffi_tacit_ffi_fn_free_foreignblehost(handle, $0) }
     }
 
     
@@ -961,9 +1074,11 @@ open class ForeignBleHostImpl:
     /**
      * Register the Tacit GATT service.
      */
-open func startGattServer() -> String {
+open func startGattServer() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tacit_ffi_fn_method_foreignblehost_start_gatt_server(self.uniffiClonePointer(),$0
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignblehost_start_gatt_server(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -971,10 +1086,12 @@ open func startGattServer() -> String {
     /**
      * Start, change or stop (`None`) advertising.
      */
-open func setAdvertising(adv: FfiBleAdvertisement?) -> String {
+open func setAdvertising(adv: FfiBleAdvertisement?) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tacit_ffi_fn_method_foreignblehost_set_advertising(self.uniffiClonePointer(),
-        FfiConverterOptionTypeFfiBleAdvertisement.lower(adv),$0
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignblehost_set_advertising(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionTypeFfiBleAdvertisement.lower(adv),uniffiCallStatus
     )
 })
 }
@@ -982,10 +1099,12 @@ open func setAdvertising(adv: FfiBleAdvertisement?) -> String {
     /**
      * Start, change or stop (`None`) scanning.
      */
-open func setScanning(scan: FfiBleScan?) -> String {
+open func setScanning(scan: FfiBleScan?) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tacit_ffi_fn_method_foreignblehost_set_scanning(self.uniffiClonePointer(),
-        FfiConverterOptionTypeFfiBleScan.lower(scan),$0
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignblehost_set_scanning(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionTypeFfiBleScan.lower(scan),uniffiCallStatus
     )
 })
 }
@@ -994,11 +1113,13 @@ open func setScanning(scan: FfiBleScan?) -> String {
      * Connect to `device` as central; complete with `on_link_opened` /
      * `on_connect_failed` for `link_id`.
      */
-open func connect(device: String, linkId: UInt64) -> String {
+open func connect(device: String, linkId: UInt64) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tacit_ffi_fn_method_foreignblehost_connect(self.uniffiClonePointer(),
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignblehost_connect(
+            self.uniffiCloneHandle(),
         FfiConverterString.lower(device),
-        FfiConverterUInt64.lower(linkId),$0
+        FfiConverterUInt64.lower(linkId),uniffiCallStatus
     )
 })
 }
@@ -1006,11 +1127,13 @@ open func connect(device: String, linkId: UInt64) -> String {
     /**
      * Send one packet on a link; `false` = busy, retry after `on_ready`.
      */
-open func sendPacket(linkId: UInt64, packet: Data) -> Bool {
+open func sendPacket(linkId: UInt64, packet: Data) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
-    uniffi_tacit_ffi_fn_method_foreignblehost_send_packet(self.uniffiClonePointer(),
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignblehost_send_packet(
+            self.uniffiCloneHandle(),
         FfiConverterUInt64.lower(linkId),
-        FfiConverterData.lower(packet),$0
+        FfiConverterData.lower(packet),uniffiCallStatus
     )
 })
 }
@@ -1018,9 +1141,11 @@ open func sendPacket(linkId: UInt64, packet: Data) -> Bool {
     /**
      * Disconnect one link.
      */
-open func closeLink(linkId: UInt64) {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_foreignblehost_close_link(self.uniffiClonePointer(),
-        FfiConverterUInt64.lower(linkId),$0
+open func closeLink(linkId: UInt64)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignblehost_close_link(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(linkId),uniffiCallStatus
     )
 }
 }
@@ -1028,34 +1153,49 @@ open func closeLink(linkId: UInt64) {try! rustCall() {
     /**
      * Stop advertising, scanning and the GATT server; disconnect everything.
      */
-open func stop() {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_foreignblehost_stop(self.uniffiClonePointer(),$0
+open func stop()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignblehost_stop(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
     
 
+    
 }
-// Magic number for the Rust proxy to call using the same mechanism as every other method,
-// to free the callback once it's dropped by Rust.
-private let IDX_CALLBACK_FREE: Int32 = 0
-// Callback return codes
-private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
-private let UNIFFI_CALLBACK_ERROR: Int32 = 1
-private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
+
+
 
 // Put the implementation in a struct so we don't pollute the top-level namespace
 fileprivate struct UniffiCallbackInterfaceForeignBleHost {
 
     // Create the VTable using a series of closures.
     // Swift automatically converts these into C callback functions.
-    static var vtable: UniffiVTableCallbackInterfaceForeignBleHost = UniffiVTableCallbackInterfaceForeignBleHost(
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceForeignBleHost = UniffiVTableCallbackInterfaceForeignBleHost(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeForeignBleHost.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface ForeignBleHost: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeForeignBleHost.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface ForeignBleHost: handle missing in uniffiClone")
+            }
+        },
         startGattServer: { (
             uniffiHandle: UInt64,
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+
+            let makeCall: @Sendable () throws -> String = {
                 () throws -> String in
                 guard let uniffiObj = try? FfiConverterTypeForeignBleHost.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1078,7 +1218,9 @@ fileprivate struct UniffiCallbackInterfaceForeignBleHost {
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let adv = adv
+
+            let makeCall: @Sendable () throws -> String = {
                 () throws -> String in
                 guard let uniffiObj = try? FfiConverterTypeForeignBleHost.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1102,7 +1244,9 @@ fileprivate struct UniffiCallbackInterfaceForeignBleHost {
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let scan = scan
+
+            let makeCall: @Sendable () throws -> String = {
                 () throws -> String in
                 guard let uniffiObj = try? FfiConverterTypeForeignBleHost.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1127,7 +1271,9 @@ fileprivate struct UniffiCallbackInterfaceForeignBleHost {
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let device = device
+
+            let makeCall: @Sendable () throws -> String = {
                 () throws -> String in
                 guard let uniffiObj = try? FfiConverterTypeForeignBleHost.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1153,7 +1299,9 @@ fileprivate struct UniffiCallbackInterfaceForeignBleHost {
             uniffiOutReturn: UnsafeMutablePointer<Int8>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let packet = packet
+
+            let makeCall: @Sendable () throws -> Bool = {
                 () throws -> Bool in
                 guard let uniffiObj = try? FfiConverterTypeForeignBleHost.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1178,7 +1326,8 @@ fileprivate struct UniffiCallbackInterfaceForeignBleHost {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeForeignBleHost.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1201,7 +1350,8 @@ fileprivate struct UniffiCallbackInterfaceForeignBleHost {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeForeignBleHost.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1217,74 +1367,82 @@ fileprivate struct UniffiCallbackInterfaceForeignBleHost {
                 makeCall: makeCall,
                 writeReturn: writeReturn
             )
-        },
-        uniffiFree: { (uniffiHandle: UInt64) -> () in
-            let result = try? FfiConverterTypeForeignBleHost.handleMap.remove(handle: uniffiHandle)
-            if result == nil {
-                print("Uniffi callback interface ForeignBleHost: handle missing in uniffiFree")
-            }
         }
     )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceForeignBleHost> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceForeignBleHost>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
 }
 
 private func uniffiCallbackInitForeignBleHost() {
-    uniffi_tacit_ffi_fn_init_callback_vtable_foreignblehost(&UniffiCallbackInterfaceForeignBleHost.vtable)
+    uniffi_tacit_ffi_fn_init_callback_vtable_foreignblehost(UniffiCallbackInterfaceForeignBleHost.vtablePtr)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeForeignBleHost: FfiConverter {
-    fileprivate static var handleMap = UniffiHandleMap<ForeignBleHost>()
+    fileprivate static let handleMap = UniffiHandleMap<ForeignBleHost>()
 
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = ForeignBleHost
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> ForeignBleHost {
-        return ForeignBleHostImpl(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> ForeignBleHost {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return ForeignBleHostImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
     }
 
-    public static func lower(_ value: ForeignBleHost) -> UnsafeMutableRawPointer {
-        guard let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: handleMap.insert(obj: value))) else {
-            fatalError("Cast to UnsafeMutableRawPointer failed")
-        }
-        return ptr
+    public static func lower(_ value: ForeignBleHost) -> UInt64 {
+         if let rustImpl = value as? ForeignBleHostImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ForeignBleHost {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: ForeignBleHost, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeForeignBleHost_lift(_ pointer: UnsafeMutableRawPointer) throws -> ForeignBleHost {
-    return try FfiConverterTypeForeignBleHost.lift(pointer)
+public func FfiConverterTypeForeignBleHost_lift(_ handle: UInt64) throws -> ForeignBleHost {
+    return try FfiConverterTypeForeignBleHost.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeForeignBleHost_lower(_ value: ForeignBleHost) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeForeignBleHost_lower(_ value: ForeignBleHost) -> UInt64 {
     return FfiConverterTypeForeignBleHost.lower(value)
 }
+
+
 
 
 
@@ -1296,7 +1454,7 @@ public func FfiConverterTypeForeignBleHost_lower(_ value: ForeignBleHost) -> Uns
  * 无法直接作为 UniFFI Record 导出（会污染 `tacit-core`）。
  * 因此通过 JSON 字符串传递事件，平台层自行反序列化。
  */
-public protocol ForeignEventListener : AnyObject {
+public protocol ForeignEventListener: AnyObject, Sendable {
     
     /**
      * 收到事件（JSON 字符串）。
@@ -1304,7 +1462,6 @@ public protocol ForeignEventListener : AnyObject {
     func onEvent(eventJson: String) 
     
 }
-
 /**
  * UniFFI 回调接口：平台层实现此接口接收事件（JSON 字符串形式）。
  *
@@ -1312,51 +1469,54 @@ public protocol ForeignEventListener : AnyObject {
  * 无法直接作为 UniFFI Record 导出（会污染 `tacit-core`）。
  * 因此通过 JSON 字符串传递事件，平台层自行反序列化。
  */
-open class ForeignEventListenerImpl:
-    ForeignEventListener {
-    fileprivate let pointer: UnsafeMutableRawPointer!
+open class ForeignEventListenerImpl: ForeignEventListener, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_tacit_ffi_fn_clone_foreigneventlistener(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_tacit_ffi_fn_clone_foreigneventlistener(self.handle, $0) }
     }
     // No primary constructor declared for this class.
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_tacit_ffi_fn_free_foreigneventlistener(pointer, $0) }
+        try! rustCall { uniffi_tacit_ffi_fn_free_foreigneventlistener(handle, $0) }
     }
 
     
@@ -1365,15 +1525,19 @@ open class ForeignEventListenerImpl:
     /**
      * 收到事件（JSON 字符串）。
      */
-open func onEvent(eventJson: String) {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_foreigneventlistener_on_event(self.uniffiClonePointer(),
-        FfiConverterString.lower(eventJson),$0
+open func onEvent(eventJson: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreigneventlistener_on_event(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(eventJson),uniffiCallStatus
     )
 }
 }
     
 
+    
 }
+
 
 
 // Put the implementation in a struct so we don't pollute the top-level namespace
@@ -1381,14 +1545,32 @@ fileprivate struct UniffiCallbackInterfaceForeignEventListener {
 
     // Create the VTable using a series of closures.
     // Swift automatically converts these into C callback functions.
-    static var vtable: UniffiVTableCallbackInterfaceForeignEventListener = UniffiVTableCallbackInterfaceForeignEventListener(
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceForeignEventListener = UniffiVTableCallbackInterfaceForeignEventListener(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeForeignEventListener.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface ForeignEventListener: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeForeignEventListener.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface ForeignEventListener: handle missing in uniffiClone")
+            }
+        },
         onEvent: { (
             uniffiHandle: UInt64,
             eventJson: RustBuffer,
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let eventJson = eventJson
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeForeignEventListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1405,74 +1587,82 @@ fileprivate struct UniffiCallbackInterfaceForeignEventListener {
                 makeCall: makeCall,
                 writeReturn: writeReturn
             )
-        },
-        uniffiFree: { (uniffiHandle: UInt64) -> () in
-            let result = try? FfiConverterTypeForeignEventListener.handleMap.remove(handle: uniffiHandle)
-            if result == nil {
-                print("Uniffi callback interface ForeignEventListener: handle missing in uniffiFree")
-            }
         }
     )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceForeignEventListener> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceForeignEventListener>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
 }
 
 private func uniffiCallbackInitForeignEventListener() {
-    uniffi_tacit_ffi_fn_init_callback_vtable_foreigneventlistener(&UniffiCallbackInterfaceForeignEventListener.vtable)
+    uniffi_tacit_ffi_fn_init_callback_vtable_foreigneventlistener(UniffiCallbackInterfaceForeignEventListener.vtablePtr)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeForeignEventListener: FfiConverter {
-    fileprivate static var handleMap = UniffiHandleMap<ForeignEventListener>()
+    fileprivate static let handleMap = UniffiHandleMap<ForeignEventListener>()
 
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = ForeignEventListener
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> ForeignEventListener {
-        return ForeignEventListenerImpl(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> ForeignEventListener {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return ForeignEventListenerImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
     }
 
-    public static func lower(_ value: ForeignEventListener) -> UnsafeMutableRawPointer {
-        guard let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: handleMap.insert(obj: value))) else {
-            fatalError("Cast to UnsafeMutableRawPointer failed")
-        }
-        return ptr
+    public static func lower(_ value: ForeignEventListener) -> UInt64 {
+         if let rustImpl = value as? ForeignEventListenerImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ForeignEventListener {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: ForeignEventListener, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeForeignEventListener_lift(_ pointer: UnsafeMutableRawPointer) throws -> ForeignEventListener {
-    return try FfiConverterTypeForeignEventListener.lift(pointer)
+public func FfiConverterTypeForeignEventListener_lift(_ handle: UInt64) throws -> ForeignEventListener {
+    return try FfiConverterTypeForeignEventListener.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeForeignEventListener_lower(_ value: ForeignEventListener) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeForeignEventListener_lower(_ value: ForeignEventListener) -> UInt64 {
     return FfiConverterTypeForeignEventListener.lower(value)
 }
+
+
 
 
 
@@ -1484,7 +1674,7 @@ public func FfiConverterTypeForeignEventListener_lower(_ value: ForeignEventList
  * 平台层应将数据存储在操作系统级加密存储中
  * （Keychain / Keystore / Credential Manager）。
  */
-public protocol ForeignSecretStorage : AnyObject {
+public protocol ForeignSecretStorage: AnyObject, Sendable {
     
     /**
      * 存储密钥。同名密钥会被覆盖。
@@ -1502,7 +1692,6 @@ public protocol ForeignSecretStorage : AnyObject {
     func deleteSecret(key: String) throws 
     
 }
-
 /**
  * UniFFI 回调接口：平台层实现此接口提供安全存储。
  *
@@ -1510,51 +1699,54 @@ public protocol ForeignSecretStorage : AnyObject {
  * 平台层应将数据存储在操作系统级加密存储中
  * （Keychain / Keystore / Credential Manager）。
  */
-open class ForeignSecretStorageImpl:
-    ForeignSecretStorage {
-    fileprivate let pointer: UnsafeMutableRawPointer!
+open class ForeignSecretStorageImpl: ForeignSecretStorage, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_tacit_ffi_fn_clone_foreignsecretstorage(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_tacit_ffi_fn_clone_foreignsecretstorage(self.handle, $0) }
     }
     // No primary constructor declared for this class.
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_tacit_ffi_fn_free_foreignsecretstorage(pointer, $0) }
+        try! rustCall { uniffi_tacit_ffi_fn_free_foreignsecretstorage(handle, $0) }
     }
 
     
@@ -1563,10 +1755,12 @@ open class ForeignSecretStorageImpl:
     /**
      * 存储密钥。同名密钥会被覆盖。
      */
-open func storeSecret(key: String, value: Data)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_foreignsecretstorage_store_secret(self.uniffiClonePointer(),
+open func storeSecret(key: String, value: Data)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignsecretstorage_store_secret(
+            self.uniffiCloneHandle(),
         FfiConverterString.lower(key),
-        FfiConverterData.lower(value),$0
+        FfiConverterData.lower(value),uniffiCallStatus
     )
 }
 }
@@ -1574,10 +1768,12 @@ open func storeSecret(key: String, value: Data)throws  {try rustCallWithError(Ff
     /**
      * 读取密钥。不存在时返回 `Ok(None)`。
      */
-open func loadSecret(key: String)throws  -> Data? {
-    return try  FfiConverterOptionData.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_foreignsecretstorage_load_secret(self.uniffiClonePointer(),
-        FfiConverterString.lower(key),$0
+open func loadSecret(key: String)throws  -> Data?  {
+    return try  FfiConverterOptionData.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignsecretstorage_load_secret(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(key),uniffiCallStatus
     )
 })
 }
@@ -1585,15 +1781,19 @@ open func loadSecret(key: String)throws  -> Data? {
     /**
      * 删除密钥。不存在时返回 `Ok(())`。
      */
-open func deleteSecret(key: String)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_foreignsecretstorage_delete_secret(self.uniffiClonePointer(),
-        FfiConverterString.lower(key),$0
+open func deleteSecret(key: String)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignsecretstorage_delete_secret(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(key),uniffiCallStatus
     )
 }
 }
     
 
+    
 }
+
 
 
 // Put the implementation in a struct so we don't pollute the top-level namespace
@@ -1601,7 +1801,23 @@ fileprivate struct UniffiCallbackInterfaceForeignSecretStorage {
 
     // Create the VTable using a series of closures.
     // Swift automatically converts these into C callback functions.
-    static var vtable: UniffiVTableCallbackInterfaceForeignSecretStorage = UniffiVTableCallbackInterfaceForeignSecretStorage(
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceForeignSecretStorage = UniffiVTableCallbackInterfaceForeignSecretStorage(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeForeignSecretStorage.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface ForeignSecretStorage: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeForeignSecretStorage.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface ForeignSecretStorage: handle missing in uniffiClone")
+            }
+        },
         storeSecret: { (
             uniffiHandle: UInt64,
             key: RustBuffer,
@@ -1609,7 +1825,10 @@ fileprivate struct UniffiCallbackInterfaceForeignSecretStorage {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let key = key
+            nonisolated(unsafe) let value = value
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeForeignSecretStorage.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1626,7 +1845,7 @@ fileprivate struct UniffiCallbackInterfaceForeignSecretStorage {
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
                 writeReturn: writeReturn,
-                lowerError: FfiConverterTypeTacitFfiError.lower
+                lowerError: FfiConverterTypeTacitFfiError_lower
             )
         },
         loadSecret: { (
@@ -1635,7 +1854,9 @@ fileprivate struct UniffiCallbackInterfaceForeignSecretStorage {
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let key = key
+
+            let makeCall: @Sendable () throws -> Data? = {
                 () throws -> Data? in
                 guard let uniffiObj = try? FfiConverterTypeForeignSecretStorage.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1651,7 +1872,7 @@ fileprivate struct UniffiCallbackInterfaceForeignSecretStorage {
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
                 writeReturn: writeReturn,
-                lowerError: FfiConverterTypeTacitFfiError.lower
+                lowerError: FfiConverterTypeTacitFfiError_lower
             )
         },
         deleteSecret: { (
@@ -1660,7 +1881,9 @@ fileprivate struct UniffiCallbackInterfaceForeignSecretStorage {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let key = key
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeForeignSecretStorage.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1676,76 +1899,84 @@ fileprivate struct UniffiCallbackInterfaceForeignSecretStorage {
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
                 writeReturn: writeReturn,
-                lowerError: FfiConverterTypeTacitFfiError.lower
+                lowerError: FfiConverterTypeTacitFfiError_lower
             )
-        },
-        uniffiFree: { (uniffiHandle: UInt64) -> () in
-            let result = try? FfiConverterTypeForeignSecretStorage.handleMap.remove(handle: uniffiHandle)
-            if result == nil {
-                print("Uniffi callback interface ForeignSecretStorage: handle missing in uniffiFree")
-            }
         }
     )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceForeignSecretStorage> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceForeignSecretStorage>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
 }
 
 private func uniffiCallbackInitForeignSecretStorage() {
-    uniffi_tacit_ffi_fn_init_callback_vtable_foreignsecretstorage(&UniffiCallbackInterfaceForeignSecretStorage.vtable)
+    uniffi_tacit_ffi_fn_init_callback_vtable_foreignsecretstorage(UniffiCallbackInterfaceForeignSecretStorage.vtablePtr)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeForeignSecretStorage: FfiConverter {
-    fileprivate static var handleMap = UniffiHandleMap<ForeignSecretStorage>()
+    fileprivate static let handleMap = UniffiHandleMap<ForeignSecretStorage>()
 
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = ForeignSecretStorage
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> ForeignSecretStorage {
-        return ForeignSecretStorageImpl(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> ForeignSecretStorage {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return ForeignSecretStorageImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
     }
 
-    public static func lower(_ value: ForeignSecretStorage) -> UnsafeMutableRawPointer {
-        guard let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: handleMap.insert(obj: value))) else {
-            fatalError("Cast to UnsafeMutableRawPointer failed")
-        }
-        return ptr
+    public static func lower(_ value: ForeignSecretStorage) -> UInt64 {
+         if let rustImpl = value as? ForeignSecretStorageImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ForeignSecretStorage {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: ForeignSecretStorage, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeForeignSecretStorage_lift(_ pointer: UnsafeMutableRawPointer) throws -> ForeignSecretStorage {
-    return try FfiConverterTypeForeignSecretStorage.lift(pointer)
+public func FfiConverterTypeForeignSecretStorage_lift(_ handle: UInt64) throws -> ForeignSecretStorage {
+    return try FfiConverterTypeForeignSecretStorage.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeForeignSecretStorage_lower(_ value: ForeignSecretStorage) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeForeignSecretStorage_lower(_ value: ForeignSecretStorage) -> UInt64 {
     return FfiConverterTypeForeignSecretStorage.lower(value)
 }
+
+
 
 
 
@@ -1754,7 +1985,7 @@ public func FfiConverterTypeForeignSecretStorage_lower(_ value: ForeignSecretSto
  * Implemented by the host app to send SMS. Called from a dedicated thread,
  * one SMS at a time; must not wait for delivery.
  */
-public protocol ForeignSmsHost : AnyObject {
+public protocol ForeignSmsHost: AnyObject, Sendable {
     
     /**
      * Whether port-addressed binary SMS can be sent and received.
@@ -1772,56 +2003,58 @@ public protocol ForeignSmsHost : AnyObject {
     func sendSms(to: String, payload: FfiSmsPayload)  -> String
     
 }
-
 /**
  * Implemented by the host app to send SMS. Called from a dedicated thread,
  * one SMS at a time; must not wait for delivery.
  */
-open class ForeignSmsHostImpl:
-    ForeignSmsHost {
-    fileprivate let pointer: UnsafeMutableRawPointer!
+open class ForeignSmsHostImpl: ForeignSmsHost, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_tacit_ffi_fn_clone_foreignsmshost(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_tacit_ffi_fn_clone_foreignsmshost(self.handle, $0) }
     }
     // No primary constructor declared for this class.
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_tacit_ffi_fn_free_foreignsmshost(pointer, $0) }
+        try! rustCall { uniffi_tacit_ffi_fn_free_foreignsmshost(handle, $0) }
     }
 
     
@@ -1830,9 +2063,11 @@ open class ForeignSmsHostImpl:
     /**
      * Whether port-addressed binary SMS can be sent and received.
      */
-open func supportsData() -> Bool {
+open func supportsData() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
-    uniffi_tacit_ffi_fn_method_foreignsmshost_supports_data(self.uniffiClonePointer(),$0
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignsmshost_supports_data(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -1840,9 +2075,11 @@ open func supportsData() -> Bool {
     /**
      * Whether text SMS can be sent and received.
      */
-open func supportsText() -> Bool {
+open func supportsText() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
-    uniffi_tacit_ffi_fn_method_foreignsmshost_supports_text(self.uniffiClonePointer(),$0
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignsmshost_supports_text(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -1850,17 +2087,21 @@ open func supportsText() -> Bool {
     /**
      * Queue one SMS. Empty string = queued; otherwise a short error.
      */
-open func sendSms(to: String, payload: FfiSmsPayload) -> String {
+open func sendSms(to: String, payload: FfiSmsPayload) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tacit_ffi_fn_method_foreignsmshost_send_sms(self.uniffiClonePointer(),
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_foreignsmshost_send_sms(
+            self.uniffiCloneHandle(),
         FfiConverterString.lower(to),
-        FfiConverterTypeFfiSmsPayload.lower(payload),$0
+        FfiConverterTypeFfiSmsPayload_lower(payload),uniffiCallStatus
     )
 })
 }
     
 
+    
 }
+
 
 
 // Put the implementation in a struct so we don't pollute the top-level namespace
@@ -1868,13 +2109,30 @@ fileprivate struct UniffiCallbackInterfaceForeignSmsHost {
 
     // Create the VTable using a series of closures.
     // Swift automatically converts these into C callback functions.
-    static var vtable: UniffiVTableCallbackInterfaceForeignSmsHost = UniffiVTableCallbackInterfaceForeignSmsHost(
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceForeignSmsHost = UniffiVTableCallbackInterfaceForeignSmsHost(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeForeignSmsHost.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface ForeignSmsHost: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeForeignSmsHost.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface ForeignSmsHost: handle missing in uniffiClone")
+            }
+        },
         supportsData: { (
             uniffiHandle: UInt64,
             uniffiOutReturn: UnsafeMutablePointer<Int8>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+
+            let makeCall: @Sendable () throws -> Bool = {
                 () throws -> Bool in
                 guard let uniffiObj = try? FfiConverterTypeForeignSmsHost.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1896,7 +2154,8 @@ fileprivate struct UniffiCallbackInterfaceForeignSmsHost {
             uniffiOutReturn: UnsafeMutablePointer<Int8>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+
+            let makeCall: @Sendable () throws -> Bool = {
                 () throws -> Bool in
                 guard let uniffiObj = try? FfiConverterTypeForeignSmsHost.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1920,14 +2179,17 @@ fileprivate struct UniffiCallbackInterfaceForeignSmsHost {
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let to = to
+            nonisolated(unsafe) let payload = payload
+
+            let makeCall: @Sendable () throws -> String = {
                 () throws -> String in
                 guard let uniffiObj = try? FfiConverterTypeForeignSmsHost.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
                 }
                 return uniffiObj.sendSms(
                      to: try FfiConverterString.lift(to),
-                     payload: try FfiConverterTypeFfiSmsPayload.lift(payload)
+                     payload: try FfiConverterTypeFfiSmsPayload_lift(payload)
                 )
             }
 
@@ -1938,74 +2200,82 @@ fileprivate struct UniffiCallbackInterfaceForeignSmsHost {
                 makeCall: makeCall,
                 writeReturn: writeReturn
             )
-        },
-        uniffiFree: { (uniffiHandle: UInt64) -> () in
-            let result = try? FfiConverterTypeForeignSmsHost.handleMap.remove(handle: uniffiHandle)
-            if result == nil {
-                print("Uniffi callback interface ForeignSmsHost: handle missing in uniffiFree")
-            }
         }
     )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceForeignSmsHost> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceForeignSmsHost>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
 }
 
 private func uniffiCallbackInitForeignSmsHost() {
-    uniffi_tacit_ffi_fn_init_callback_vtable_foreignsmshost(&UniffiCallbackInterfaceForeignSmsHost.vtable)
+    uniffi_tacit_ffi_fn_init_callback_vtable_foreignsmshost(UniffiCallbackInterfaceForeignSmsHost.vtablePtr)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeForeignSmsHost: FfiConverter {
-    fileprivate static var handleMap = UniffiHandleMap<ForeignSmsHost>()
+    fileprivate static let handleMap = UniffiHandleMap<ForeignSmsHost>()
 
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = ForeignSmsHost
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> ForeignSmsHost {
-        return ForeignSmsHostImpl(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> ForeignSmsHost {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return ForeignSmsHostImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
     }
 
-    public static func lower(_ value: ForeignSmsHost) -> UnsafeMutableRawPointer {
-        guard let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: handleMap.insert(obj: value))) else {
-            fatalError("Cast to UnsafeMutableRawPointer failed")
-        }
-        return ptr
+    public static func lower(_ value: ForeignSmsHost) -> UInt64 {
+         if let rustImpl = value as? ForeignSmsHostImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ForeignSmsHost {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: ForeignSmsHost, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeForeignSmsHost_lift(_ pointer: UnsafeMutableRawPointer) throws -> ForeignSmsHost {
-    return try FfiConverterTypeForeignSmsHost.lift(pointer)
+public func FfiConverterTypeForeignSmsHost_lift(_ handle: UInt64) throws -> ForeignSmsHost {
+    return try FfiConverterTypeForeignSmsHost.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeForeignSmsHost_lower(_ value: ForeignSmsHost) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeForeignSmsHost_lower(_ value: ForeignSmsHost) -> UInt64 {
     return FfiConverterTypeForeignSmsHost.lower(value)
 }
+
+
 
 
 
@@ -2013,12 +2283,7 @@ public func FfiConverterTypeForeignSmsHost_lower(_ value: ForeignSmsHost) -> Uns
 /**
  * Tacit 引擎：FFI 主入口。
  */
-public protocol TacitEngineProtocol : AnyObject {
-    
-    /**
-     * 加入受信任设备（参数为 64 字符 hex 的 Ed25519 公钥），返回其 PeerId。
-     */
-    func ffiAddTrustedDevice(ed25519PubkeyHex: String) throws  -> String
+public protocol TacitEngineProtocol: AnyObject, Sendable {
     
     /**
      * 应用用户编辑到 block。
@@ -2028,27 +2293,12 @@ public protocol TacitEngineProtocol : AnyObject {
     func ffiApplyUserEdit(docId: String, blockId: String, editBytes: Data) throws 
     
     /**
-     * 发起方开始配对，返回二维码 JSON。`advertise_ip` 为空字符串时使用监听地址。
-     */
-    func ffiBeginPairing(groupId: String, listenAddr: String, advertiseIp: String) throws  -> String
-    
-    /**
-     * 取消配对。
-     */
-    func ffiCancelPairing() 
-    
-    /**
      * 清理已确认超过指定时间的 sync_log 记录。
      *
      * FFI 宿主应定期调用此方法（如每 5 分钟）以防止 sync_log 表无限增长。
      * `retention_secs`：保留时间（秒），0 表示立即清理所有已确认记录。
      */
     func ffiCleanupSyncLog(retentionSecs: UInt64) throws  -> UInt64
-    
-    /**
-     * 设置受信任设备的地址（`ip:port`）并开始连接。
-     */
-    func ffiConnectPeer(peerId: String, addr: String) throws 
     
     /**
      * 创建 block。
@@ -2072,11 +2322,6 @@ public protocol TacitEngineProtocol : AnyObject {
      * 退出 Hot-Path 模式。
      */
     func ffiExitHotPath() 
-    
-    /**
-     * 提交比对结果（阻塞等待对端），双方确认时返回对端 PeerId。
-     */
-    func ffiFinishPairing(accept: Bool) throws  -> String?
     
     /**
      * Persist all pending local edits now (call when the app moves to the
@@ -2109,16 +2354,6 @@ public protocol TacitEngineProtocol : AnyObject {
     func ffiGetTelemetrySnapshot() throws  -> String
     
     /**
-     * Current group key epoch (`0` before the first rotation).
-     */
-    func ffiGroupKeyEpoch() throws  -> UInt64
-    
-    /**
-     * 响应方加入配对（阻塞），返回 SAS。
-     */
-    func ffiJoinPairing(qrJson: String, timeoutSecs: UInt32) throws  -> String
-    
-    /**
      * 标记 store-and-forward 条目为已投递+已确认。
      *
      * FFI 宿主端在成功发送 `FfiSendDataAction`（含 `entry_id`）后调用此方法，
@@ -2137,11 +2372,6 @@ public protocol TacitEngineProtocol : AnyObject {
      * 使 `push_local_change` 正确路由后续变更到 store-and-forward。
      */
     func ffiMarkPeerOffline(peerId: String) throws 
-    
-    /**
-     * 网络状态；未启动返回 `None`。
-     */
-    func ffiNetworkStatus() throws  -> FfiNetworkStatus?
     
     /**
      * 通知网络状态变化。
@@ -2179,16 +2409,62 @@ public protocol TacitEngineProtocol : AnyObject {
     func ffiOpenDocumentWithContent(docId: String) throws  -> DocumentViewWithContent
     
     /**
-     * 本机 PeerId。
-     */
-    func ffiPeerId()  -> String
-    
-    /**
      * 处理依赖等待重试。
      *
      * 集成层应定期调用此方法（如每 1s）。
      */
     func ffiProcessPending() throws 
+    
+    /**
+     * 请求 fast-resume。
+     */
+    func ffiRequestFastResume() throws 
+    
+    /**
+     * 触发 Hot-Path 模式（Apple 设备短暂唤醒）。
+     */
+    func ffiTriggerHotPath() 
+    
+    /**
+     * 升级 peer 信任状态为 Trusted。
+     *
+     * FFI 宿主在完成 Noise 握手 / SAS 配对后调用此方法，
+     * 将 peer 从 Pending 升级为 Trusted，同时清除负缓存。
+     */
+    func ffiUpgradePeerTrust(peerId: String, devicePubkey: String) throws 
+    
+    /**
+     * 注册外部队听器（UniFFI 回调接口）。
+     *
+     * 平台层实现 `ForeignEventListener` trait，通过此方法注册。
+     * 事件以 JSON 字符串形式传递。
+     */
+    func registerForeignListener(listener: ForeignEventListener) 
+    
+    /**
+     * 加入受信任设备（参数为 64 字符 hex 的 Ed25519 公钥），返回其 PeerId。
+     */
+    func ffiAddTrustedDevice(ed25519PubkeyHex: String) throws  -> String
+    
+    /**
+     * 设置受信任设备的地址（`ip:port`）并开始连接。
+     */
+    func ffiConnectPeer(peerId: String, addr: String) throws 
+    
+    /**
+     * Current group key epoch (`0` before the first rotation).
+     */
+    func ffiGroupKeyEpoch() throws  -> UInt64
+    
+    /**
+     * 网络状态；未启动返回 `None`。
+     */
+    func ffiNetworkStatus() throws  -> FfiNetworkStatus?
+    
+    /**
+     * 本机 PeerId。
+     */
+    func ffiPeerId()  -> String
     
     /**
      * Hex relay admission secret derived from the current group key, or `None`
@@ -2197,11 +2473,6 @@ public protocol TacitEngineProtocol : AnyObject {
      * the old secret so the revoked device can no longer register.
      */
     func ffiRelayAdmissionSecretHex() throws  -> String?
-    
-    /**
-     * 请求 fast-resume。
-     */
-    func ffiRequestFastResume() throws 
     
     /**
      * 撤销设备（签名后同步到所有已配对设备）。
@@ -2240,86 +2511,87 @@ public protocol TacitEngineProtocol : AnyObject {
     func ffiStopNetwork() throws 
     
     /**
-     * 触发 Hot-Path 模式（Apple 设备短暂唤醒）。
-     */
-    func ffiTriggerHotPath() 
-    
-    /**
      * Peer ids of the devices this device currently trusts.
      */
     func ffiTrustedDevices() throws  -> [String]
     
     /**
-     * 升级 peer 信任状态为 Trusted。
-     *
-     * FFI 宿主在完成 Noise 握手 / SAS 配对后调用此方法，
-     * 将 peer 从 Pending 升级为 Trusted，同时清除负缓存。
+     * 发起方开始配对，返回二维码 JSON。`advertise_ip` 为空字符串时使用监听地址。
      */
-    func ffiUpgradePeerTrust(peerId: String, devicePubkey: String) throws 
+    func ffiBeginPairing(groupId: String, listenAddr: String, advertiseIp: String) throws  -> String
+    
+    /**
+     * 取消配对。
+     */
+    func ffiCancelPairing() 
+    
+    /**
+     * 提交比对结果（阻塞等待对端），双方确认时返回对端 PeerId。
+     */
+    func ffiFinishPairing(accept: Bool) throws  -> String?
+    
+    /**
+     * 响应方加入配对（阻塞），返回 SAS。
+     */
+    func ffiJoinPairing(qrJson: String, timeoutSecs: UInt32) throws  -> String
     
     /**
      * 发起方等待扫码设备（阻塞），返回 SAS。
      */
     func ffiWaitPairingPeer(timeoutSecs: UInt32) throws  -> String
     
-    /**
-     * 注册外部队听器（UniFFI 回调接口）。
-     *
-     * 平台层实现 `ForeignEventListener` trait，通过此方法注册。
-     * 事件以 JSON 字符串形式传递。
-     */
-    func registerForeignListener(listener: ForeignEventListener) 
-    
 }
-
 /**
  * Tacit 引擎：FFI 主入口。
  */
-open class TacitEngine:
-    TacitEngineProtocol {
-    fileprivate let pointer: UnsafeMutableRawPointer!
+open class TacitEngine: TacitEngineProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_tacit_ffi_fn_clone_tacitengine(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_tacit_ffi_fn_clone_tacitengine(self.handle, $0) }
     }
     // No primary constructor declared for this class.
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_tacit_ffi_fn_free_tacitengine(pointer, $0) }
+        try! rustCall { uniffi_tacit_ffi_fn_free_tacitengine(handle, $0) }
     }
 
     
@@ -2328,11 +2600,12 @@ open class TacitEngine:
      *
      * 已不推荐：请使用 `open_with_key_storage` / `open_with_secret_storage`。
      */
-public static func `open`(storePath: String, peerId: String)throws  -> TacitEngine {
-    return try  FfiConverterTypeTacitEngine.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
+public static func `open`(storePath: String, peerId: String)throws  -> TacitEngine  {
+    return try  FfiConverterTypeTacitEngine_lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
     uniffi_tacit_ffi_fn_constructor_tacitengine_open(
         FfiConverterString.lower(storePath),
-        FfiConverterString.lower(peerId),$0
+        FfiConverterString.lower(peerId),uniffiCallStatus
     )
 })
 }
@@ -2346,11 +2619,12 @@ public static func `open`(storePath: String, peerId: String)throws  -> TacitEngi
      *
      * `store_path` 为空表示内存数据库。私钥存放位置见 [`FfiKeyStorage`]。
      */
-public static func openWithKeyStorage(storePath: String, keyStorage: FfiKeyStorage)throws  -> TacitEngine {
-    return try  FfiConverterTypeTacitEngine.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
+public static func openWithKeyStorage(storePath: String, keyStorage: FfiKeyStorage)throws  -> TacitEngine  {
+    return try  FfiConverterTypeTacitEngine_lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
     uniffi_tacit_ffi_fn_constructor_tacitengine_open_with_key_storage(
         FfiConverterString.lower(storePath),
-        FfiConverterTypeFfiKeyStorage.lower(keyStorage),$0
+        FfiConverterTypeFfiKeyStorage_lower(keyStorage),uniffiCallStatus
     )
 })
 }
@@ -2358,11 +2632,12 @@ public static func openWithKeyStorage(storePath: String, keyStorage: FfiKeyStora
     /**
      * 打开引擎，私钥存放在宿主注入的安全存储中（iOS Keychain / Android Keystore）。
      */
-public static func openWithSecretStorage(storePath: String, storage: ForeignSecretStorage)throws  -> TacitEngine {
-    return try  FfiConverterTypeTacitEngine.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
+public static func openWithSecretStorage(storePath: String, storage: ForeignSecretStorage)throws  -> TacitEngine  {
+    return try  FfiConverterTypeTacitEngine_lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
     uniffi_tacit_ffi_fn_constructor_tacitengine_open_with_secret_storage(
         FfiConverterString.lower(storePath),
-        FfiConverterTypeForeignSecretStorage.lower(storage),$0
+        FfiConverterTypeForeignSecretStorage_lower(storage),uniffiCallStatus
     )
 })
 }
@@ -2370,48 +2645,17 @@ public static func openWithSecretStorage(storePath: String, storage: ForeignSecr
 
     
     /**
-     * 加入受信任设备（参数为 64 字符 hex 的 Ed25519 公钥），返回其 PeerId。
-     */
-open func ffiAddTrustedDevice(ed25519PubkeyHex: String)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_add_trusted_device(self.uniffiClonePointer(),
-        FfiConverterString.lower(ed25519PubkeyHex),$0
-    )
-})
-}
-    
-    /**
      * 应用用户编辑到 block。
      *
      * `edit_bytes`：Loro delta 编码。
      */
-open func ffiApplyUserEdit(docId: String, blockId: String, editBytes: Data)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_apply_user_edit(self.uniffiClonePointer(),
+open func ffiApplyUserEdit(docId: String, blockId: String, editBytes: Data)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_apply_user_edit(
+            self.uniffiCloneHandle(),
         FfiConverterString.lower(docId),
         FfiConverterString.lower(blockId),
-        FfiConverterData.lower(editBytes),$0
-    )
-}
-}
-    
-    /**
-     * 发起方开始配对，返回二维码 JSON。`advertise_ip` 为空字符串时使用监听地址。
-     */
-open func ffiBeginPairing(groupId: String, listenAddr: String, advertiseIp: String)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_begin_pairing(self.uniffiClonePointer(),
-        FfiConverterString.lower(groupId),
-        FfiConverterString.lower(listenAddr),
-        FfiConverterString.lower(advertiseIp),$0
-    )
-})
-}
-    
-    /**
-     * 取消配对。
-     */
-open func ffiCancelPairing() {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_cancel_pairing(self.uniffiClonePointer(),$0
+        FfiConverterData.lower(editBytes),uniffiCallStatus
     )
 }
 }
@@ -2422,33 +2666,26 @@ open func ffiCancelPairing() {try! rustCall() {
      * FFI 宿主应定期调用此方法（如每 5 分钟）以防止 sync_log 表无限增长。
      * `retention_secs`：保留时间（秒），0 表示立即清理所有已确认记录。
      */
-open func ffiCleanupSyncLog(retentionSecs: UInt64)throws  -> UInt64 {
-    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_cleanup_sync_log(self.uniffiClonePointer(),
-        FfiConverterUInt64.lower(retentionSecs),$0
+open func ffiCleanupSyncLog(retentionSecs: UInt64)throws  -> UInt64  {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_cleanup_sync_log(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(retentionSecs),uniffiCallStatus
     )
 })
 }
     
     /**
-     * 设置受信任设备的地址（`ip:port`）并开始连接。
-     */
-open func ffiConnectPeer(peerId: String, addr: String)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_connect_peer(self.uniffiClonePointer(),
-        FfiConverterString.lower(peerId),
-        FfiConverterString.lower(addr),$0
-    )
-}
-}
-    
-    /**
      * 创建 block。
      */
-open func ffiCreateBlock(docId: String, blockId: String, kind: String)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_create_block(self.uniffiClonePointer(),
+open func ffiCreateBlock(docId: String, blockId: String, kind: String)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_create_block(
+            self.uniffiCloneHandle(),
         FfiConverterString.lower(docId),
         FfiConverterString.lower(blockId),
-        FfiConverterString.lower(kind),$0
+        FfiConverterString.lower(kind),uniffiCallStatus
     )
 }
 }
@@ -2456,10 +2693,12 @@ open func ffiCreateBlock(docId: String, blockId: String, kind: String)throws  {t
     /**
      * 创建文档。
      */
-open func ffiCreateDocument(docId: String, kind: String)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_create_document(self.uniffiClonePointer(),
+open func ffiCreateDocument(docId: String, kind: String)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_create_document(
+            self.uniffiCloneHandle(),
         FfiConverterString.lower(docId),
-        FfiConverterString.lower(kind),$0
+        FfiConverterString.lower(kind),uniffiCallStatus
     )
 }
 }
@@ -2470,9 +2709,11 @@ open func ffiCreateDocument(docId: String, kind: String)throws  {try rustCallWit
      * 返回 FFI 友好的动作列表，集成层根据动作类型执行实际网络发送。
      * 集成层应定期调用此方法（如每 50ms）。
      */
-open func ffiDrainActions()throws  -> [FfiSyncAction] {
-    return try  FfiConverterSequenceTypeFfiSyncAction.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_drain_actions(self.uniffiClonePointer(),$0
+open func ffiDrainActions()throws  -> [FfiSyncAction]  {
+    return try  FfiConverterSequenceTypeFfiSyncAction.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_drain_actions(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -2480,30 +2721,23 @@ open func ffiDrainActions()throws  -> [FfiSyncAction] {
     /**
      * 退出 Hot-Path 模式。
      */
-open func ffiExitHotPath() {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_exit_hot_path(self.uniffiClonePointer(),$0
+open func ffiExitHotPath()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_exit_hot_path(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
-}
-    
-    /**
-     * 提交比对结果（阻塞等待对端），双方确认时返回对端 PeerId。
-     */
-open func ffiFinishPairing(accept: Bool)throws  -> String? {
-    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_finish_pairing(self.uniffiClonePointer(),
-        FfiConverterBool.lower(accept),$0
-    )
-})
 }
     
     /**
      * Persist all pending local edits now (call when the app moves to the
      * background). Returns the number of blocks written.
      */
-open func ffiFlush()throws  -> UInt64 {
-    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_flush(self.uniffiClonePointer(),$0
+open func ffiFlush()throws  -> UInt64  {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_flush(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -2513,11 +2747,13 @@ open func ffiFlush()throws  -> UInt64 {
      *
      * 返回 `render_bytes`（Text 为 UTF-8 文本，Todo/Log 为 JSON 数组）。
      */
-open func ffiGetBlockContent(docId: String, blockId: String)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_block_content(self.uniffiClonePointer(),
+open func ffiGetBlockContent(docId: String, blockId: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_block_content(
+            self.uniffiCloneHandle(),
         FfiConverterString.lower(docId),
-        FfiConverterString.lower(blockId),$0
+        FfiConverterString.lower(blockId),uniffiCallStatus
     )
 })
 }
@@ -2527,9 +2763,11 @@ open func ffiGetBlockContent(docId: String, blockId: String)throws  -> Data {
      *
      * 私钥永远不会离开 Rust 内存空间。
      */
-open func ffiGetDevicePublicInfo() -> FfiDevicePublicInfo? {
+open func ffiGetDevicePublicInfo() -> FfiDevicePublicInfo?  {
     return try!  FfiConverterOptionTypeFfiDevicePublicInfo.lift(try! rustCall() {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_device_public_info(self.uniffiClonePointer(),$0
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_device_public_info(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -2537,9 +2775,11 @@ open func ffiGetDevicePublicInfo() -> FfiDevicePublicInfo? {
     /**
      * 获取同步状态。
      */
-open func ffiGetSyncStatus()throws  -> SyncStatus {
-    return try  FfiConverterTypeSyncStatus.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_sync_status(self.uniffiClonePointer(),$0
+open func ffiGetSyncStatus()throws  -> SyncStatus  {
+    return try  FfiConverterTypeSyncStatus_lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_sync_status(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -2547,31 +2787,11 @@ open func ffiGetSyncStatus()throws  -> SyncStatus {
     /**
      * 获取 telemetry 快照（JSON 字符串）。
      */
-open func ffiGetTelemetrySnapshot()throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_telemetry_snapshot(self.uniffiClonePointer(),$0
-    )
-})
-}
-    
-    /**
-     * Current group key epoch (`0` before the first rotation).
-     */
-open func ffiGroupKeyEpoch()throws  -> UInt64 {
-    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_group_key_epoch(self.uniffiClonePointer(),$0
-    )
-})
-}
-    
-    /**
-     * 响应方加入配对（阻塞），返回 SAS。
-     */
-open func ffiJoinPairing(qrJson: String, timeoutSecs: UInt32)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_join_pairing(self.uniffiClonePointer(),
-        FfiConverterString.lower(qrJson),
-        FfiConverterUInt32.lower(timeoutSecs),$0
+open func ffiGetTelemetrySnapshot()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_get_telemetry_snapshot(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -2586,9 +2806,11 @@ open func ffiJoinPairing(qrJson: String, timeoutSecs: UInt32)throws  -> String {
      * 同时标记 acknowledged 是因为当前架构无对端 ack 协议——FFI 发送成功即视为投递完成
      * （at-most-once 合约，与 `SyncSession::drive_outbound` 一致）。
      */
-open func ffiMarkDelivered(entryId: String)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_mark_delivered(self.uniffiClonePointer(),
-        FfiConverterString.lower(entryId),$0
+open func ffiMarkDelivered(entryId: String)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_mark_delivered(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(entryId),uniffiCallStatus
     )
 }
 }
@@ -2599,21 +2821,13 @@ open func ffiMarkDelivered(entryId: String)throws  {try rustCallWithError(FfiCon
      * FFI 宿主在检测到 peer 断开连接后调用此方法，
      * 使 `push_local_change` 正确路由后续变更到 store-and-forward。
      */
-open func ffiMarkPeerOffline(peerId: String)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_mark_peer_offline(self.uniffiClonePointer(),
-        FfiConverterString.lower(peerId),$0
+open func ffiMarkPeerOffline(peerId: String)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_mark_peer_offline(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(peerId),uniffiCallStatus
     )
 }
-}
-    
-    /**
-     * 网络状态；未启动返回 `None`。
-     */
-open func ffiNetworkStatus()throws  -> FfiNetworkStatus? {
-    return try  FfiConverterOptionTypeFfiNetworkStatus.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_network_status(self.uniffiClonePointer(),$0
-    )
-})
 }
     
     /**
@@ -2622,10 +2836,12 @@ open func ffiNetworkStatus()throws  -> FfiNetworkStatus? {
      * `net_type`：`"lan"`、`"wan"` 或 `"offline"`。
      * 从离线恢复到 LAN/WAN 时自动触发 fast-resume。
      */
-open func ffiNotifyNetworkChanged(online: Bool, netType: String)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_notify_network_changed(self.uniffiClonePointer(),
+open func ffiNotifyNetworkChanged(online: Bool, netType: String)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_notify_network_changed(
+            self.uniffiCloneHandle(),
         FfiConverterBool.lower(online),
-        FfiConverterString.lower(netType),$0
+        FfiConverterString.lower(netType),uniffiCallStatus
     )
 }
 }
@@ -2633,9 +2849,11 @@ open func ffiNotifyNetworkChanged(online: Bool, netType: String)throws  {try rus
     /**
      * 通知 peer 上线。
      */
-open func ffiOnPeerOnline(peerId: String)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_on_peer_online(self.uniffiClonePointer(),
-        FfiConverterString.lower(peerId),$0
+open func ffiOnPeerOnline(peerId: String)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_on_peer_online(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(peerId),uniffiCallStatus
     )
 }
 }
@@ -2647,10 +2865,12 @@ open func ffiOnPeerOnline(peerId: String)throws  {try rustCallWithError(FfiConve
      * 将 peer summary 喂入引擎，使 `peer_states` 标记该 peer 为 online。
      * 这是 `push_local_change` 能直接发送 SendData（而非走 store-and-forward）的前提。
      */
-open func ffiOnPeerSummary(peerId: String, online: Bool)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_on_peer_summary(self.uniffiClonePointer(),
+open func ffiOnPeerSummary(peerId: String, online: Bool)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_on_peer_summary(
+            self.uniffiCloneHandle(),
         FfiConverterString.lower(peerId),
-        FfiConverterBool.lower(online),$0
+        FfiConverterBool.lower(online),uniffiCallStatus
     )
 }
 }
@@ -2658,10 +2878,12 @@ open func ffiOnPeerSummary(peerId: String, online: Bool)throws  {try rustCallWit
     /**
      * 打开文档，返回视图。
      */
-open func ffiOpenDocument(docId: String)throws  -> DocumentView {
-    return try  FfiConverterTypeDocumentView.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_open_document(self.uniffiClonePointer(),
-        FfiConverterString.lower(docId),$0
+open func ffiOpenDocument(docId: String)throws  -> DocumentView  {
+    return try  FfiConverterTypeDocumentView_lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_open_document(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(docId),uniffiCallStatus
     )
 })
 }
@@ -2672,20 +2894,12 @@ open func ffiOpenDocument(docId: String)throws  -> DocumentView {
      * 与 `ffi_open_document` 不同，此方法一次性返回所有 block 的渲染数据，
      * 移动端无需再逐个调用 `ffi_get_block_content`，减少 FFI 调用开销。
      */
-open func ffiOpenDocumentWithContent(docId: String)throws  -> DocumentViewWithContent {
-    return try  FfiConverterTypeDocumentViewWithContent.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_open_document_with_content(self.uniffiClonePointer(),
-        FfiConverterString.lower(docId),$0
-    )
-})
-}
-    
-    /**
-     * 本机 PeerId。
-     */
-open func ffiPeerId() -> String {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_peer_id(self.uniffiClonePointer(),$0
+open func ffiOpenDocumentWithContent(docId: String)throws  -> DocumentViewWithContent  {
+    return try  FfiConverterTypeDocumentViewWithContent_lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_open_document_with_content(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(docId),uniffiCallStatus
     )
 })
 }
@@ -2695,104 +2909,21 @@ open func ffiPeerId() -> String {
      *
      * 集成层应定期调用此方法（如每 1s）。
      */
-open func ffiProcessPending()throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_process_pending(self.uniffiClonePointer(),$0
+open func ffiProcessPending()throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_process_pending(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
-}
-    
-    /**
-     * Hex relay admission secret derived from the current group key, or `None`
-     * before the first rotation. After a device is revoked the group key rotates;
-     * write this value to the relay's secret file (the relay reloads it) and remove
-     * the old secret so the revoked device can no longer register.
-     */
-open func ffiRelayAdmissionSecretHex()throws  -> String? {
-    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_relay_admission_secret_hex(self.uniffiClonePointer(),$0
-    )
-})
 }
     
     /**
      * 请求 fast-resume。
      */
-open func ffiRequestFastResume()throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_request_fast_resume(self.uniffiClonePointer(),$0
-    )
-}
-}
-    
-    /**
-     * 撤销设备（签名后同步到所有已配对设备）。
-     */
-open func ffiRevokeDevice(peerId: String)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_revoke_device(self.uniffiClonePointer(),
-        FfiConverterString.lower(peerId),$0
-    )
-}
-}
-    
-    /**
-     * Register the host-driven BLE stack (before `ffi_start_network`).
-     */
-open func ffiSetBleHost(bridge: BleHostBridge) {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_set_ble_host(self.uniffiClonePointer(),
-        FfiConverterTypeBleHostBridge.lower(bridge),$0
-    )
-}
-}
-    
-    /**
-     * Set a trusted device's phone number for the SMS path.
-     */
-open func ffiSetPeerPhone(peerId: String, number: String)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_set_peer_phone(self.uniffiClonePointer(),
-        FfiConverterString.lower(peerId),
-        FfiConverterString.lower(number),$0
-    )
-}
-}
-    
-    /**
-     * Register the host SMS stack (before `ffi_start_network`).
-     */
-open func ffiSetSmsHost(host: ForeignSmsHost) {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_set_sms_host(self.uniffiClonePointer(),
-        FfiConverterTypeForeignSmsHost.lower(host),$0
-    )
-}
-}
-    
-    /**
-     * Hand a received SMS to Tacit. Returns `true` if it was a Tacit SMS (do
-     * not show it to the user); `false` otherwise or when the SMS path is off.
-     */
-open func ffiSmsReceived(from: String, payload: FfiSmsPayload) -> Bool {
-    return try!  FfiConverterBool.lift(try! rustCall() {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_sms_received(self.uniffiClonePointer(),
-        FfiConverterString.lower(from),
-        FfiConverterTypeFfiSmsPayload.lower(payload),$0
-    )
-})
-}
-    
-    /**
-     * 启动网络，返回实际监听地址（`ip:port`）。
-     */
-open func ffiStartNetwork(config: FfiNetworkConfig)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_start_network(self.uniffiClonePointer(),
-        FfiConverterTypeFfiNetworkConfig.lower(config),$0
-    )
-})
-}
-    
-    /**
-     * 优雅停止网络。
-     */
-open func ffiStopNetwork()throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_stop_network(self.uniffiClonePointer(),$0
+open func ffiRequestFastResume()throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_request_fast_resume(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
@@ -2800,20 +2931,12 @@ open func ffiStopNetwork()throws  {try rustCallWithError(FfiConverterTypeTacitFf
     /**
      * 触发 Hot-Path 模式（Apple 设备短暂唤醒）。
      */
-open func ffiTriggerHotPath() {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_trigger_hot_path(self.uniffiClonePointer(),$0
+open func ffiTriggerHotPath()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_trigger_hot_path(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
-}
-    
-    /**
-     * Peer ids of the devices this device currently trusts.
-     */
-open func ffiTrustedDevices()throws  -> [String] {
-    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_trusted_devices(self.uniffiClonePointer(),$0
-    )
-})
 }
     
     /**
@@ -2822,23 +2945,14 @@ open func ffiTrustedDevices()throws  -> [String] {
      * FFI 宿主在完成 Noise 握手 / SAS 配对后调用此方法，
      * 将 peer 从 Pending 升级为 Trusted，同时清除负缓存。
      */
-open func ffiUpgradePeerTrust(peerId: String, devicePubkey: String)throws  {try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_upgrade_peer_trust(self.uniffiClonePointer(),
+open func ffiUpgradePeerTrust(peerId: String, devicePubkey: String)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_upgrade_peer_trust(
+            self.uniffiCloneHandle(),
         FfiConverterString.lower(peerId),
-        FfiConverterString.lower(devicePubkey),$0
+        FfiConverterString.lower(devicePubkey),uniffiCallStatus
     )
 }
-}
-    
-    /**
-     * 发起方等待扫码设备（阻塞），返回 SAS。
-     */
-open func ffiWaitPairingPeer(timeoutSecs: UInt32)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError.lift) {
-    uniffi_tacit_ffi_fn_method_tacitengine_ffi_wait_pairing_peer(self.uniffiClonePointer(),
-        FfiConverterUInt32.lower(timeoutSecs),$0
-    )
-})
 }
     
     /**
@@ -2847,72 +2961,310 @@ open func ffiWaitPairingPeer(timeoutSecs: UInt32)throws  -> String {
      * 平台层实现 `ForeignEventListener` trait，通过此方法注册。
      * 事件以 JSON 字符串形式传递。
      */
-open func registerForeignListener(listener: ForeignEventListener) {try! rustCall() {
-    uniffi_tacit_ffi_fn_method_tacitengine_register_foreign_listener(self.uniffiClonePointer(),
-        FfiConverterTypeForeignEventListener.lower(listener),$0
+open func registerForeignListener(listener: ForeignEventListener)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_register_foreign_listener(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeForeignEventListener_lower(listener),uniffiCallStatus
     )
 }
 }
     
-
+    /**
+     * 加入受信任设备（参数为 64 字符 hex 的 Ed25519 公钥），返回其 PeerId。
+     */
+open func ffiAddTrustedDevice(ed25519PubkeyHex: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_add_trusted_device(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(ed25519PubkeyHex),uniffiCallStatus
+    )
+})
 }
+    
+    /**
+     * 设置受信任设备的地址（`ip:port`）并开始连接。
+     */
+open func ffiConnectPeer(peerId: String, addr: String)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_connect_peer(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(peerId),
+        FfiConverterString.lower(addr),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Current group key epoch (`0` before the first rotation).
+     */
+open func ffiGroupKeyEpoch()throws  -> UInt64  {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_group_key_epoch(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * 网络状态；未启动返回 `None`。
+     */
+open func ffiNetworkStatus()throws  -> FfiNetworkStatus?  {
+    return try  FfiConverterOptionTypeFfiNetworkStatus.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_network_status(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * 本机 PeerId。
+     */
+open func ffiPeerId() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_peer_id(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Hex relay admission secret derived from the current group key, or `None`
+     * before the first rotation. After a device is revoked the group key rotates;
+     * write this value to the relay's secret file (the relay reloads it) and remove
+     * the old secret so the revoked device can no longer register.
+     */
+open func ffiRelayAdmissionSecretHex()throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_relay_admission_secret_hex(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * 撤销设备（签名后同步到所有已配对设备）。
+     */
+open func ffiRevokeDevice(peerId: String)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_revoke_device(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(peerId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Register the host-driven BLE stack (before `ffi_start_network`).
+     */
+open func ffiSetBleHost(bridge: BleHostBridge)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_set_ble_host(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeBleHostBridge_lower(bridge),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Set a trusted device's phone number for the SMS path.
+     */
+open func ffiSetPeerPhone(peerId: String, number: String)throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_set_peer_phone(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(peerId),
+        FfiConverterString.lower(number),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Register the host SMS stack (before `ffi_start_network`).
+     */
+open func ffiSetSmsHost(host: ForeignSmsHost)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_set_sms_host(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeForeignSmsHost_lower(host),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Hand a received SMS to Tacit. Returns `true` if it was a Tacit SMS (do
+     * not show it to the user); `false` otherwise or when the SMS path is off.
+     */
+open func ffiSmsReceived(from: String, payload: FfiSmsPayload) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_sms_received(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(from),
+        FfiConverterTypeFfiSmsPayload_lower(payload),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * 启动网络，返回实际监听地址（`ip:port`）。
+     */
+open func ffiStartNetwork(config: FfiNetworkConfig)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_start_network(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFfiNetworkConfig_lower(config),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * 优雅停止网络。
+     */
+open func ffiStopNetwork()throws   {try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_stop_network(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Peer ids of the devices this device currently trusts.
+     */
+open func ffiTrustedDevices()throws  -> [String]  {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_trusted_devices(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * 发起方开始配对，返回二维码 JSON。`advertise_ip` 为空字符串时使用监听地址。
+     */
+open func ffiBeginPairing(groupId: String, listenAddr: String, advertiseIp: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_begin_pairing(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(groupId),
+        FfiConverterString.lower(listenAddr),
+        FfiConverterString.lower(advertiseIp),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * 取消配对。
+     */
+open func ffiCancelPairing()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_cancel_pairing(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * 提交比对结果（阻塞等待对端），双方确认时返回对端 PeerId。
+     */
+open func ffiFinishPairing(accept: Bool)throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_finish_pairing(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(accept),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * 响应方加入配对（阻塞），返回 SAS。
+     */
+open func ffiJoinPairing(qrJson: String, timeoutSecs: UInt32)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_join_pairing(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(qrJson),
+        FfiConverterUInt32.lower(timeoutSecs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * 发起方等待扫码设备（阻塞），返回 SAS。
+     */
+open func ffiWaitPairingPeer(timeoutSecs: UInt32)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeTacitFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_tacit_ffi_fn_method_tacitengine_ffi_wait_pairing_peer(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt32.lower(timeoutSecs),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+}
+
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeTacitEngine: FfiConverter {
-
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = TacitEngine
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> TacitEngine {
-        return TacitEngine(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> TacitEngine {
+        return TacitEngine(unsafeFromHandle: handle)
     }
 
-    public static func lower(_ value: TacitEngine) -> UnsafeMutableRawPointer {
-        return value.uniffiClonePointer()
+    public static func lower(_ value: TacitEngine) -> UInt64 {
+        return value.uniffiCloneHandle()
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TacitEngine {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: TacitEngine, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTacitEngine_lift(_ pointer: UnsafeMutableRawPointer) throws -> TacitEngine {
-    return try FfiConverterTypeTacitEngine.lift(pointer)
+public func FfiConverterTypeTacitEngine_lift(_ handle: UInt64) throws -> TacitEngine {
+    return try FfiConverterTypeTacitEngine.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTacitEngine_lower(_ value: TacitEngine) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeTacitEngine_lower(_ value: TacitEngine) -> UInt64 {
     return FfiConverterTypeTacitEngine.lower(value)
 }
+
+
 
 
 /**
  * 文档视图。
  */
-public struct DocumentView {
+public struct DocumentView: Equatable, Hashable {
     /**
      * 文档 ID。
      */
@@ -2950,35 +3302,15 @@ public struct DocumentView {
         self.blockIds = blockIds
         self.frontierJson = frontierJson
     }
+
+    
+
+    
 }
 
-
-
-extension DocumentView: Equatable, Hashable {
-    public static func ==(lhs: DocumentView, rhs: DocumentView) -> Bool {
-        if lhs.docId != rhs.docId {
-            return false
-        }
-        if lhs.kind != rhs.kind {
-            return false
-        }
-        if lhs.blockIds != rhs.blockIds {
-            return false
-        }
-        if lhs.frontierJson != rhs.frontierJson {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(docId)
-        hasher.combine(kind)
-        hasher.combine(blockIds)
-        hasher.combine(frontierJson)
-    }
-}
-
+#if compiler(>=6)
+extension DocumentView: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3013,7 +3345,7 @@ public func FfiConverterTypeDocumentView_lift(_ buf: RustBuffer) throws -> Docum
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDocumentView_lower(_ value: DocumentView) -> RustBuffer {
+@Sendable public func FfiConverterTypeDocumentView_lower(_ value: DocumentView) -> RustBuffer {
     return FfiConverterTypeDocumentView.lower(value)
 }
 
@@ -3024,7 +3356,7 @@ public func FfiConverterTypeDocumentView_lower(_ value: DocumentView) -> RustBuf
  * 与 `DocumentView` 不同，此结构包含所有 block 的渲染数据，
  * 移动端无需再逐个调用 `ffi_get_block_content`，减少 FFI 调用开销。
  */
-public struct DocumentViewWithContent {
+public struct DocumentViewWithContent: Equatable, Hashable {
     /**
      * 文档 ID。
      */
@@ -3070,39 +3402,15 @@ public struct DocumentViewWithContent {
         self.frontierJson = frontierJson
         self.blocks = blocks
     }
+
+    
+
+    
 }
 
-
-
-extension DocumentViewWithContent: Equatable, Hashable {
-    public static func ==(lhs: DocumentViewWithContent, rhs: DocumentViewWithContent) -> Bool {
-        if lhs.docId != rhs.docId {
-            return false
-        }
-        if lhs.kind != rhs.kind {
-            return false
-        }
-        if lhs.blockIds != rhs.blockIds {
-            return false
-        }
-        if lhs.frontierJson != rhs.frontierJson {
-            return false
-        }
-        if lhs.blocks != rhs.blocks {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(docId)
-        hasher.combine(kind)
-        hasher.combine(blockIds)
-        hasher.combine(frontierJson)
-        hasher.combine(blocks)
-    }
-}
-
+#if compiler(>=6)
+extension DocumentViewWithContent: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3139,7 +3447,7 @@ public func FfiConverterTypeDocumentViewWithContent_lift(_ buf: RustBuffer) thro
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDocumentViewWithContent_lower(_ value: DocumentViewWithContent) -> RustBuffer {
+@Sendable public func FfiConverterTypeDocumentViewWithContent_lower(_ value: DocumentViewWithContent) -> RustBuffer {
     return FfiConverterTypeDocumentViewWithContent.lower(value)
 }
 
@@ -3147,7 +3455,7 @@ public func FfiConverterTypeDocumentViewWithContent_lower(_ value: DocumentViewW
 /**
  * An advertisement the host should broadcast.
  */
-public struct FfiBleAdvertisement {
+public struct FfiBleAdvertisement: Equatable, Hashable {
     /**
      * The Tacit service UUID (canonical string form).
      */
@@ -3177,31 +3485,15 @@ public struct FfiBleAdvertisement {
         self.tagUuid = tagUuid
         self.mode = mode
     }
+
+    
+
+    
 }
 
-
-
-extension FfiBleAdvertisement: Equatable, Hashable {
-    public static func ==(lhs: FfiBleAdvertisement, rhs: FfiBleAdvertisement) -> Bool {
-        if lhs.serviceUuid != rhs.serviceUuid {
-            return false
-        }
-        if lhs.tagUuid != rhs.tagUuid {
-            return false
-        }
-        if lhs.mode != rhs.mode {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(serviceUuid)
-        hasher.combine(tagUuid)
-        hasher.combine(mode)
-    }
-}
-
+#if compiler(>=6)
+extension FfiBleAdvertisement: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3234,7 +3526,7 @@ public func FfiConverterTypeFfiBleAdvertisement_lift(_ buf: RustBuffer) throws -
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiBleAdvertisement_lower(_ value: FfiBleAdvertisement) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiBleAdvertisement_lower(_ value: FfiBleAdvertisement) -> RustBuffer {
     return FfiConverterTypeFfiBleAdvertisement.lower(value)
 }
 
@@ -3242,7 +3534,7 @@ public func FfiConverterTypeFfiBleAdvertisement_lower(_ value: FfiBleAdvertiseme
 /**
  * BLE path settings (FFI).
  */
-public struct FfiBleConfig {
+public struct FfiBleConfig: Equatable, Hashable {
     /**
      * Use the native backend compiled into the library instead of a
      * registered [`BleHostBridge`].
@@ -3282,35 +3574,15 @@ public struct FfiBleConfig {
         self.scanMode = scanMode
         self.maxLinks = maxLinks
     }
+
+    
+
+    
 }
 
-
-
-extension FfiBleConfig: Equatable, Hashable {
-    public static func ==(lhs: FfiBleConfig, rhs: FfiBleConfig) -> Bool {
-        if lhs.native != rhs.native {
-            return false
-        }
-        if lhs.advertiseMode != rhs.advertiseMode {
-            return false
-        }
-        if lhs.scanMode != rhs.scanMode {
-            return false
-        }
-        if lhs.maxLinks != rhs.maxLinks {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(native)
-        hasher.combine(advertiseMode)
-        hasher.combine(scanMode)
-        hasher.combine(maxLinks)
-    }
-}
-
+#if compiler(>=6)
+extension FfiBleConfig: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3345,7 +3617,7 @@ public func FfiConverterTypeFfiBleConfig_lift(_ buf: RustBuffer) throws -> FfiBl
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiBleConfig_lower(_ value: FfiBleConfig) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiBleConfig_lower(_ value: FfiBleConfig) -> RustBuffer {
     return FfiConverterTypeFfiBleConfig.lower(value)
 }
 
@@ -3353,7 +3625,7 @@ public func FfiConverterTypeFfiBleConfig_lower(_ value: FfiBleConfig) -> RustBuf
 /**
  * A scan the host should run.
  */
-public struct FfiBleScan {
+public struct FfiBleScan: Equatable, Hashable {
     /**
      * Report only advertisements carrying this service UUID.
      */
@@ -3375,27 +3647,15 @@ public struct FfiBleScan {
         self.serviceUuid = serviceUuid
         self.mode = mode
     }
+
+    
+
+    
 }
 
-
-
-extension FfiBleScan: Equatable, Hashable {
-    public static func ==(lhs: FfiBleScan, rhs: FfiBleScan) -> Bool {
-        if lhs.serviceUuid != rhs.serviceUuid {
-            return false
-        }
-        if lhs.mode != rhs.mode {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(serviceUuid)
-        hasher.combine(mode)
-    }
-}
-
+#if compiler(>=6)
+extension FfiBleScan: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3426,7 +3686,7 @@ public func FfiConverterTypeFfiBleScan_lift(_ buf: RustBuffer) throws -> FfiBleS
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiBleScan_lower(_ value: FfiBleScan) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiBleScan_lower(_ value: FfiBleScan) -> RustBuffer {
     return FfiConverterTypeFfiBleScan.lower(value)
 }
 
@@ -3436,7 +3696,7 @@ public func FfiConverterTypeFfiBleScan_lower(_ value: FfiBleScan) -> RustBuffer 
  *
  * 用于 `DocumentViewWithContent`，移动端无需再逐个调用 `ffi_get_block_content`。
  */
-public struct FfiBlockContent {
+public struct FfiBlockContent: Equatable, Hashable {
     /**
      * Block ID。
      */
@@ -3466,31 +3726,15 @@ public struct FfiBlockContent {
         self.kind = kind
         self.renderBytes = renderBytes
     }
+
+    
+
+    
 }
 
-
-
-extension FfiBlockContent: Equatable, Hashable {
-    public static func ==(lhs: FfiBlockContent, rhs: FfiBlockContent) -> Bool {
-        if lhs.blockId != rhs.blockId {
-            return false
-        }
-        if lhs.kind != rhs.kind {
-            return false
-        }
-        if lhs.renderBytes != rhs.renderBytes {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(blockId)
-        hasher.combine(kind)
-        hasher.combine(renderBytes)
-    }
-}
-
+#if compiler(>=6)
+extension FfiBlockContent: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3523,7 +3767,7 @@ public func FfiConverterTypeFfiBlockContent_lift(_ buf: RustBuffer) throws -> Ff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiBlockContent_lower(_ value: FfiBlockContent) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiBlockContent_lower(_ value: FfiBlockContent) -> RustBuffer {
     return FfiConverterTypeFfiBlockContent.lower(value)
 }
 
@@ -3533,7 +3777,7 @@ public func FfiConverterTypeFfiBlockContent_lower(_ value: FfiBlockContent) -> R
  *
  * 只包含公钥和 PeerId，不暴露任何私钥。
  */
-public struct FfiDevicePublicInfo {
+public struct FfiDevicePublicInfo: Equatable, Hashable {
     /**
      * Ed25519 验证公钥（32 字节）。
      */
@@ -3563,31 +3807,15 @@ public struct FfiDevicePublicInfo {
         self.staticPublic = staticPublic
         self.peerId = peerId
     }
+
+    
+
+    
 }
 
-
-
-extension FfiDevicePublicInfo: Equatable, Hashable {
-    public static func ==(lhs: FfiDevicePublicInfo, rhs: FfiDevicePublicInfo) -> Bool {
-        if lhs.verifyingKey != rhs.verifyingKey {
-            return false
-        }
-        if lhs.staticPublic != rhs.staticPublic {
-            return false
-        }
-        if lhs.peerId != rhs.peerId {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(verifyingKey)
-        hasher.combine(staticPublic)
-        hasher.combine(peerId)
-    }
-}
-
+#if compiler(>=6)
+extension FfiDevicePublicInfo: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3620,7 +3848,7 @@ public func FfiConverterTypeFfiDevicePublicInfo_lift(_ buf: RustBuffer) throws -
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiDevicePublicInfo_lower(_ value: FfiDevicePublicInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiDevicePublicInfo_lower(_ value: FfiDevicePublicInfo) -> RustBuffer {
     return FfiConverterTypeFfiDevicePublicInfo.lower(value)
 }
 
@@ -3628,7 +3856,7 @@ public func FfiConverterTypeFfiDevicePublicInfo_lower(_ value: FfiDevicePublicIn
 /**
  * 联网配置（FFI）。
  */
-public struct FfiNetworkConfig {
+public struct FfiNetworkConfig: Equatable, Hashable {
     /**
      * 监听地址，例如 `"0.0.0.0:0"`。
      */
@@ -3694,47 +3922,15 @@ public struct FfiNetworkConfig {
         self.ble = ble
         self.sms = sms
     }
+
+    
+
+    
 }
 
-
-
-extension FfiNetworkConfig: Equatable, Hashable {
-    public static func ==(lhs: FfiNetworkConfig, rhs: FfiNetworkConfig) -> Bool {
-        if lhs.listenAddr != rhs.listenAddr {
-            return false
-        }
-        if lhs.groupId != rhs.groupId {
-            return false
-        }
-        if lhs.relayAddr != rhs.relayAddr {
-            return false
-        }
-        if lhs.relayCertDerHex != rhs.relayCertDerHex {
-            return false
-        }
-        if lhs.relaySecretHex != rhs.relaySecretHex {
-            return false
-        }
-        if lhs.ble != rhs.ble {
-            return false
-        }
-        if lhs.sms != rhs.sms {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(listenAddr)
-        hasher.combine(groupId)
-        hasher.combine(relayAddr)
-        hasher.combine(relayCertDerHex)
-        hasher.combine(relaySecretHex)
-        hasher.combine(ble)
-        hasher.combine(sms)
-    }
-}
-
+#if compiler(>=6)
+extension FfiNetworkConfig: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3775,7 +3971,7 @@ public func FfiConverterTypeFfiNetworkConfig_lift(_ buf: RustBuffer) throws -> F
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiNetworkConfig_lower(_ value: FfiNetworkConfig) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiNetworkConfig_lower(_ value: FfiNetworkConfig) -> RustBuffer {
     return FfiConverterTypeFfiNetworkConfig.lower(value)
 }
 
@@ -3783,7 +3979,7 @@ public func FfiConverterTypeFfiNetworkConfig_lower(_ value: FfiNetworkConfig) ->
 /**
  * 网络状态（FFI）。
  */
-public struct FfiNetworkStatus {
+public struct FfiNetworkStatus: Equatable, Hashable {
     /**
      * 实际监听地址。
      */
@@ -3853,51 +4049,15 @@ public struct FfiNetworkStatus {
         self.blePeers = blePeers
         self.smsPeers = smsPeers
     }
+
+    
+
+    
 }
 
-
-
-extension FfiNetworkStatus: Equatable, Hashable {
-    public static func ==(lhs: FfiNetworkStatus, rhs: FfiNetworkStatus) -> Bool {
-        if lhs.localAddr != rhs.localAddr {
-            return false
-        }
-        if lhs.connectedPeers != rhs.connectedPeers {
-            return false
-        }
-        if lhs.knownPeers != rhs.knownPeers {
-            return false
-        }
-        if lhs.pendingActions != rhs.pendingActions {
-            return false
-        }
-        if lhs.relayPeers != rhs.relayPeers {
-            return false
-        }
-        if lhs.relayConnected != rhs.relayConnected {
-            return false
-        }
-        if lhs.blePeers != rhs.blePeers {
-            return false
-        }
-        if lhs.smsPeers != rhs.smsPeers {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(localAddr)
-        hasher.combine(connectedPeers)
-        hasher.combine(knownPeers)
-        hasher.combine(pendingActions)
-        hasher.combine(relayPeers)
-        hasher.combine(relayConnected)
-        hasher.combine(blePeers)
-        hasher.combine(smsPeers)
-    }
-}
-
+#if compiler(>=6)
+extension FfiNetworkStatus: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -3940,7 +4100,7 @@ public func FfiConverterTypeFfiNetworkStatus_lift(_ buf: RustBuffer) throws -> F
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiNetworkStatus_lower(_ value: FfiNetworkStatus) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiNetworkStatus_lower(_ value: FfiNetworkStatus) -> RustBuffer {
     return FfiConverterTypeFfiNetworkStatus.lower(value)
 }
 
@@ -3948,7 +4108,7 @@ public func FfiConverterTypeFfiNetworkStatus_lower(_ value: FfiNetworkStatus) ->
 /**
  * A trusted device's phone number.
  */
-public struct FfiPeerPhone {
+public struct FfiPeerPhone: Equatable, Hashable {
     /**
      * The device.
      */
@@ -3970,27 +4130,15 @@ public struct FfiPeerPhone {
         self.peerId = peerId
         self.number = number
     }
+
+    
+
+    
 }
 
-
-
-extension FfiPeerPhone: Equatable, Hashable {
-    public static func ==(lhs: FfiPeerPhone, rhs: FfiPeerPhone) -> Bool {
-        if lhs.peerId != rhs.peerId {
-            return false
-        }
-        if lhs.number != rhs.number {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(peerId)
-        hasher.combine(number)
-    }
-}
-
+#if compiler(>=6)
+extension FfiPeerPhone: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -4021,7 +4169,7 @@ public func FfiConverterTypeFfiPeerPhone_lift(_ buf: RustBuffer) throws -> FfiPe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiPeerPhone_lower(_ value: FfiPeerPhone) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiPeerPhone_lower(_ value: FfiPeerPhone) -> RustBuffer {
     return FfiConverterTypeFfiPeerPhone.lower(value)
 }
 
@@ -4029,7 +4177,7 @@ public func FfiConverterTypeFfiPeerPhone_lower(_ value: FfiPeerPhone) -> RustBuf
 /**
  * 请求 delta 动作（对应 SyncAction::RequestDelta）。
  */
-public struct FfiRequestDeltaAction {
+public struct FfiRequestDeltaAction: Equatable, Hashable {
     /**
      * Device (peer) this refers to.
      */
@@ -4075,39 +4223,15 @@ public struct FfiRequestDeltaAction {
         self.sinceJson = sinceJson
         self.priority = priority
     }
+
+    
+
+    
 }
 
-
-
-extension FfiRequestDeltaAction: Equatable, Hashable {
-    public static func ==(lhs: FfiRequestDeltaAction, rhs: FfiRequestDeltaAction) -> Bool {
-        if lhs.peerId != rhs.peerId {
-            return false
-        }
-        if lhs.docId != rhs.docId {
-            return false
-        }
-        if lhs.blockId != rhs.blockId {
-            return false
-        }
-        if lhs.sinceJson != rhs.sinceJson {
-            return false
-        }
-        if lhs.priority != rhs.priority {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(peerId)
-        hasher.combine(docId)
-        hasher.combine(blockId)
-        hasher.combine(sinceJson)
-        hasher.combine(priority)
-    }
-}
-
+#if compiler(>=6)
+extension FfiRequestDeltaAction: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -4144,7 +4268,7 @@ public func FfiConverterTypeFfiRequestDeltaAction_lift(_ buf: RustBuffer) throws
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiRequestDeltaAction_lower(_ value: FfiRequestDeltaAction) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiRequestDeltaAction_lower(_ value: FfiRequestDeltaAction) -> RustBuffer {
     return FfiConverterTypeFfiRequestDeltaAction.lower(value)
 }
 
@@ -4152,7 +4276,7 @@ public func FfiConverterTypeFfiRequestDeltaAction_lower(_ value: FfiRequestDelta
 /**
  * 发送控制消息动作（对应 SyncAction::SendControl）。
  */
-public struct FfiSendControlAction {
+public struct FfiSendControlAction: Equatable, Hashable {
     /**
      * Device (peer) this refers to.
      */
@@ -4182,31 +4306,15 @@ public struct FfiSendControlAction {
         self.msgJson = msgJson
         self.priority = priority
     }
+
+    
+
+    
 }
 
-
-
-extension FfiSendControlAction: Equatable, Hashable {
-    public static func ==(lhs: FfiSendControlAction, rhs: FfiSendControlAction) -> Bool {
-        if lhs.peerId != rhs.peerId {
-            return false
-        }
-        if lhs.msgJson != rhs.msgJson {
-            return false
-        }
-        if lhs.priority != rhs.priority {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(peerId)
-        hasher.combine(msgJson)
-        hasher.combine(priority)
-    }
-}
-
+#if compiler(>=6)
+extension FfiSendControlAction: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -4239,7 +4347,7 @@ public func FfiConverterTypeFfiSendControlAction_lift(_ buf: RustBuffer) throws 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiSendControlAction_lower(_ value: FfiSendControlAction) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiSendControlAction_lower(_ value: FfiSendControlAction) -> RustBuffer {
     return FfiConverterTypeFfiSendControlAction.lower(value)
 }
 
@@ -4247,7 +4355,7 @@ public func FfiConverterTypeFfiSendControlAction_lower(_ value: FfiSendControlAc
 /**
  * 发送数据动作（对应 SyncAction::SendData）。
  */
-public struct FfiSendDataAction {
+public struct FfiSendDataAction: Equatable, Hashable {
     /**
      * Device (peer) this refers to.
      */
@@ -4313,47 +4421,15 @@ public struct FfiSendDataAction {
         self.path = path
         self.entryId = entryId
     }
+
+    
+
+    
 }
 
-
-
-extension FfiSendDataAction: Equatable, Hashable {
-    public static func ==(lhs: FfiSendDataAction, rhs: FfiSendDataAction) -> Bool {
-        if lhs.peerId != rhs.peerId {
-            return false
-        }
-        if lhs.docId != rhs.docId {
-            return false
-        }
-        if lhs.blockId != rhs.blockId {
-            return false
-        }
-        if lhs.data != rhs.data {
-            return false
-        }
-        if lhs.priority != rhs.priority {
-            return false
-        }
-        if lhs.path != rhs.path {
-            return false
-        }
-        if lhs.entryId != rhs.entryId {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(peerId)
-        hasher.combine(docId)
-        hasher.combine(blockId)
-        hasher.combine(data)
-        hasher.combine(priority)
-        hasher.combine(path)
-        hasher.combine(entryId)
-    }
-}
-
+#if compiler(>=6)
+extension FfiSendDataAction: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -4394,7 +4470,7 @@ public func FfiConverterTypeFfiSendDataAction_lift(_ buf: RustBuffer) throws -> 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiSendDataAction_lower(_ value: FfiSendDataAction) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiSendDataAction_lower(_ value: FfiSendDataAction) -> RustBuffer {
     return FfiConverterTypeFfiSendDataAction.lower(value)
 }
 
@@ -4402,7 +4478,7 @@ public func FfiConverterTypeFfiSendDataAction_lower(_ value: FfiSendDataAction) 
 /**
  * SMS path settings (FFI). Zero values select the defaults.
  */
-public struct FfiSmsConfig {
+public struct FfiSmsConfig: Equatable, Hashable {
     /**
      * Encoding of outbound SMS.
      */
@@ -4466,47 +4542,15 @@ public struct FfiSmsConfig {
         self.offlineAfterSecs = offlineAfterSecs
         self.peers = peers
     }
+
+    
+
+    
 }
 
-
-
-extension FfiSmsConfig: Equatable, Hashable {
-    public static func ==(lhs: FfiSmsConfig, rhs: FfiSmsConfig) -> Bool {
-        if lhs.encoding != rhs.encoding {
-            return false
-        }
-        if lhs.dataPort != rhs.dataPort {
-            return false
-        }
-        if lhs.maxPerHour != rhs.maxPerHour {
-            return false
-        }
-        if lhs.maxPerDay != rhs.maxPerDay {
-            return false
-        }
-        if lhs.maxPerPeerPerHour != rhs.maxPerPeerPerHour {
-            return false
-        }
-        if lhs.offlineAfterSecs != rhs.offlineAfterSecs {
-            return false
-        }
-        if lhs.peers != rhs.peers {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(encoding)
-        hasher.combine(dataPort)
-        hasher.combine(maxPerHour)
-        hasher.combine(maxPerDay)
-        hasher.combine(maxPerPeerPerHour)
-        hasher.combine(offlineAfterSecs)
-        hasher.combine(peers)
-    }
-}
-
+#if compiler(>=6)
+extension FfiSmsConfig: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -4547,7 +4591,7 @@ public func FfiConverterTypeFfiSmsConfig_lift(_ buf: RustBuffer) throws -> FfiSm
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiSmsConfig_lower(_ value: FfiSmsConfig) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiSmsConfig_lower(_ value: FfiSmsConfig) -> RustBuffer {
     return FfiConverterTypeFfiSmsConfig.lower(value)
 }
 
@@ -4555,7 +4599,7 @@ public func FfiConverterTypeFfiSmsConfig_lower(_ value: FfiSmsConfig) -> RustBuf
 /**
  * 同步状态。
  */
-public struct SyncStatus {
+public struct SyncStatus: Equatable, Hashable {
     /**
      * 待执行的同步动作数。
      */
@@ -4585,31 +4629,15 @@ public struct SyncStatus {
         self.pendingFetches = pendingFetches
         self.onlinePeers = onlinePeers
     }
+
+    
+
+    
 }
 
-
-
-extension SyncStatus: Equatable, Hashable {
-    public static func ==(lhs: SyncStatus, rhs: SyncStatus) -> Bool {
-        if lhs.pendingActions != rhs.pendingActions {
-            return false
-        }
-        if lhs.pendingFetches != rhs.pendingFetches {
-            return false
-        }
-        if lhs.onlinePeers != rhs.onlinePeers {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(pendingActions)
-        hasher.combine(pendingFetches)
-        hasher.combine(onlinePeers)
-    }
-}
-
+#if compiler(>=6)
+extension SyncStatus: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -4642,17 +4670,16 @@ public func FfiConverterTypeSyncStatus_lift(_ buf: RustBuffer) throws -> SyncSta
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSyncStatus_lower(_ value: SyncStatus) -> RustBuffer {
+@Sendable public func FfiConverterTypeSyncStatus_lower(_ value: SyncStatus) -> RustBuffer {
     return FfiConverterTypeSyncStatus.lower(value)
 }
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * 设备私钥存放位置（FFI）。
  */
 
-public enum FfiKeyStorage {
+public enum FfiKeyStorage: Equatable, Hashable {
     
     /**
      * 系统钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service）。
@@ -4671,8 +4698,16 @@ public enum FfiKeyStorage {
      * 仅进程内存（测试/演示）；只能搭配内存数据库。
      */
     case ephemeralInMemory
+
+
+
+
+
 }
 
+#if compiler(>=6)
+extension FfiKeyStorage: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -4726,23 +4761,17 @@ public func FfiConverterTypeFfiKeyStorage_lift(_ buf: RustBuffer) throws -> FfiK
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiKeyStorage_lower(_ value: FfiKeyStorage) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiKeyStorage_lower(_ value: FfiKeyStorage) -> RustBuffer {
     return FfiConverterTypeFfiKeyStorage.lower(value)
 }
 
 
 
-extension FfiKeyStorage: Equatable, Hashable {}
-
-
-
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
  * Advertising / scanning duty cycle.
  */
 
-public enum FfiRadioMode {
+public enum FfiRadioMode: Equatable, Hashable {
     
     /**
      * Lowest power (advertising ≈ 1 s, scan window ≈ 10 %).
@@ -4756,8 +4785,16 @@ public enum FfiRadioMode {
      * Fastest discovery (≈ 100 ms, continuous scan). Use briefly.
      */
     case lowLatency
+
+
+
+
+
 }
 
+#if compiler(>=6)
+extension FfiRadioMode: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -4809,23 +4846,17 @@ public func FfiConverterTypeFfiRadioMode_lift(_ buf: RustBuffer) throws -> FfiRa
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiRadioMode_lower(_ value: FfiRadioMode) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiRadioMode_lower(_ value: FfiRadioMode) -> RustBuffer {
     return FfiConverterTypeFfiRadioMode.lower(value)
 }
 
 
 
-extension FfiRadioMode: Equatable, Hashable {}
-
-
-
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
  * How outbound SMS are encoded.
  */
 
-public enum FfiSmsEncoding {
+public enum FfiSmsEncoding: Equatable, Hashable {
     
     /**
      * Port-addressed binary SMS (invisible to the user's messaging app).
@@ -4836,8 +4867,16 @@ public enum FfiSmsEncoding {
      * (visible in the messaging app).
      */
     case text
+
+
+
+
+
 }
 
+#if compiler(>=6)
+extension FfiSmsEncoding: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -4883,23 +4922,17 @@ public func FfiConverterTypeFfiSmsEncoding_lift(_ buf: RustBuffer) throws -> Ffi
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiSmsEncoding_lower(_ value: FfiSmsEncoding) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiSmsEncoding_lower(_ value: FfiSmsEncoding) -> RustBuffer {
     return FfiConverterTypeFfiSmsEncoding.lower(value)
 }
 
 
 
-extension FfiSmsEncoding: Equatable, Hashable {}
-
-
-
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
  * One SMS (FFI).
  */
 
-public enum FfiSmsPayload {
+public enum FfiSmsPayload: Equatable, Hashable {
     
     /**
      * Port-addressed binary SMS.
@@ -4920,8 +4953,16 @@ public enum FfiSmsPayload {
          * The text.
          */text: String
     )
+
+
+
+
+
 }
 
+#if compiler(>=6)
+extension FfiSmsPayload: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -4972,18 +5013,12 @@ public func FfiConverterTypeFfiSmsPayload_lift(_ buf: RustBuffer) throws -> FfiS
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiSmsPayload_lower(_ value: FfiSmsPayload) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiSmsPayload_lower(_ value: FfiSmsPayload) -> RustBuffer {
     return FfiConverterTypeFfiSmsPayload.lower(value)
 }
 
 
 
-extension FfiSmsPayload: Equatable, Hashable {}
-
-
-
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
  * FFI 友好的同步动作枚举。
  *
@@ -4991,7 +5026,7 @@ extension FfiSmsPayload: Equatable, Hashable {}
  * 根据动作类型执行实际的网络发送。
  */
 
-public enum FfiSyncAction {
+public enum FfiSyncAction: Equatable, Hashable {
     
     /**
      * 发送数据帧。
@@ -5025,8 +5060,16 @@ public enum FfiSyncAction {
          * Event serialised as JSON.
          */eventJson: String
     )
+
+
+
+
+
 }
 
+#if compiler(>=6)
+extension FfiSyncAction: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -5092,14 +5135,9 @@ public func FfiConverterTypeFfiSyncAction_lift(_ buf: RustBuffer) throws -> FfiS
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiSyncAction_lower(_ value: FfiSyncAction) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiSyncAction_lower(_ value: FfiSyncAction) -> RustBuffer {
     return FfiConverterTypeFfiSyncAction.lower(value)
 }
-
-
-
-extension FfiSyncAction: Equatable, Hashable {}
-
 
 
 
@@ -5108,7 +5146,8 @@ extension FfiSyncAction: Equatable, Hashable {}
  *
  * Kotlin/Swift 侧通过此类型获取错误详情。
  */
-public enum TacitFfiError {
+public 
+enum TacitFfiError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
@@ -5178,8 +5217,21 @@ public enum TacitFfiError {
      */
     case CommandBus(String
     )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
 }
 
+#if compiler(>=6)
+extension TacitFfiError: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -5308,12 +5360,18 @@ public struct FfiConverterTypeTacitFfiError: FfiConverterRustBuffer {
 }
 
 
-extension TacitFfiError: Equatable, Hashable {}
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTacitFfiError_lift(_ buf: RustBuffer) throws -> TacitFfiError {
+    return try FfiConverterTypeTacitFfiError.lift(buf)
+}
 
-extension TacitFfiError: Foundation.LocalizedError {
-    public var errorDescription: String? {
-        String(reflecting: self)
-    }
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeTacitFfiError_lower(_ value: TacitFfiError) -> RustBuffer {
+    return FfiConverterTypeTacitFfiError.lower(value)
 }
 
 #if swift(>=5.8)
@@ -5639,216 +5697,216 @@ private enum InitializationResult {
 }
 // Use a global variable to perform the versioning checks. Swift ensures that
 // the code inside is only computed once.
-private var initializationResult: InitializationResult = {
+private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
-    let bindings_contract_version = 26
+    let bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     let scaffolding_contract_version = ffi_tacit_ffi_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_adapter_changed() != 37236) {
+    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_adapter_changed() != 40458) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_central_subscribed() != 43454) {
+    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_central_subscribed() != 62924) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_connect_failed() != 42380) {
+    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_connect_failed() != 24217) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_discovered() != 6749) {
+    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_discovered() != 32859) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_link_closed() != 34371) {
+    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_link_closed() != 37820) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_link_opened() != 3303) {
+    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_link_opened() != 26828) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_packet() != 4554) {
+    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_packet() != 8616) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_ready() != 29260) {
+    if (uniffi_tacit_ffi_checksum_method_blehostbridge_on_ready() != 16787) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignblehost_start_gatt_server() != 24202) {
+    if (uniffi_tacit_ffi_checksum_method_foreignblehost_start_gatt_server() != 27221) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignblehost_set_advertising() != 64174) {
+    if (uniffi_tacit_ffi_checksum_method_foreignblehost_set_advertising() != 23047) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignblehost_set_scanning() != 56445) {
+    if (uniffi_tacit_ffi_checksum_method_foreignblehost_set_scanning() != 54277) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignblehost_connect() != 57365) {
+    if (uniffi_tacit_ffi_checksum_method_foreignblehost_connect() != 49876) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignblehost_send_packet() != 47511) {
+    if (uniffi_tacit_ffi_checksum_method_foreignblehost_send_packet() != 45637) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignblehost_close_link() != 2264) {
+    if (uniffi_tacit_ffi_checksum_method_foreignblehost_close_link() != 37690) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignblehost_stop() != 43543) {
+    if (uniffi_tacit_ffi_checksum_method_foreignblehost_stop() != 42884) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreigneventlistener_on_event() != 18831) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_apply_user_edit() != 18583) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignsecretstorage_store_secret() != 61993) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_cleanup_sync_log() != 57513) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignsecretstorage_load_secret() != 30737) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_create_block() != 60659) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignsecretstorage_delete_secret() != 8441) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_create_document() != 27954) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignsmshost_supports_data() != 32419) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_drain_actions() != 29265) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignsmshost_supports_text() != 45674) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_exit_hot_path() != 62398) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_foreignsmshost_send_sms() != 35407) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_flush() != 44171) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_add_trusted_device() != 1534) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_get_block_content() != 1223) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_apply_user_edit() != 56529) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_get_device_public_info() != 57068) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_begin_pairing() != 22727) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_get_sync_status() != 42573) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_cancel_pairing() != 44191) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_get_telemetry_snapshot() != 28980) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_cleanup_sync_log() != 32803) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_mark_delivered() != 20965) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_connect_peer() != 9393) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_mark_peer_offline() != 12341) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_create_block() != 50200) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_notify_network_changed() != 32165) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_create_document() != 39492) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_on_peer_online() != 2782) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_drain_actions() != 1317) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_on_peer_summary() != 28604) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_exit_hot_path() != 57851) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_open_document() != 34190) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_finish_pairing() != 8360) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_open_document_with_content() != 26400) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_flush() != 26897) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_process_pending() != 29748) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_get_block_content() != 7714) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_request_fast_resume() != 63141) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_get_device_public_info() != 28898) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_trigger_hot_path() != 63611) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_get_sync_status() != 61939) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_upgrade_peer_trust() != 62693) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_get_telemetry_snapshot() != 59528) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_register_foreign_listener() != 58652) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_group_key_epoch() != 47876) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_add_trusted_device() != 8264) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_join_pairing() != 19347) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_connect_peer() != 19547) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_mark_delivered() != 51260) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_group_key_epoch() != 60898) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_mark_peer_offline() != 34337) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_network_status() != 6542) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_network_status() != 23072) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_peer_id() != 38802) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_notify_network_changed() != 598) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_relay_admission_secret_hex() != 1355) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_on_peer_online() != 5589) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_revoke_device() != 55693) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_on_peer_summary() != 51895) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_set_ble_host() != 29077) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_open_document() != 53228) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_set_peer_phone() != 29518) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_open_document_with_content() != 26726) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_set_sms_host() != 27135) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_peer_id() != 10452) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_sms_received() != 64664) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_process_pending() != 20816) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_start_network() != 51763) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_relay_admission_secret_hex() != 11985) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_stop_network() != 18381) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_request_fast_resume() != 24022) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_trusted_devices() != 30617) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_revoke_device() != 43212) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_begin_pairing() != 59237) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_set_ble_host() != 38730) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_cancel_pairing() != 29892) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_set_peer_phone() != 1937) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_finish_pairing() != 47828) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_set_sms_host() != 15723) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_join_pairing() != 34990) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_sms_received() != 33299) {
+    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_wait_pairing_peer() != 30494) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_start_network() != 4391) {
+    if (uniffi_tacit_ffi_checksum_method_foreigneventlistener_on_event() != 34095) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_stop_network() != 305) {
+    if (uniffi_tacit_ffi_checksum_method_foreignsecretstorage_store_secret() != 45144) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_trigger_hot_path() != 3910) {
+    if (uniffi_tacit_ffi_checksum_method_foreignsecretstorage_load_secret() != 49629) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_trusted_devices() != 5137) {
+    if (uniffi_tacit_ffi_checksum_method_foreignsecretstorage_delete_secret() != 11552) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_upgrade_peer_trust() != 49213) {
+    if (uniffi_tacit_ffi_checksum_method_foreignsmshost_supports_data() != 26104) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_ffi_wait_pairing_peer() != 53894) {
+    if (uniffi_tacit_ffi_checksum_method_foreignsmshost_supports_text() != 22344) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_method_tacitengine_register_foreign_listener() != 47256) {
+    if (uniffi_tacit_ffi_checksum_method_foreignsmshost_send_sms() != 9857) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_constructor_blehostbridge_new() != 30814) {
+    if (uniffi_tacit_ffi_checksum_constructor_blehostbridge_new() != 14800) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_constructor_tacitengine_open() != 26004) {
+    if (uniffi_tacit_ffi_checksum_constructor_tacitengine_open() != 53791) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_constructor_tacitengine_open_with_key_storage() != 43580) {
+    if (uniffi_tacit_ffi_checksum_constructor_tacitengine_open_with_key_storage() != 37307) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_tacit_ffi_checksum_constructor_tacitengine_open_with_secret_storage() != 63563) {
+    if (uniffi_tacit_ffi_checksum_constructor_tacitengine_open_with_secret_storage() != 46473) {
         return InitializationResult.apiChecksumMismatch
     }
 
@@ -5859,7 +5917,9 @@ private var initializationResult: InitializationResult = {
     return InitializationResult.ok
 }()
 
-private func uniffiEnsureInitialized() {
+// Make the ensure init function public so that other modules which have external type references to
+// our types can call it.
+public func uniffiEnsureTacitFfiInitialized() {
     switch initializationResult {
     case .ok:
         break

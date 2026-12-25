@@ -12,7 +12,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use criterion::{black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
+use std::hint::black_box;
 use tacit_core::{BlockId, BlockKind, DocId, PeerId};
 use tacit_store::Store;
 use tacit_sync::revocation::{effective_edges, RevocationEdge};

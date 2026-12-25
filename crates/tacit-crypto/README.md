@@ -4,7 +4,7 @@ Device identity and cryptography for Tacit: Ed25519 device keys and signatures, 
 
 ## Features
 
-- `keyring`: store device keys in the platform keychain (macOS Keychain, Windows Credential Manager, Linux secret-service; the latter needs `libdbus-1-dev` and `pkg-config` to build).
+- `keyring`: store device keys in the platform keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service over D-Bus, in pure Rust).
 
 ## Part of Tacit
 

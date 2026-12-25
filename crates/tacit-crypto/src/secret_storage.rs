@@ -124,7 +124,6 @@ impl SecretStorage for KeyringStorage {
     fn store_secret(&self, key: &str, value: &[u8]) -> CoreResult<()> {
         let entry = keyring::Entry::new(&self.service_name, key)
             .map_err(|e| tacit_core::CoreError::Crypto(format!("keyring 创建条目失败: {e}")))?;
-        // keyring crate v3 接受 bytes
         entry
             .set_secret(value)
             .map_err(|e| tacit_core::CoreError::Crypto(format!("keyring 存储失败: {e}")))?;
