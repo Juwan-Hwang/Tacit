@@ -92,7 +92,7 @@ Limits (details in the [threat model](docs/threat-model.md)):
 
 ## Quick start
 
-Requirements: Rust **1.89** or newer (MSRV, checked in CI). On Linux the
+Requirements: Rust **1.101** or newer (MSRV, checked in CI). On Linux the
 default `keyring` feature talks to the Secret Service over D-Bus in pure Rust,
 so it needs no system libraries; the optional BlueZ backend (`ble-bluez`) needs
 `libdbus-1-dev` and `pkg-config`.

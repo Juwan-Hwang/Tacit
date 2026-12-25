@@ -647,9 +647,9 @@ dependencies = [
 
 [[package]]
 name = "cargo-platform"
-version = "0.3.2"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87a0c0e6148f11f01f32650a2ea02d532b2ad4e81d8bd41e6e565b5adc5e6082"
+checksum = "f0aa8ee19b1d5c1b18522f23aa3a3d34781aea3ea82de3332bbb588df666b2b7"
 dependencies = [
  "serde",
  "serde_core",
@@ -686,9 +686,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -1611,17 +1611,13 @@ dependencies = [
 
 [[package]]
 name = "generator"
-version = "0.8.11"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1be81b31c9ce4caf7f3178eeb90662bb1864d3ad363ec6bdada3201adff19c37"
+checksum = "9fea034181078c31c063a33da129bf8e36b8f9fbcf1441f5136e9c627a4c99a4"
 dependencies = [
- "cc",
- "cfg-if",
  "libc",
  "log",
- "rustversion",
- "windows-link 0.2.1",
- "windows-result 0.4.1",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -1967,9 +1963,9 @@ dependencies = [
 
 [[package]]
 name = "keyring-core"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "281c851dbae0de36d405299dd463126df4826dc32665c1314e931696b8cdee77"
+checksum = "b62474079ee378452204a211fd13a2ba8fe769f6e57505bdf6265cc60aa951a2"
 dependencies = [
  "log",
 ]
@@ -2032,6 +2028,15 @@ name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
 dependencies = [
  "scopeguard",
 ]
@@ -2133,7 +2138,7 @@ dependencies = [
  "num",
  "num-traits",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "postcard",
  "rand 0.8.8",
  "rustc-hash",
@@ -2529,8 +2534,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -2541,7 +2556,19 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -2798,7 +2825,7 @@ dependencies = [
  "ahash",
  "equivalent",
  "hashbrown 0.16.1",
- "parking_lot",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -2993,6 +3020,15 @@ name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags",
 ]
@@ -3486,7 +3522,7 @@ version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
- "lock_api",
+ "lock_api 0.4.14",
 ]
 
 [[package]]
@@ -3628,7 +3664,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "hex",
- "parking_lot",
+ "parking_lot 0.13.0",
  "serde",
  "sha2",
  "thiserror 2.0.24",
@@ -3642,7 +3678,7 @@ dependencies = [
  "bytes",
  "loro",
  "loro-kv-store",
- "parking_lot",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "tacit-core",
@@ -3661,7 +3697,7 @@ dependencies = [
  "hex",
  "hmac",
  "keyring",
- "parking_lot",
+ "parking_lot 0.13.0",
  "rand 0.10.5",
  "serde",
  "serde_json",
@@ -3681,7 +3717,7 @@ dependencies = [
  "bytes",
  "crossbeam-channel",
  "hex",
- "parking_lot",
+ "parking_lot 0.13.0",
  "rand 0.10.5",
  "rustls",
  "serde",
@@ -3745,7 +3781,7 @@ dependencies = [
  "hex",
  "hmac",
  "mdns-sd",
- "parking_lot",
+ "parking_lot 0.13.0",
  "rand 0.10.5",
  "serde",
  "serde_json",
@@ -3772,7 +3808,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "hex",
- "parking_lot",
+ "parking_lot 0.13.0",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3792,7 +3828,7 @@ dependencies = [
  "bytes",
  "criterion",
  "hex",
- "parking_lot",
+ "parking_lot 0.13.0",
  "rand 0.10.5",
  "rusqlite",
  "serde_json",
@@ -3814,7 +3850,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "parking_lot",
+ "parking_lot 0.13.0",
  "proptest",
  "rusqlite",
  "tacit-core",
@@ -3841,7 +3877,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "parking_lot",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "sha2",
@@ -3865,7 +3901,7 @@ dependencies = [
  "objc2",
  "objc2-core-bluetooth",
  "objc2-foundation",
- "parking_lot",
+ "parking_lot 0.13.0",
  "rand 0.10.5",
  "sha2",
  "subtle",
@@ -3888,7 +3924,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "hex",
- "parking_lot",
+ "parking_lot 0.13.0",
  "quinn",
  "rcgen",
  "rustls",
@@ -3913,7 +3949,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "hmac",
- "parking_lot",
+ "parking_lot 0.13.0",
  "quinn",
  "rand 0.10.5",
  "rustls",
@@ -3934,7 +3970,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64",
- "parking_lot",
+ "parking_lot 0.13.0",
  "proptest",
  "rand 0.10.5",
  "tacit-core",
@@ -4648,7 +4684,7 @@ dependencies = [
  "windows-implement",
  "windows-interface",
  "windows-link 0.101.0",
- "windows-result 0.101.0",
+ "windows-result",
  "windows-strings",
 ]
 
@@ -4727,15 +4763,6 @@ checksum = "f0a017bb8eab108f37103deaa4eaad24ce324c30c6f72628a59250be24c87466"
 dependencies = [
  "windows-core",
  "windows-time",
-]
-
-[[package]]
-name = "windows-result"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
-dependencies = [
- "windows-link 0.2.1",
 ]
 
 [[package]]

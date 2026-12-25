@@ -23,7 +23,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.101"
 license = "MIT"
 authors = ["Tacit Contributors"]
 repository = "https://github.com/Juwan-Hwang/Tacit"
@@ -80,7 +80,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 
 # 工具类
 bytes = { version = "1", features = ["serde"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 crossbeam-channel = "0.5"
 hex = "0.4"
 sha2 = "0.11"

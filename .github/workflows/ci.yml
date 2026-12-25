@@ -98,11 +98,11 @@ jobs:
         run: cargo test -p tacit-store -p tacit-ffi --features tacit-store/sqlcipher-vendored-openssl,tacit-ffi/sqlcipher-vendored-openssl --locked --no-fail-fast
 
   msrv:
-    name: MSRV (1.89)
+    name: MSRV (1.101)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@1.101.0
       - name: System dependencies
         run: |
           # Third-party apt sources on the runner image occasionally return 403;
@@ -110,9 +110,9 @@ jobs:
           sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update reported errors"
           sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
       - uses: Swatinem/rust-cache@v2
-      # rust-toolchain.toml pins `stable`; the explicit `+1.89.0` overrides it.
+      # rust-toolchain.toml pins `stable`; the explicit `+1.101.0` overrides it.
       - name: cargo check (libraries, binaries, examples)
-        run: cargo +1.89.0 check --workspace --locked --lib --bins --examples
+        run: cargo +1.101.0 check --workspace --locked --lib --bins --examples
 
   android:
     name: Android (${{ matrix.abi }})
